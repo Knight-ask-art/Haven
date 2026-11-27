@@ -11,7 +11,6 @@ import {
   FileText,
   GripVertical,
   Home,
-  LockKeyhole,
   PlaySquare,
   Plus,
   RefreshCw,
@@ -29,6 +28,8 @@ import { DownloadSettings } from "../components/DownloadSettings"
 import { SettingsToggle as Toggle } from "../components/SettingsToggle"
 import { SourcesSettings } from "../components/SourcesSettings"
 import { SettingsDialog } from "../components/SettingsDialog"
+import { AiSetupGuide } from "../components/AiSetupGuide"
+import "../components/ai-settings.css"
 import { SettingsNavigation, type SettingsNavId } from "../components/SettingsNavigation"
 import { AboutSettings, GeneralSettings, UpdateSettings } from "../components/SystemSettings"
 import { SystemSettingsRow, SystemSettingsSection } from "../components/SystemSettingsLayout"
@@ -566,7 +567,7 @@ function SettingsContent() {
                           onDiscard={closeAiSettings}
                         />
                       )}
-                      <div className="space-y-7">
+                      <div className="ai-settings-layout">
                         <AiSettings
                           aiSelection={aiSelection}
                           showNotice={showNotice}
@@ -4354,7 +4355,7 @@ function McpClientAutoConfigRows({
     <>
       <SettingRow
         title="一键配置外部 MCP 客户端"
-        description="授权范围只有两个固定位置：Codex 的 ~/.codex/config.toml（[mcp_servers.haven]）与 Claude Code 的 ~/.claude.json（mcpServers.haven）。写入是结构化合并，其它配置项原样保留，并在写入前留一份可恢复备份。"
+        description="为 Codex 或 Claude Code 配置栖阅接入。"
       >
         <div className="flex items-center gap-3">
           <span className="text-[13px] text-[var(--haven-settings-muted-strong)]">
@@ -4364,10 +4365,15 @@ function McpClientAutoConfigRows({
           <button type="button" onClick={() => void clients.reload()} disabled={clients.busy} className="text-[13px] font-semibold text-[var(--haven-settings-primary)] disabled:cursor-not-allowed disabled:text-[var(--haven-settings-muted-strong)]">重新读取状态</button>
         </div>
       </SettingRow>
+      <details className="ai-settings-help">
+        <summary>配置与备份说明</summary>
+        <p>授权范围只有两个固定位置：Codex 的 ~/.codex/config.toml（[mcp_servers.haven]）与 Claude Code 的 ~/.claude.json（mcpServers.haven）。写入是结构化合并，其它配置项原样保留，并在写入前留一份可恢复备份。</p>
+      </details>
       {!clients.status.runtimeReady && clients.status.runtimeDetail.length > 0 && (
-        <SettingRow title="运行时不可用" description={clients.status.runtimeDetail}>
-          <button type="button" onClick={() => void clients.reload()} disabled={clients.busy} className="text-[13px] font-semibold text-[var(--haven-settings-primary)] disabled:cursor-not-allowed disabled:text-[var(--haven-settings-muted-strong)]">重新读取状态</button>
-        </SettingRow>
+        <details className="ai-settings-help">
+          <summary>运行时不可用</summary>
+          <p>{clients.status.runtimeDetail}</p>
+        </details>
       )}
       {clients.status.targets.map((entry) => (
         <SettingRow
@@ -4451,11 +4457,11 @@ function ExternalAgentAccessSettings({ showNotice, registerReloader }: { showNot
     <SettingsGroup
       title="外部 Agent 接入"
       features={["ai.agentBroker", "ai.clientAutoConfig"]}
-      description="让本机已安装的外部 Agent 通过 MCP 接入栖阅。默认关闭，只有你显式开启后才会创建本地端点。"
+      description="让本机 Agent 通过 MCP 接入栖阅；默认关闭。"
     >
       <SettingRow
         title="接入状态"
-        description="外部 Agent 只能读取脱敏信息并提交建议，批准、拒绝与应用改动均需你在栖阅中操作；不会获得本机文件、凭据或命令执行权限。"
+        description="允许外部 Agent 提交建议，由你在栖阅中确认。"
       >
         <div className="flex items-center gap-3">
           <span className="flex items-center gap-1.5 text-[13px] font-semibold text-[var(--haven-settings-foreground)]">
@@ -4474,9 +4480,9 @@ function ExternalAgentAccessSettings({ showNotice, registerReloader }: { showNot
           <span className="text-[13px] text-[var(--haven-settings-muted-strong)]">由本机如实上报</span>
         </SettingRow>
       )}
-      <details className="border-b border-[var(--haven-settings-border-subtle)] px-6 py-3 text-[12px] text-[var(--haven-settings-muted-strong)]">
+      <details className="ai-settings-help">
         <summary className="cursor-pointer font-medium">权限与安全边界</summary>
-        <p className="mt-2 leading-5">外部 Agent 没有 SQL、文件系统、Secret 或任意命令权限；只能读取脱敏上下文并创建待审批建议。</p>
+        <p className="mt-2 leading-5">外部 Agent 没有 SQL、文件系统、Secret 或任意命令权限；只能读取脱敏上下文并创建待审批建议。批准、拒绝与应用改动均需你在栖阅中操作。</p>
       </details>
       {broker.endpointKind === "live" && (
         <SettingRow title="本地端点" description="由栖阅按当前用户解析的本地地址。它不是密钥，可以复制给本机 Agent 客户端。">
@@ -4570,13 +4576,6 @@ function SkillsSettings({ showNotice, registerReloader }: { showNotice: (message
 
   return (
     <>
-      <div className="mb-7 flex gap-3 rounded-3xl border border-[var(--haven-settings-primary)]/15 bg-[var(--haven-settings-primary)]/[0.06] p-5">
-        <LockKeyhole className="mt-0.5 h-5 w-5 shrink-0 text-[var(--haven-settings-primary)]" />
-        <div>
-          <p className="text-sm font-semibold">技能不是权限</p>
-          <p className="mt-1 text-xs leading-5 text-[var(--haven-settings-muted-strong)]">技能为栖伴提供任务说明，不会增加权限；设置改动会形成待批准提案，只有你在栖阅中批准后才会应用。</p>
-        </div>
-      </div>
       <SettingsGroup
         title="本机内置技能"
         features={["skills.builtinRuntime"]}
@@ -4593,6 +4592,10 @@ function SkillsSettings({ showNotice, registerReloader }: { showNotice: (message
           </button>
         )}
       >
+        <details className="ai-settings-help">
+          <summary>技能不是权限</summary>
+          <p>技能为栖伴提供任务说明，不会增加权限；设置改动会形成待批准提案，只有你在栖阅中批准后才会应用。</p>
+        </details>
         {skills.loading && (
           <SettingRow title="内置技能目录" description="正在读取本机权威状态…">
             <span className="text-[13px] text-[var(--haven-settings-muted-strong)]">读取中</span>
@@ -4989,7 +4992,7 @@ function AiSettings({ aiSelection, showNotice, registerReloader, onDirtyChange, 
 
   return (
     <>
-      <SettingsGroup title="API 连接" features={["ai.providerProfile", "ai.providerCredential", "ai.providerModel"]} description="当前支持 OpenAI Compatible 协议。填写服务地址与 API Key 后，栖阅直接连接你的服务。">
+      <SettingsGroup title="模型服务" features={["ai.providerProfile", "ai.providerCredential", "ai.providerModel"]} description="连接你的模型服务，供 AI 工作台使用。">
         {ai.state.loadError && (
           <div role="alert" className="mx-5 mb-3 flex items-center justify-between gap-3 rounded-2xl border border-[#d70015]/15 bg-[#fff1f0] px-4 py-3 text-xs text-[#d70015]">
             <span>{ai.state.loadError.message}</span>
@@ -5139,11 +5142,9 @@ function AiSettings({ aiSelection, showNotice, registerReloader, onDirtyChange, 
             </SettingRow>
           </>
         ) : (
-          <SettingRow title="AI 服务" description="尚未配置任何 Provider。无可用模型，也不会伪造模型列表。">
-            <button type="button" onClick={beginCreateProfile} className="inline-flex h-[36px] items-center justify-center rounded-full bg-[var(--haven-settings-primary)] px-[16px] text-[12px] font-semibold leading-none text-[var(--haven-settings-primary-foreground)] transition-colors hover:bg-[var(--haven-settings-primary-hover)]">新建配置</button>
-          </SettingRow>
+          <AiSetupGuide onCreate={beginCreateProfile} />
         )}
-        {!isCreating && !ai.state.loadError && <SettingRow title="默认模型" description={ai.hasAvailableModel
+        {!isCreating && !ai.state.loadError && <SettingRow title="默认模型" description={!selected ? undefined : ai.hasAvailableModel
           ? (savedModelUnavailable
             // 只陈述事实与下一步：本机仍然记着那个 id，目录里没有它；不自动替换、不删除。
             ? `已保存的默认模型 ${savedModelId} 不在当前模型目录里（可能改过 API 地址，或 Provider 提供的模型变了）。本机仍保留这一选择，但调用会因模型不可用失败；请在下拉里选择一个当前可用的模型来替换它。${mockMode ? "Mock/预览：目录来自契约 fixture。" : ""}`
@@ -5174,7 +5175,7 @@ function AiSettings({ aiSelection, showNotice, registerReloader, onDirtyChange, 
               ariaLabel="默认模型"
               disabled={!ai.hasAvailableModel || savedConfigActionsBlocked}
             />
-            <button type="button" onClick={() => void ai.refreshModels()} disabled={!selected || ai.state.catalogLoading || savedConfigActionsBlocked} title={isDirty ? "请先保存配置：这里的模型目录来自本机已保存的地址" : undefined} className="text-[13px] font-medium text-[var(--haven-settings-primary)] transition-colors hover:text-[#005bb5] hover:underline disabled:cursor-not-allowed disabled:text-[var(--haven-settings-muted-strong)]">{ai.state.catalogLoading ? "读取中…" : "拉取模型"}</button>
+            <button type="button" onClick={() => void ai.refreshModels()} disabled={!selected || ai.state.catalogLoading || savedConfigActionsBlocked} title={isDirty ? "请先保存配置：这里的模型目录来自本机已保存的地址" : undefined} className="ai-settings-secondary-button">{ai.state.catalogLoading ? "读取中…" : "拉取模型"}</button>
           </div>
         </SettingRow>}
         {!isCreating && selected && !ai.hasAvailableModel && ai.state.catalogError && (
@@ -5184,14 +5185,18 @@ function AiSettings({ aiSelection, showNotice, registerReloader, onDirtyChange, 
               : <span className="text-[13px] text-[var(--haven-settings-muted-strong)]">请检查 API 地址与 API Key</span>}
           </SettingRow>
         )}
-        {!isCreating && !ai.state.loadError && <SettingRow title="模型能力" description="能力只在 Provider 显式声明时才标注；未声明的模型显示「未声明」，不会按模型名推断。">
+        {!isCreating && !ai.state.loadError && selected && <SettingRow title="模型能力" description="显示服务声明的能力；未提供的信息标为「未声明」。">
           <div className="flex max-w-[420px] flex-col items-end gap-1">
             {ai.hasAvailableModel ? ai.modelOptions.map((option) => (
               <span key={option.modelId} className="text-[11px] text-[var(--haven-settings-muted-strong)]">{`${option.modelId} · 对话：${option.chatLabel} · 识图：${option.visionLabel} · 向量：${option.embeddingLabel}`}</span>
             )) : <span className="text-[13px] font-semibold text-[var(--haven-settings-muted-strong)]">{ai.unavailableModelLabel}</span>}
           </div>
         </SettingRow>}
-      </SettingsGroup>
+        {!isCreating && !ai.state.loadError && !selected && <p className="ai-settings-model-hint">模型能力：<span>{ai.unavailableModelLabel}</span>，读取模型后显示。</p>}
+        <details className="ai-settings-help">
+          <summary>API 连接</summary>
+          <p>支持 OpenAI Compatible 协议。填写服务地址并保存后，单独配置 API Key，再拉取模型列表。API Key 只写入系统凭据管理器，不会回填到页面；浏览器预览只使用内存状态。</p>
+        </details>
       {ai.state.saveError && (
         <div role="alert" className="mb-4 flex items-center justify-between gap-3 rounded-2xl border border-[#d70015]/15 bg-[#fff1f0] px-4 py-3 text-xs text-[#d70015]">
           <span>{ai.state.saveError.message}</span>
@@ -5206,15 +5211,10 @@ function AiSettings({ aiSelection, showNotice, registerReloader, onDirtyChange, 
           </div>
         </div>
       )}
-      <div className="flex items-center justify-end gap-3">
+      {selected && !isCreating && <div className="ai-settings-actions">
         {selected && !isCreating && <button type="button" onClick={() => { void requestDeleteProfile() }} disabled={ai.state.saving || isDirty || ai.state.loadError !== null || deleteConfirmPending} className="text-[13px] font-medium text-[#d70015] disabled:cursor-not-allowed disabled:opacity-50">删除配置</button>}
-        {/*
-          这个按钮做的**只有**一件事：读取已保存那份配置的模型目录（`refreshModels`）。
-          它曾经叫「测试连接」——那是在声称一次可以判定"这个地址能不能用"的推理探测，
-          而它其实一次对话请求都不发。改成一个说得出自己做了什么的名字。
-        */}
-        {!isCreating && <button type="button" onClick={() => void ai.refreshModels()} disabled={!selected || ai.state.catalogLoading || ai.state.loadError !== null || savedConfigActionsBlocked} title={isDirty ? "请先保存配置：模型目录读的是本机已保存的地址" : undefined} className="inline-flex h-[36px] items-center justify-center rounded-full bg-[#1d1d1f] px-[16px] text-[12px] font-semibold leading-none text-white transition-colors hover:bg-[#2c2c2e] disabled:cursor-not-allowed disabled:opacity-50">{ai.state.catalogLoading ? "刷新中…" : "刷新模型列表"}</button>}
-      </div>
+      </div>}
+      </SettingsGroup>
       <ExternalAgentAccessSettings showNotice={showNotice} registerReloader={registerReloader} />
     </>
   )
