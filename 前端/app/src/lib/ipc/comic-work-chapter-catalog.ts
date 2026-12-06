@@ -266,7 +266,8 @@ function isWorkEdition(value: unknown): value is ComicWorkEditionDto {
 }
 
 function isWorkChapter(value: unknown): value is ComicWorkChapterDto {
-  if (!isRecord(value) || !hasExactKeys(value, [
+  if (!isRecord(value)) return false;
+  const keys = [
     "mediaItemId",
     "editionId",
     "subjectId",
@@ -283,7 +284,10 @@ function isWorkChapter(value: unknown): value is ComicWorkChapterDto {
     "previousMediaItemId",
     "nextMediaItemId",
     "backendOrder",
-  ])) return false;
+  ];
+  const hasProbeAction = Object.hasOwn(value, "probeAction");
+  if (hasProbeAction) keys.push("probeAction");
+  if (!hasExactKeys(value, keys) || (hasProbeAction && value.probeAction !== "htmlRule")) return false;
 
   return isCanonicalUuid(value.mediaItemId)
     && isCanonicalUuid(value.editionId)

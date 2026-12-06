@@ -70,8 +70,19 @@ pub async fn run_source_work_import(
             retryable: false,
         });
     };
+    let source_id =
+        haven_application::services::source_import::SourceImportService::candidate_source_id(
+            &external_id,
+        )
+        .map_err(|e| to_error_dto(&e))?;
+    let expected = state
+        .search_source
+        .validate_candidate_revision(&request.operation_id, &source_id)
+        .await
+        .map_err(|e| to_error_dto(&e))?;
     let imported = state
         .source_import
+        .for_candidate_generation(&source_id, expected)
         .import_candidate_into_work(&external_id, target_work_id)
         .await
         .map_err(|e| to_error_dto(&e))?;
@@ -147,6 +158,7 @@ pub fn run_stream_open(
         let _ = tauri::async_runtime::block_on(state.history.record(mid));
     }
     Ok(SessionOpenResultDto {
+        resource_id: Some(facts.resource_id.to_string()),
         schema_version: 1,
         session_id: grant.to_string(),
         content_uri: Some(format!("haven-resource://stream/{grant}")),
@@ -254,9 +266,13 @@ mod tests {
             let work_id = self.handle.clone();
             Box::pin(async move {
                 Ok(vec![WorkCardDto {
+                    authors: None,
+                    source_importable: Some(true),
                     work_id,
                     title: "候选漫画".into(),
                     original_title: None,
+                    alternate_titles: None,
+                    source_reference: None,
                     description: None,
                     categories: vec![ContentCategory::Comic],
                     available_media_types: vec![MediaTypeDto::Comic],

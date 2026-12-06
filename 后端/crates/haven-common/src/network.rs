@@ -11,8 +11,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use url::Url;
 
-/// Context-specific URL policy. Fixed source/media policies retain their
-/// existing boundaries. `UserProvidedSource` is the explicit exception for
+/// Context-specific URL policy. Public media supports CDN service ports while
+/// retaining its public-address-only boundary. `UserProvidedSource` is the explicit exception for
 /// destinations entered by the user in source settings. `AiProviderEndpoint`
 /// accepts only explicitly configured canonical 127.0.0.1 / ::1 literals on
 /// nonzero ports; it does not authorize LAN discovery or DNS loopback targets.
@@ -399,6 +399,13 @@ fn allowed_port(policy: HttpUrlPolicy, port: u16, host: &str) -> bool {
     {
         return matches!(port, 80 | 443 | 8080 | 8443) || (49152..=65535).contains(&port);
     }
+    // Public CDNs legitimately serve HLS segments on nonstandard ports (for
+    // example 65). Port restrictions must not discard the programme while
+    // leaving advertisements on 443. Host/address validation and DNS pinning
+    // still exclude local, private, metadata, reserved and Fake-IP literals.
+    if policy == HttpUrlPolicy::MediaResource {
+        return port != 0;
+    }
     matches!(port, 80 | 443 | 8080 | 8443)
 }
 
@@ -697,7 +704,7 @@ mod tests {
             "https://user:secret@cdn.example.invalid/video.mp4",
             "https://cdn.example.invalid/video.mp4#fragment",
             "https://cdn.example.invalid:99999/video.mp4",
-            "https://cdn.example.invalid:12345/video.mp4",
+            "https://cdn.example.invalid:0/video.mp4",
             "https://cdn.example.invalid:/video.mp4",
             "https://2001:4860:4860::8888/video.mp4",
             "ftp://cdn.example.invalid/video.mp4",
@@ -741,11 +748,9 @@ mod tests {
                 .unwrap_or_else(|error| panic!("{raw}: {error:?}"));
             assert!(!parsed.host().is_empty());
         }
-        // The fixed policies keep their exact previous port set: a self-hosted
-        // port is not silently granted to media/source/AI requests.
+        // Source and AI endpoints retain their service-port restrictions.
         for policy in [
             HttpUrlPolicy::SourceEndpoint,
-            HttpUrlPolicy::MediaResource,
             HttpUrlPolicy::AiProviderEndpoint,
         ] {
             for raw in [
@@ -762,6 +767,40 @@ mod tests {
             assert!(parse_http_url("https://media.example.invalid:8080/api", policy).is_ok());
             assert!(parse_http_url("https://media.example.invalid/api", policy).is_ok());
         }
+    }
+
+    #[test]
+    fn public_media_cdn_ports_do_not_grant_private_address_access() {
+        for port in [1, 65, 8096, 12345, 65535] {
+            assert!(
+                parse_http_url(
+                    &format!("https://cdn.example.invalid:{port}/segment.ts"),
+                    HttpUrlPolicy::MediaResource
+                )
+                .is_ok()
+            );
+        }
+        for raw in [
+            "https://cdn.example.invalid:0/segment.ts",
+            "https://cdn.example.invalid:/segment.ts",
+            "https://10.0.0.1:65/segment.ts",
+            "https://169.254.169.254:65/segment.ts",
+            "https://198.18.0.1:65/segment.ts",
+            "https://[fdfe:dcba:9876::1]:65/segment.ts",
+        ] {
+            assert!(
+                parse_http_url(raw, HttpUrlPolicy::MediaResource).is_err(),
+                "{raw}"
+            );
+        }
+        #[cfg(not(feature = "film-tv-fixture"))]
+        assert!(
+            parse_http_url(
+                "https://127.0.0.1:65/segment.ts",
+                HttpUrlPolicy::MediaResource
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -786,8 +825,10 @@ mod tests {
         }
 
         // The local endpoint exception is only for destinations the user added
-        // as a source; fixed media and metadata requests keep their old boundary.
+        // as a source; fixed media and metadata requests keep their old boundary
+        // outside the separately tested, compile-time loopback fixture exception.
         for raw in [
+            #[cfg(not(feature = "film-tv-fixture"))]
             "http://127.0.0.1/api",
             "http://localhost/api",
             "http://192.168.1.10/api",

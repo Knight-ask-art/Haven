@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-source-candidate-assess"
+description = "Enables the source_candidate_assess command without any pre-configured scope."
+commands.allow = ["source_candidate_assess"]
+
+[[permission]]
+identifier = "deny-source-candidate-assess"
+description = "Denies the source_candidate_assess command without any pre-configured scope."
+commands.deny = ["source_candidate_assess"]

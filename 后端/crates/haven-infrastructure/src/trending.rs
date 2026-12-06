@@ -10,8 +10,12 @@ use async_trait::async_trait;
 use haven_application::services::trending::{
     RemoteArtworkCandidate, TrendingBoardCandidate, TrendingItemCandidate, TrendingProvider,
 };
+use haven_application::wire::ContentCategory;
 use haven_common::AppError;
 use tokio::sync::Semaphore;
+
+#[path = "trending_reading.rs"]
+mod reading;
 
 pub struct StaticTrendingProvider;
 
@@ -68,6 +72,8 @@ fn static_board(board_id: &str) -> Option<TrendingBoardCandidate> {
     };
     Some(TrendingBoardCandidate {
         board_id: board_id.to_owned(),
+        category: ContentCategory::Video,
+        source_id: "douban".into(),
         title: title.to_owned(),
         subtitle: "TOP 10".into(),
         items: vec![TrendingItemCandidate {
@@ -101,9 +107,19 @@ const DOUBAN_COLLECTIONS: &[(&str, &str, &str)] = &[
         "英美剧热门",
         "https://m.douban.com/rexxar/api/v2/subject_collection/tv_american/items?items_only=1&start=0&count=10&for_mobile=1",
     ),
+    (
+        "book_hot_monthly",
+        "豆瓣热门图书月榜",
+        "https://book.douban.com/chart?subcat=all",
+    ),
+    (
+        "comic_popularity",
+        "快看漫画人气榜",
+        "https://www.kuaikanmanhua.com/ranking/",
+    ),
 ];
 
-/// 豆瓣 rexxar 4 榜网络实现：最多两个榜单并发，每榜连接 1.5s、总请求 3s。
+/// 六个固定公开元数据榜：豆瓣影视/月度图书、快看人气榜；每榜连接 1.5s、请求 3s。
 pub struct DoubanTrendingProvider {
     client: reqwest::Client,
 }
@@ -132,8 +148,12 @@ impl DoubanTrendingProvider {
         title: String,
         url: String,
     ) -> Option<TrendingBoardCandidate> {
-        let resp = client
-            .get(url)
+        let mut request = client.get(url);
+        // Mobile UA redirects the book chart into the unrelated mobile home page.
+        if board_id == "book_hot_monthly" || board_id == "comic_popularity" {
+            request = request.header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36");
+        }
+        let mut resp = request
             .header("Referer", "https://m.douban.com/")
             .header("Accept", "application/json")
             .send()
@@ -142,7 +162,21 @@ impl DoubanTrendingProvider {
         if !resp.status().is_success() {
             return None;
         }
-        let json: serde_json::Value = resp.json().await.ok()?;
+        // Bound decoded bodies before parsing; all endpoints are fixed public metadata pages.
+        let mut bytes = Vec::new();
+        while let Some(chunk) = resp.chunk().await.ok()? {
+            if bytes.len() + chunk.len() > 2 * 1024 * 1024 {
+                return None;
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        if board_id == "book_hot_monthly" {
+            return reading::book_board(std::str::from_utf8(&bytes).ok()?);
+        }
+        if board_id == "comic_popularity" {
+            return reading::comic_board(std::str::from_utf8(&bytes).ok()?);
+        }
+        let json: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
         let items = json
             .get("subject_collection_items")
             .and_then(|v| v.as_array())?;
@@ -192,6 +226,8 @@ impl DoubanTrendingProvider {
         }
         (!out_items.is_empty()).then_some(TrendingBoardCandidate {
             board_id,
+            category: ContentCategory::Video,
+            source_id: "douban".into(),
             title,
             subtitle: "TOP 10".into(),
             items: out_items,
@@ -205,7 +241,8 @@ impl TrendingProvider for DoubanTrendingProvider {
         &self,
         board_ids: &[String],
     ) -> Result<Vec<TrendingBoardCandidate>, AppError> {
-        let semaphore = Arc::new(Semaphore::new(2));
+        // Six fixed metadata requests fit the application-wide five second refresh budget.
+        let semaphore = Arc::new(Semaphore::new(6));
         let mut handles = Vec::new();
         for board_id in board_ids {
             let Some((_, title, url)) = DOUBAN_COLLECTIONS.iter().find(|(id, _, _)| id == board_id)

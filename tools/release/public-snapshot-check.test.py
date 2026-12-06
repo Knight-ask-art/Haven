@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -152,6 +153,29 @@ class PublicSnapshotTreeTests(unittest.TestCase):
         )
 
         self.assertEqual(len(errors), 11)
+
+    def test_source_markers_include_the_canonical_cms_registry(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manifest = root / "后端/crates/haven-application/resources/builtin-sources.json"
+            registry = root / "后端/crates/haven-application/src/services/source_registry.rs"
+            manifest.parent.mkdir(parents=True)
+            registry.parent.mkdir(parents=True)
+            ids = ["cms10_fixture_a", "cms10_fixture_b", "cms10_fixture_c"]
+            manifest.write_text(json.dumps({
+                "schemaVersion": 1,
+                "categories": [{"id": category} for category in sorted(PUBLIC_SNAPSHOT_CHECK.SOURCE_CATEGORIES)],
+                "sources": [{"sourceId": source_id, "categories": sorted(PUBLIC_SNAPSHOT_CHECK.SOURCE_CATEGORIES),
+                             "mode": "single", "kinds": ["search"], "notes": "Public catalog"}
+                            for source_id in ids],
+            }), encoding="utf-8")
+            registry.write_text("const SOURCES: &[&str] = &[" + ",".join(json.dumps(value) for value in ids) + "];", encoding="utf-8")
+            errors: list[str] = []
+            PUBLIC_SNAPSHOT_CHECK.check_sources(root, errors)
+            self.assertEqual(errors, [])
+            registry.unlink()
+            PUBLIC_SNAPSHOT_CHECK.check_sources(root, errors)
+            self.assertEqual(sum("implementation marker" in error for error in errors), 3)
 
     def test_generated_bindings_cover_split_wire_modules_without_waiving_missing_types(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

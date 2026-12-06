@@ -9,8 +9,9 @@ use haven_application::wire::SourceRegistrySetRequest;
 
 use super::fixtures::{Harness, add_source, descriptor_of};
 
-/// 出厂默认启用的固定来源（CMS10 需要用户先配置端点，因此不在其列）。
-const FACTORY_ENABLED: [&str; 5] = [
+/// 出厂默认启用的正文与影视来源。
+const FACTORY_ENABLED: [&str; 6] = [
+    "cms10",
     "opds_gutenberg",
     "mangadex",
     "arxiv",
@@ -28,6 +29,39 @@ async fn assert_factory_defaults_present(registry: &SourceRegistryService, excep
             "{source_id} 的出厂启用不取决于哪一次写入先到"
         );
     }
+}
+
+#[tokio::test]
+async fn explicit_video_preset_repairs_an_existing_profile_and_survives_restart() {
+    let harness = Harness::new();
+    harness.registry.list().await.unwrap();
+    harness.registry.set_endpoint("cms10", "").await.unwrap();
+    harness
+        .registry
+        .set(SourceRegistrySetRequest {
+            source_id: "cms10".into(),
+            enabled: false,
+        })
+        .await
+        .unwrap();
+    assert!(
+        !descriptor_of(&harness.restart(), "cms10")
+            .await
+            .endpoint_configured
+    );
+
+    harness.registry.apply_video_preset().await.unwrap();
+    let restarted = harness.restart();
+    let source = descriptor_of(&restarted, "cms10").await;
+    assert!(source.enabled);
+    assert!(source.endpoint_configured);
+    assert_eq!(
+        restarted.endpoint("cms10").await.unwrap().as_deref(),
+        Some(haven_application::services::source_registry::DEFAULT_CMS10_ENDPOINT)
+    );
+    let before = harness.stored_sources().await;
+    restarted.apply_video_preset().await.unwrap();
+    assert_eq!(before, harness.stored_sources().await);
 }
 
 #[tokio::test]
@@ -70,8 +104,8 @@ async fn an_explicit_disable_before_the_first_list_survives_a_restart() {
     assert!(gutenberg.endpoint_configured);
     assert_factory_defaults_present(&restarted, &["opds_gutenberg"]).await;
     assert!(
-        !descriptor_of(&restarted, "cms10").await.enabled,
-        "其余来源不受这次写入影响"
+        descriptor_of(&restarted, "cms10").await.enabled,
+        "影视来源仍应按出厂默认启用"
     );
 }
 
@@ -123,7 +157,7 @@ async fn the_first_endpoint_write_seeds_the_same_factory_defaults() {
     let restarted = harness.restart();
     let cms10 = descriptor_of(&restarted, "cms10").await;
     assert!(cms10.endpoint_configured);
-    assert!(!cms10.enabled, "仅写入端点不得自动启用 CMS10");
+    assert!(cms10.enabled, "首次写入应继承影视来源的出厂启用状态");
     assert_factory_defaults_present(&restarted, &[]).await;
 }
 

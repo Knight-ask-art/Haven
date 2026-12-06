@@ -468,12 +468,10 @@ export function DownloadsPage() {
         </div>
       </header>
 
-      {/* 存储配额 Banner（P1） */}
-      <div className="mx-[24px] mt-[16px] flex items-center justify-between rounded-lg border border-border/60 bg-muted/30 px-[16px] py-[10px] text-xs md:mx-[48px] lg:mx-[72px]">
-        <span className="text-muted-foreground">存储配额：本地离线内容由下载任务管理；空间不足时，请释放空间后手动重试失败的任务。</span>
-        <span className="hidden text-muted-foreground sm:block">当前版本暂不支持拖拽导入本地文件</span>
-      </div>
-
+      {issueCount > 0 && <div className="mx-[24px] mt-[16px] flex flex-wrap items-center justify-between gap-[12px] rounded-[10px] border border-border px-[16px] py-[12px] text-sm md:mx-[48px] lg:mx-[72px]">
+        <span>{issueCount} 个任务需要处理，请查看对应任务的提示。空间或目录有问题时，可前往存储管理。</span>
+        <button type="button" onClick={() => navigate("/settings/storage")} className="shrink-0 font-semibold underline">管理存储位置</button>
+      </div>}
       {visibleErrorMessage && (
         <div className="mx-[24px] mt-[16px] flex items-center justify-between gap-[16px] rounded-lg border border-destructive/30 bg-destructive/5 px-[16px] py-[12px] text-sm text-destructive md:mx-[48px] lg:mx-[72px]">
           <span>{visibleErrorMessage}</span>

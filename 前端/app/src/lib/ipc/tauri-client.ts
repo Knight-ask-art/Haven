@@ -6,6 +6,7 @@
 
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { TauriUpdaterClient } from "./updater-client";
+import { guardAgentTraceGetRequest } from "./agent-trace-wire";
 
 import type { HavenClient } from "./client";
 import type {
@@ -85,6 +86,8 @@ import type {
   SearchSourceEvent,
   SearchSourceCancelRequest,
   SearchSourceCancelResultDto,
+  SourceCandidateAssessRequest,
+  SourceCandidateAssessmentDto,
   SourceWorkImportRequest,
   SourceWorkImportResult,
   CredentialStatusRequest,
@@ -136,6 +139,13 @@ import type {
   AgentSettingsProposalRejectResultDto,
   AgentTraceGetRequest,
   AgentTraceGetResultDto,
+  AiConversationDeleteRequest,
+  AiConversationDto,
+  AiConversationGetRequest,
+  AiConversationListResultDto,
+  AiConversationMutationResultDto,
+  AiConversationSaveRequest,
+  AiConversationSaveResultDto,
   AiProviderModelsCatalogDto,
   AiProviderModelsListRequest,
   AiSettingsRecommendationDto,
@@ -228,6 +238,8 @@ export class TauriHavenClient implements HavenClient {
   private readonly cloudStorageIpc = createCloudStorageIpc(invoke);
 
   readonly cloudStorageList = this.cloudStorageIpc.cloudStorageList;
+  readonly cloudOAuthClientState = this.cloudStorageIpc.cloudOAuthClientState;
+  readonly cloudOAuthClientImport = this.cloudStorageIpc.cloudOAuthClientImport;
   readonly cloudAccountConnectBegin = this.cloudStorageIpc.cloudAccountConnectBegin;
   readonly cloudAccountConnectPoll = this.cloudStorageIpc.cloudAccountConnectPoll;
   readonly cloudAccountConnectComplete = this.cloudStorageIpc.cloudAccountConnectComplete;
@@ -248,6 +260,12 @@ export class TauriHavenClient implements HavenClient {
     } catch (error) {
       throw toHavenError(error);
     }
+  }
+
+  async libraryRemove(request: WorkGetRequest): Promise<boolean> {
+    try {
+      return await invoke<boolean>("library_remove", { request });
+    } catch (error) { throw toHavenError(error); }
   }
 
   async favoriteSet(request: FavoriteSetRequest): Promise<FavoriteSetResult> {
@@ -835,6 +853,14 @@ export class TauriHavenClient implements HavenClient {
     }
   }
 
+  async sourceRegistryApplyVideoPreset(): Promise<SourceRegistrySetResult> {
+    try {
+      return await invoke<SourceRegistrySetResult>("source_registry_apply_video_preset");
+    } catch (error) {
+      throw toHavenError(error);
+    }
+  }
+
   async sourceRegistrySetEndpoint(
     request: SourceEndpointSetRequest,
   ): Promise<SourceEndpointSetResult> {
@@ -846,6 +872,12 @@ export class TauriHavenClient implements HavenClient {
     }
   }
 
+  async sourceCandidateAssess(request: SourceCandidateAssessRequest): Promise<SourceCandidateAssessmentDto> {
+    try {
+      return await invoke<SourceCandidateAssessmentDto>("source_candidate_assess", { request });
+    } catch (error) { throw toHavenError(error); }
+  }
+
   async sourceWorkImport(request: SourceWorkImportRequest): Promise<SourceWorkImportResult> {
     try {
       return await invoke<SourceWorkImportResult>("source_work_import", { request });
@@ -855,6 +887,22 @@ export class TauriHavenClient implements HavenClient {
   }
 
   // ---- V2-H 收尾批次：自定义 OPDS 书源 ----
+  async sourceM3uImport(request: import("./generated/wire").SourceM3uImportRequest): Promise<import("./generated/wire").SourceM3uImportResult> {
+    try { return await invoke("source_m3u_import", { request }); } catch (error) { throw toHavenError(error); }
+  }
+
+  async sourceRuleImport(request: import("./generated/wire").SourceRuleImportRequest): Promise<import("./generated/wire").SourceRuleImportResult> {
+    try { return await invoke("source_rule_import", { request }); } catch (error) { throw toHavenError(error); }
+  }
+  async sourceRuleChapterProbe(request: import("./generated/wire").SourceRuleChapterProbeRequest): Promise<import("./generated/wire").SourceRuleChapterProbeResult> {
+    try { return await invoke("source_rule_chapter_probe", { request }); } catch (error) { throw toHavenError(error); }
+  }
+  async sourceValidate(request: import("./generated/wire").SourceValidationRequest): Promise<import("./generated/wire").SourceValidationResultDto> {
+    try { return await invoke("source_validate", { request }); } catch (error) { throw toHavenError(error); }
+  }
+  async sourceValidationCancel(request: import("./generated/wire").SourceValidationCancelRequest): Promise<import("./generated/wire").SourceValidationCancelResult> {
+    try { return await invoke("source_validation_cancel", { request }); } catch (error) { throw toHavenError(error); }
+  }
 
   async sourceAdd(
     request: import("./generated/wire").SourceAddRequest,
@@ -1286,7 +1334,53 @@ export class TauriHavenClient implements HavenClient {
 
   async agentTraceGet(request: AgentTraceGetRequest): Promise<AgentTraceGetResultDto> {
     try {
+      guardAgentTraceGetRequest(request);
       return await invoke<AgentTraceGetResultDto>("agent_trace_get", { request });
+    } catch (error) {
+      throw toHavenError(error);
+    }
+  }
+
+  // ---- AI 工作台会话历史（UX-03）----
+  // 只经 typed command 读写展示状态；组件不直接 invoke，也不碰 SQL。
+
+  async aiConversationList(): Promise<AiConversationListResultDto> {
+    try {
+      return await invoke<AiConversationListResultDto>("ai_conversation_list");
+    } catch (error) {
+      throw toHavenError(error);
+    }
+  }
+
+  async aiConversationGet(request: AiConversationGetRequest): Promise<AiConversationDto | null> {
+    try {
+      return await invoke<AiConversationDto | null>("ai_conversation_get", { request });
+    } catch (error) {
+      throw toHavenError(error);
+    }
+  }
+
+  async aiConversationSave(request: AiConversationSaveRequest): Promise<AiConversationSaveResultDto> {
+    try {
+      return await invoke<AiConversationSaveResultDto>("ai_conversation_save", { request });
+    } catch (error) {
+      throw toHavenError(error);
+    }
+  }
+
+  async aiConversationDelete(
+    request: AiConversationDeleteRequest,
+  ): Promise<AiConversationMutationResultDto> {
+    try {
+      return await invoke<AiConversationMutationResultDto>("ai_conversation_delete", { request });
+    } catch (error) {
+      throw toHavenError(error);
+    }
+  }
+
+  async aiConversationClear(): Promise<AiConversationMutationResultDto> {
+    try {
+      return await invoke<AiConversationMutationResultDto>("ai_conversation_clear");
     } catch (error) {
       throw toHavenError(error);
     }

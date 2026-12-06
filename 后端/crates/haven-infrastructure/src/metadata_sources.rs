@@ -31,10 +31,18 @@ use crate::http_security::{HttpTargetError, pin_client_builder, resolve_public_h
 mod artwork;
 
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(6);
-const CONNECT_TIMEOUT: Duration = Duration::from_millis(1_500);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_REDIRECTS: usize = 3;
-const SOURCE_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+// Public APIs distinguish application clients from interactive browsers. A
+// browser identity sends MangaDex API requests to an interactive challenge and
+// causes Wikimedia to throttle the same requests that an identified client can
+// read normally.
+const SOURCE_USER_AGENT: &str = concat!(
+    "Haven/",
+    env!("CARGO_PKG_VERSION"),
+    " (+https://github.com/Knight-ask-art/Haven)"
+);
 
 const TVMAZE_URL: &str = "https://api.tvmaze.com/search/shows";
 const BANGUMI_URL: &str = "https://api.bgm.tv/v0/search/subjects";
@@ -67,7 +75,11 @@ const ANILIST_SEARCH_QUERY: &str = r#"
 /// 固定公开 metadata Provider 的 sourceId 快照。保留该公开常量供诊断/测试使用；
 /// 运行时覆盖校验使用下面的 `METADATA_SOURCE_KINDS`，并由同一数组驱动参与者工厂，
 /// 避免“清单更新了但工厂忘记注册”时仍被误判为已接入。
-pub const METADATA_SOURCE_IDS: [&str; 12] = [
+pub const METADATA_SOURCE_IDS: [&str; 16] = [
+    "webtoon",
+    "xkcd",
+    "guwendao",
+    "kuaikan",
     "tvmaze",
     "bangumi",
     "anilist",
@@ -84,7 +96,11 @@ pub const METADATA_SOURCE_IDS: [&str; 12] = [
 
 pub const M3U_SOURCE_ID: &str = "m3u";
 
-const METADATA_SOURCE_KINDS: [MetadataSourceKind; 12] = [
+const METADATA_SOURCE_KINDS: [MetadataSourceKind; 16] = [
+    MetadataSourceKind::Webtoon,
+    MetadataSourceKind::Xkcd,
+    MetadataSourceKind::Guwendao,
+    MetadataSourceKind::Kuaikan,
     MetadataSourceKind::Tvmaze,
     MetadataSourceKind::Bangumi,
     MetadataSourceKind::Anilist,
@@ -120,6 +136,11 @@ pub fn validate_builtin_search_coverage() -> Result<(), AppError> {
         .iter()
         .map(|source| source.source_id())
         .chain(["cms10", M3U_SOURCE_ID])
+        .chain(
+            haven_application::services::source_registry::BUILTIN_VIDEO_ENDPOINTS
+                .into_iter()
+                .map(|(source_id, _)| source_id),
+        )
         .chain(crate::opds::OPDS_SOURCE_IDS)
         .collect();
     if catalog != registered {
@@ -148,6 +169,10 @@ pub fn validate_builtin_search_coverage() -> Result<(), AppError> {
 
 #[derive(Debug, Clone, Copy)]
 enum MetadataSourceKind {
+    Webtoon,
+    Xkcd,
+    Guwendao,
+    Kuaikan,
     Tvmaze,
     Bangumi,
     Anilist,
@@ -165,6 +190,10 @@ enum MetadataSourceKind {
 impl MetadataSourceKind {
     fn source_id(self) -> &'static str {
         match self {
+            Self::Webtoon => "webtoon",
+            Self::Xkcd => "xkcd",
+            Self::Guwendao => "guwendao",
+            Self::Kuaikan => "kuaikan",
             Self::Tvmaze => "tvmaze",
             Self::Bangumi => "bangumi",
             Self::Anilist => "anilist",
@@ -186,6 +215,10 @@ impl MetadataSourceKind {
     /// `UserProvidedSource` policy and stays on its registered origin.
     fn fixed_host(self) -> &'static str {
         match self {
+            Self::Webtoon => "www.webtoons.com",
+            Self::Xkcd => "xkcd.com",
+            Self::Guwendao => "m.guwendao.net",
+            Self::Kuaikan => "search.kkmh.com",
             Self::Tvmaze => "api.tvmaze.com",
             Self::Bangumi => "api.bgm.tv",
             Self::Anilist => "graphql.anilist.co",
@@ -215,13 +248,13 @@ impl MetadataSourceKind {
                     None | Some(QueryCategory::All) | Some(QueryCategory::Video)
                 )
             }
-            Self::Gutenberg | Self::InternetArchive => {
+            Self::Guwendao | Self::Gutenberg | Self::InternetArchive => {
                 matches!(
                     category,
                     None | Some(QueryCategory::All) | Some(QueryCategory::Book)
                 )
             }
-            Self::Mangadex => {
+            Self::Mangadex | Self::Kuaikan | Self::Webtoon | Self::Xkcd => {
                 matches!(
                     category,
                     None | Some(QueryCategory::All) | Some(QueryCategory::Comic)
@@ -255,7 +288,11 @@ fn provider_supports_category(source_id: &str, category: &str) -> bool {
         return source.supports_category(Some(query_category));
     }
     match source_id {
-        "cms10" | M3U_SOURCE_ID => query_category == QueryCategory::Video,
+        id if id == M3U_SOURCE_ID
+            || haven_application::services::source_registry::is_cms10_source(id) =>
+        {
+            query_category == QueryCategory::Video
+        }
         id if crate::opds::OPDS_SOURCE_IDS.contains(&id) => query_category == QueryCategory::Book,
         _ => false,
     }
@@ -347,6 +384,19 @@ impl MetadataClient {
         accept: &str,
         fixed_source: Option<MetadataSourceKind>,
     ) -> Result<Vec<u8>, AppError> {
+        self.send_limited_with_url(method, url, payload, accept, fixed_source)
+            .await
+            .map(|(body, _)| body)
+    }
+
+    async fn send_limited_with_url(
+        &self,
+        method: reqwest::Method,
+        url: &str,
+        payload: Option<&Value>,
+        accept: &str,
+        fixed_source: Option<MetadataSourceKind>,
+    ) -> Result<(Vec<u8>, String), AppError> {
         let policy = if fixed_source.is_some() {
             HttpUrlPolicy::SourceEndpoint
         } else {
@@ -447,7 +497,7 @@ impl MetadataClient {
                 }
                 body.extend_from_slice(chunk.as_ref());
             }
-            return Ok(body);
+            return Ok((body, current.to_string()));
         }
         Err(source_unavailable("来源重定向次数过多"))
     }
@@ -460,12 +510,45 @@ impl MetadataClient {
         is_cancelled: &(dyn Fn() -> bool + Send + Sync),
     ) -> Result<Vec<WorkCardDto>, AppError> {
         let drafts = match source {
+            MetadataSourceKind::Webtoon | MetadataSourceKind::Xkcd => {
+                let client = Arc::new(crate::online_sources::OnlineContentClient::new()?);
+                let rows = if matches!(source, MetadataSourceKind::Webtoon) {
+                    crate::webtoon::Webtoon::new(client)
+                        .search(query, limit)
+                        .await?
+                } else {
+                    crate::xkcd::Xkcd::new(client).search(query, limit).await?
+                };
+                Ok(rows.into_iter().map(|(id,title)| artwork::CardDraft::new(card(source.source_id(), &id, title, Some(if matches!(source, MetadataSourceKind::Webtoon) { "繁體中文公開章節；僅免登入內容" } else { "英文漫画；官方归档标题筛选，仅官方静态图片，不提供互动或动画体验" }.into()), None, (ContentCategory::Comic, MediaTypeDto::Comic), None))).collect())
+            }
+            MetadataSourceKind::Kuaikan => self.search_kuaikan(query, limit).await,
             MetadataSourceKind::Tvmaze => self.search_tvmaze(query, limit).await,
             MetadataSourceKind::Bangumi => self.search_bangumi(query, limit).await,
             MetadataSourceKind::Anilist => self.search_anilist(query, limit).await,
             MetadataSourceKind::Itunes => self.search_itunes(query, limit).await,
             MetadataSourceKind::Gutenberg => self.search_gutenberg(query, limit).await,
             MetadataSourceKind::InternetArchive => self.search_internet_archive(query, limit).await,
+            MetadataSourceKind::Guwendao => {
+                let client = crate::online_sources::OnlineContentClient::new()?;
+                let query = query.trim().to_lowercase();
+                Ok(crate::book_sources::catalog(&client)
+                    .await?
+                    .into_iter()
+                    .filter(|(_, title)| title.to_lowercase().contains(&query))
+                    .take(limit as usize)
+                    .map(|(id, title)| {
+                        artwork::CardDraft::new(card(
+                            "guwendao",
+                            &id,
+                            title,
+                            Some("公开古籍目录标题筛选；完整正文使用文章阅读器".to_owned()),
+                            None,
+                            (ContentCategory::Book, MediaTypeDto::Article),
+                            None,
+                        ))
+                    })
+                    .collect())
+            }
             MetadataSourceKind::Mangadex => self.search_mangadex(query, limit).await,
             MetadataSourceKind::Arxiv => self.search_arxiv(query, limit).await,
             MetadataSourceKind::EuropePmc => self.search_europe_pmc(query, limit).await,
@@ -736,7 +819,14 @@ impl MetadataClient {
         // 该响应不携带任何图片字段，因此这里保持空海报：IA 的派生封面端点会
         // 跳到另一个主机，受控出站策略按已登记主机作用域会拒绝该跳转，登记它
         // 只会得到一张永远加载不出来的海报。
-        let archive_query = format!("title:({}) AND mediatype:texts", query.trim());
+        // Quote input so punctuation cannot inject Advanced Search operators.
+        // Historical texts only, never lending/print-disabled collections;
+        // detail additionally requires an explicit public-domain license.
+        let phrase = query.replace(['\\', '"'], " ");
+        let archive_query = format!(
+            "title:\"{}\" AND mediatype:texts AND year:[1600 TO 1928] AND NOT collection:(inlibrary OR printdisabled OR internetarchivebooks)",
+            phrase.trim()
+        );
         let url = format!(
             "{INTERNET_ARCHIVE_URL}?q={}&fl%5B%5D=identifier&fl%5B%5D=title&fl%5B%5D=description&fl%5B%5D=year&rows={limit}&page=1&output=json",
             urlencode(&archive_query)
@@ -759,9 +849,61 @@ impl MetadataClient {
                     "archive",
                     &external_id,
                     title,
-                    stringish_field(item, "description").map(|v| clean_text(&v)),
+                    Some(
+                        "公共领域图书；导入时核验公开 PDF，受限或无 PDF 条目将明确拒绝".to_owned(),
+                    ),
                     year_from_value(item.get("year")),
-                    (ContentCategory::Book, MediaTypeDto::Book),
+                    (ContentCategory::Book, MediaTypeDto::Article),
+                    None,
+                )))
+            })
+            .collect())
+    }
+
+    async fn search_kuaikan(
+        &self,
+        query: &str,
+        limit: u32,
+    ) -> Result<Vec<artwork::CardDraft>, AppError> {
+        let value = self
+            .get_json(
+                &format!(
+                    "https://search.kkmh.com/search/complex?q={}",
+                    urlencode(query)
+                ),
+                MetadataSourceKind::Kuaikan,
+            )
+            .await?;
+        if value["code"].as_u64() != Some(200) {
+            return Err(source_unavailable("快看搜索暂不可用"));
+        }
+        let items = value["data"]["topic"]["hit"]
+            .as_array()
+            .ok_or_else(|| source_unavailable("快看搜索返回结构异常"))?;
+        Ok(items
+            .iter()
+            .take(limit as usize)
+            .filter_map(|item| {
+                // Only comic topics are content candidates; other search blocks and
+                // prose/animation carriers must not become comic resources.
+                if item["content_carrier"].as_u64() != Some(0) {
+                    return None;
+                }
+                let id = item["id"].as_u64()?.to_string();
+                if !crate::kuaikan::numeric_id(&id) {
+                    return None;
+                }
+                let title = item["title"].as_str()?.trim();
+                if title.is_empty() || title.len() > 4096 {
+                    return None;
+                }
+                Some(artwork::CardDraft::new(card(
+                    "kuaikan",
+                    &id,
+                    title.to_owned(),
+                    item["description"].as_str().map(clean_text),
+                    None,
+                    (ContentCategory::Comic, MediaTypeDto::Comic),
                     None,
                 )))
             })
@@ -774,7 +916,7 @@ impl MetadataClient {
         limit: u32,
     ) -> Result<Vec<artwork::CardDraft>, AppError> {
         let url = format!(
-            "{MANGADEX_URL}?title={}&limit={limit}&includes[]=cover_art",
+            "{MANGADEX_URL}?title={}&limit={limit}&includes[]=cover_art&includes[]=author",
             urlencode(query)
         );
         let value = self.get_json(&url, MetadataSourceKind::Mangadex).await?;
@@ -794,10 +936,7 @@ impl MetadataClient {
         query: &str,
         limit: u32,
     ) -> Result<Vec<artwork::CardDraft>, AppError> {
-        let url = format!(
-            "{ARXIV_URL}?search_query=all:{}&start=0&max_results={limit}",
-            urlencode(query)
-        );
+        let url = arxiv_search_url(query, limit);
         let xml = self.get_text(&url, MetadataSourceKind::Arxiv).await?;
         let entries = parse_arxiv_entries(&xml);
         Ok(entries
@@ -868,10 +1007,7 @@ impl MetadataClient {
         query: &str,
         limit: u32,
     ) -> Result<Vec<artwork::CardDraft>, AppError> {
-        let url = format!(
-            "{WIKISOURCE_URL}?action=query&list=search&srsearch={}&srlimit={limit}&format=json&formatversion=2",
-            urlencode(query)
-        );
+        let url = wikisource_search_url(query, limit);
         let value = self.get_json(&url, MetadataSourceKind::Wikisource).await?;
         let items = value
             .get("query")
@@ -889,7 +1025,8 @@ impl MetadataClient {
                     "wikisource",
                     &title,
                     title.clone(),
-                    string_field(item, "snippet").map(|v| clean_text(&v)),
+                    string_field(item, "snippet")
+                        .map(|v| crate::online_sources::html_to_plain_paragraphs(&v).join(" ")),
                     None,
                     (ContentCategory::Periodical, MediaTypeDto::Article),
                     None,
@@ -971,17 +1108,6 @@ impl MetadataClient {
                 )))
             })
             .collect())
-    }
-
-    async fn fetch_limited_url(&self, url: &str) -> Result<Vec<u8>, AppError> {
-        self.send_limited(
-            reqwest::Method::GET,
-            url,
-            None,
-            "application/vnd.apple.mpegurl,application/x-mpegurl,text/plain;q=0.9,*/*;q=0.1",
-            None,
-        )
-        .await
     }
 }
 
@@ -1091,6 +1217,8 @@ pub struct M3uSearchParticipant {
     client: Arc<MetadataClient>,
 }
 
+mod m3u_runtime;
+
 impl M3uSearchParticipant {
     pub fn new(registry: SourceRegistryService, client: Arc<MetadataClient>) -> Self {
         Self { registry, client }
@@ -1101,6 +1229,21 @@ impl M3uSearchParticipant {
 impl SearchSourceParticipant for M3uSearchParticipant {
     fn source_id(&self) -> &str {
         M3U_SOURCE_ID
+    }
+
+    fn id_prefix(&self) -> Option<&str> {
+        Some(haven_application::services::source_registry::CUSTOM_M3U_SOURCE_PREFIX)
+    }
+
+    async fn search_for(
+        &self,
+        source_id: &str,
+        query: &str,
+        limit: u32,
+        is_cancelled: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<Vec<WorkCardDto>, AppError> {
+        self.search_playlist(source_id, query, limit, is_cancelled)
+            .await
     }
 
     fn supports_category(&self, category: Option<QueryCategory>) -> bool {
@@ -1116,38 +1259,12 @@ impl SearchSourceParticipant for M3uSearchParticipant {
         limit: u32,
         is_cancelled: &(dyn Fn() -> bool + Send + Sync),
     ) -> Result<Vec<WorkCardDto>, AppError> {
-        let Some(endpoint) = self.registry.endpoint("m3u").await? else {
-            return Ok(Vec::new());
-        };
-        if is_cancelled() {
-            return Ok(Vec::new());
-        }
-        let body = self.client.fetch_limited_url(&endpoint).await?;
-        let text = String::from_utf8(body).map_err(|_| source_unavailable("M3U 编码无法读取"))?;
-        let needle = query.trim().to_lowercase();
-        Ok(parse_m3u_entries(&text)
-            .into_iter()
-            .filter(|entry| entry.title.to_lowercase().contains(&needle))
-            .take(limit as usize)
-            .map(|entry| {
-                let key = format!("{}\u{1}{}", entry.title, entry.url);
-                card(
-                    M3U_SOURCE_ID,
-                    // Keep the title/URL pair inside the opaque candidate
-                    // payload. Hashing it here would make the import side
-                    // unable to recover the validated stream URL.
-                    &key,
-                    entry.title,
-                    entry.group,
-                    None,
-                    (ContentCategory::Video, MediaTypeDto::Series),
-                    None,
-                )
-            })
-            .collect())
+        self.search_playlist(M3U_SOURCE_ID, query, limit, is_cancelled)
+            .await
     }
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct M3uEntry {
     title: String,
@@ -1155,59 +1272,18 @@ struct M3uEntry {
     group: Option<String>,
 }
 
+#[cfg(test)]
 fn parse_m3u_entries(text: &str) -> Vec<M3uEntry> {
-    let mut entries = Vec::new();
-    let mut pending: Option<(String, Option<String>)> = None;
-    for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
-        if line.starts_with("#EXTINF") {
-            let title = extinf_title(line)
-                .filter(|title| !title.is_empty())
-                .map(str::to_owned)
-                .or_else(|| attribute(line, "tvg-name"))
-                .unwrap_or_else(|| "未命名频道".to_owned());
-            pending = Some((title, attribute(line, "group-title")));
-        } else if !line.starts_with('#') {
-            if let Some((title, group)) = pending.take() {
-                // M3U is a user-configured source, so a LAN channel URL must
-                // survive the parse filter. The strict default media policy
-                // would drop exactly the personal/self-hosted entries the user
-                // registered; link-local, reserved and metadata targets stay
-                // denied by the shared policy itself.
-                if parse_http_url(line, HttpUrlPolicy::UserProvidedSource).is_ok() {
-                    entries.push(M3uEntry {
-                        title,
-                        url: line.to_owned(),
-                        group,
-                    });
-                }
-            }
-        }
-    }
-    entries
-}
-
-/// `#EXTINF` 行里标题的起点：**引号外的第一个逗号**之后。
-///
-/// 属性值可能自带逗号（`group-title="News, International"`），按第一个逗号盲切会把
-/// 属性内容粘进标题；最后一个逗号也不对，标题本身可以含逗号。
-fn extinf_title(line: &str) -> Option<&str> {
-    let mut quoted = false;
-    for (index, ch) in line.char_indices() {
-        match ch {
-            '"' => quoted = !quoted,
-            ',' if !quoted => return Some(line[index + 1..].trim()),
-            _ => {}
-        }
-    }
-    None
-}
-
-fn attribute(line: &str, name: &str) -> Option<String> {
-    let needle = format!("{name}=\"");
-    let start = line.find(&needle)? + needle.len();
-    let end = line[start..].find('"')? + start;
-    let value = line[start..end].trim();
-    (!value.is_empty()).then(|| value.to_owned())
+    haven_application::services::source_registry::parse_m3u(text)
+        .unwrap()
+        .channels
+        .into_iter()
+        .map(|entry| M3uEntry {
+            title: entry.title,
+            url: entry.url,
+            group: entry.group,
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1442,22 +1518,37 @@ fn local_name(raw: &[u8]) -> String {
 fn mangadex_draft(item: &Value) -> Option<artwork::CardDraft> {
     let id = string_field(item, "id")?;
     let attrs = item.get("attributes")?;
-    let title = localized_title(attrs.get("title")?)?;
-    Some(
-        artwork::CardDraft::new(card(
-            "mangadex",
-            &id,
-            title,
-            attrs
-                .get("description")
-                .and_then(localized_title)
-                .map(|v| clean_text(&v)),
-            year_from_value(attrs.get("year")),
-            (ContentCategory::Comic, MediaTypeDto::Comic),
-            None,
-        ))
-        .with_poster(artwork::mangadex_poster(&id, item)),
-    )
+    let titles = crate::mangadex_titles::manga_titles(attrs)?;
+    let mut work = card(
+        "mangadex",
+        &id,
+        titles.display,
+        attrs
+            .get("description")
+            .and_then(localized_title)
+            .map(|value| clean_text(&value)),
+        year_from_value(attrs.get("year")),
+        (ContentCategory::Comic, MediaTypeDto::Comic),
+        None,
+    );
+    work.original_title = titles.original;
+    let mut authors: Vec<String> = item
+        .get("relationships")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|relationship| relationship.get("type").and_then(Value::as_str) == Some("author"))
+        .filter_map(|relationship| {
+            relationship
+                .get("attributes")
+                .and_then(|attrs| string_field(attrs, "name"))
+        })
+        .collect();
+    authors.sort();
+    authors.dedup();
+    work.authors = (!authors.is_empty()).then_some(authors);
+    work.alternate_titles = (!titles.alternatives.is_empty()).then_some(titles.alternatives);
+    Some(artwork::CardDraft::new(work).with_poster(artwork::mangadex_poster(&id, item)))
 }
 
 fn localized_title(value: &Value) -> Option<String> {
@@ -1530,17 +1621,54 @@ fn clean_text(value: &str) -> String {
     value.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+fn wikisource_search_url(query: &str, limit: u32) -> String {
+    // Search work titles, not incidental words in the full text. Quote input
+    // so user punctuation cannot turn into MediaWiki search operators.
+    let phrase = query.replace(['\\', '"'], " ");
+    format!(
+        "{WIKISOURCE_URL}?action=query&list=search&srnamespace=0&srsearch={}&srlimit={limit}&format=json&formatversion=2",
+        urlencode(&format!("intitle:\"{phrase}\""))
+    )
+}
+
+fn arxiv_search_url(query: &str, limit: u32) -> String {
+    // A work search is a title phrase. `all:` matched incidental abstract words
+    // and could fill the first page before the named paper was ever returned.
+    let phrase = query.replace(['\\', '"'], " ");
+    format!(
+        "{ARXIV_URL}?search_query={}&start=0&max_results={limit}&sortBy=relevance",
+        urlencode(&format!("ti:\"{phrase}\""))
+    )
+}
+
 fn stable_key(value: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(value.as_bytes());
     crate::lower_hex(&hasher.finalize())[..24].to_owned()
 }
 
-fn candidate_id(source_id: &str, external_id: &str) -> String {
-    if matches!(
+fn has_content_import(source_id: &str) -> bool {
+    if source_id.starts_with(haven_application::services::source_registry::CUSTOM_M3U_SOURCE_PREFIX)
+    {
+        return true;
+    }
+    matches!(
         source_id,
-        "mangadex" | "arxiv" | "europepmc" | "wikisource" | M3U_SOURCE_ID
-    ) {
+        "guwendao"
+            | "archive"
+            | "webtoon"
+            | "xkcd"
+            | "kuaikan"
+            | "mangadex"
+            | "arxiv"
+            | "europepmc"
+            | "wikisource"
+            | M3U_SOURCE_ID
+    )
+}
+
+fn candidate_id(source_id: &str, external_id: &str) -> String {
+    if has_content_import(source_id) {
         return format!(
             "{}{}-{}",
             CONTENT_CANDIDATE_PREFIX,
@@ -1605,9 +1733,12 @@ fn card(
     provider: Option<ExternalIdProviderDto>,
 ) -> WorkCardDto {
     WorkCardDto {
+        authors: None,
+        source_importable: Some(has_content_import(source_id)),
         work_id: candidate_id(source_id, external_id),
         title,
         original_title: None,
+        alternate_titles: None,
         description,
         categories: vec![category],
         available_media_types: vec![media_type],
@@ -1619,6 +1750,7 @@ fn card(
         favorite: false,
         progress: None,
         primary_action: None,
+        source_reference: None,
         external_ids: provider
             .map(|provider| {
                 vec![ExternalIdDto {
@@ -1657,8 +1789,76 @@ mod tests {
     use std::sync::Mutex;
 
     #[test]
+    fn search_projection_reports_real_import_support_separately_from_identity() {
+        for (source, expected) in [
+            ("mangadex", true),
+            ("kuaikan", true),
+            ("wikisource", true),
+            ("tvmaze", false),
+            ("bangumi", false),
+        ] {
+            let result = card(
+                source,
+                "42",
+                "三体".into(),
+                None,
+                None,
+                (ContentCategory::Comic, MediaTypeDto::Comic),
+                None,
+            );
+            assert_eq!(result.source_importable, Some(expected), "{source}");
+        }
+    }
+
+    #[test]
+    fn wikisource_search_is_title_scoped_and_snippets_are_plain_text() {
+        let url = reqwest::Url::parse(&wikisource_search_url("会友\" OR foo\\bar", 20)).unwrap();
+        let params = url
+            .query_pairs()
+            .collect::<std::collections::HashMap<_, _>>();
+        assert_eq!(params.get("srnamespace").map(|v| v.as_ref()), Some("0"));
+        assert_eq!(
+            params.get("srsearch").map(|v| v.as_ref()),
+            Some("intitle:\"会友  OR foo bar\"")
+        );
+        let snippet = "被告：胡<span class=\"searchmatch\">会友</span>，男 &amp; 女";
+        assert_eq!(
+            crate::online_sources::html_to_plain_paragraphs(snippet).join(" "),
+            "被告：胡会友，男 & 女"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "explicit live public-provider search smoke"]
+    async fn kuaikan_public_search_live_smoke() {
+        let client = MetadataClient::new().unwrap();
+        let cards = client
+            .search(MetadataSourceKind::Kuaikan, "错撩", 5, &|| false)
+            .await
+            .unwrap();
+        assert!(!cards.is_empty());
+        let raw = serde_json::to_string(&cards).unwrap();
+        assert!(raw.contains("错撩"));
+        assert!(raw.contains("content-candidate-kuaikan-21881"));
+        assert!(
+            !raw.contains("https://"),
+            "search cards contain backend candidate handles only"
+        );
+        println!(
+            "kuaikan public search returned {} typed candidate(s)",
+            cards.len()
+        );
+    }
+
+    #[test]
     fn all_fixed_sources_have_real_participants() {
-        assert_eq!(METADATA_SOURCE_IDS.len(), 12);
+        assert_eq!(
+            candidate_id("webtoon", "zh-hant:160"),
+            "content-candidate-webtoon-zh-hant%3A160"
+        );
+        assert_eq!(candidate_id("xkcd", "614"), "content-candidate-xkcd-614");
+        assert_eq!(METADATA_SOURCE_IDS.len(), 16);
+        assert!(METADATA_SOURCE_IDS.contains(&"kuaikan"));
         assert!(METADATA_SOURCE_IDS.contains(&"mangadex"));
         assert!(METADATA_SOURCE_IDS.contains(&"europepmc"));
         assert!(METADATA_SOURCE_IDS.contains(&"wikisource"));
@@ -1714,9 +1914,15 @@ mod tests {
     }
 
     #[test]
-    fn parses_m3u_only_pairs_and_filters_non_http() {
+    fn parses_m3u_pairs_and_rejects_non_http() {
+        assert!(
+            haven_application::services::source_registry::parse_m3u(
+                "#EXTM3U\n#EXTINF:-1,Offline\nfile:///tmp/nope"
+            )
+            .is_err()
+        );
         let entries = parse_m3u_entries(
-            "#EXTM3U\n#EXTINF:-1 tvg-name=\"News\" group-title=\"Live\",News\nhttps://cdn.example/news.m3u8\n#EXTINF:-1,Offline\nfile:///tmp/nope\n#EXTINF:-1,LAN\nhttp://127.0.0.1:8080/live.m3u8\n",
+            "#EXTM3U\n#EXTINF:-1 tvg-name=\"News\" group-title=\"Live\",News\nhttps://cdn.example/news.m3u8\n#EXTINF:-1,LAN\nhttp://127.0.0.1:8080/live.m3u8\n",
         );
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].title, "News");
@@ -1842,6 +2048,26 @@ mod tests {
                 "AniList 查询必须请求封面字段 {field}，否则搜索响应不会带回海报地址"
             );
         }
+    }
+
+    #[test]
+    fn named_paper_search_is_a_quoted_title_phrase_not_incidental_abstract_words() {
+        let url = reqwest::Url::parse(&arxiv_search_url("Attention Is All You Need", 10)).unwrap();
+        let parameters: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+        assert_eq!(
+            parameters["search_query"],
+            "ti:\"Attention Is All You Need\""
+        );
+        assert_eq!(parameters["sortBy"], "relevance");
+        let injected = reqwest::Url::parse(&arxiv_search_url("paper\" OR all:secret", 10)).unwrap();
+        assert_eq!(
+            injected
+                .query_pairs()
+                .find(|(key, _)| key == "search_query")
+                .unwrap()
+                .1,
+            "ti:\"paper  OR all:secret\""
+        );
     }
 
     #[test]

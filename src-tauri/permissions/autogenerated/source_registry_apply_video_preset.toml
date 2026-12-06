@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-source-registry-apply-video-preset"
+description = "Enables the source_registry_apply_video_preset command without any pre-configured scope."
+commands.allow = ["source_registry_apply_video_preset"]
+
+[[permission]]
+identifier = "deny-source-registry-apply-video-preset"
+description = "Denies the source_registry_apply_video_preset command without any pre-configured scope."
+commands.deny = ["source_registry_apply_video_preset"]

@@ -51,6 +51,21 @@ pub async fn source_registry_set(
     run_blocking(move || async move { run_source_registry_set(&registry, request).await }).await
 }
 
+/// 明确应用后端维护的影视预设，端点不经过前端或 IPC 响应。
+#[tauri::command]
+pub async fn source_registry_apply_video_preset(
+    state: State<'_, AppState>,
+) -> Result<SourceRegistrySetResult, ErrorDto> {
+    let registry = state.source_registry.clone();
+    run_blocking(move || async move {
+        registry
+            .apply_video_preset()
+            .await
+            .map_err(|e| to_error_dto(&e))
+    })
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

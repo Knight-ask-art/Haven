@@ -14,6 +14,8 @@ import { getHavenClient } from "@/lib/ipc/runtime";
 import { HavenError, toHavenError } from "@/lib/ipc/errors";
 import type {
   QueryCategory,
+  SourceCandidateAssessRequest,
+  SourceCandidateAssessmentDto,
   SearchSourceEvent,
   SearchStartResultDto,
   SourceWorkImportRequest,
@@ -22,6 +24,16 @@ import type {
 
 /** 已有一个同条件操作尚未结束、本次订阅无法获得完整历史时的特性错误码。 */
 export const SOURCE_SEARCH_BUSY_CODE = "SOURCE_SEARCH_BUSY";
+
+export async function assessSourceCandidate(request: SourceCandidateAssessRequest): Promise<SourceCandidateAssessmentDto> {
+  const result = await getHavenClient().sourceCandidateAssess(request);
+  if (result.schemaVersion !== 1 || result.operationId !== request.operationId || result.index !== request.index ||
+      !["detail_ready", "catalog_ready", "sample_fetched", "unavailable", "unsupported"].includes(result.stage) ||
+      !Number.isFinite(result.checkedAtMs) || !Number.isFinite(result.latencyMs) || result.latencyMs < 0) {
+    throw new HavenError({ code: "INVALID_RESPONSE", userMessage: "来源检查响应无效，请重试", retryable: true });
+  }
+  return result;
+}
 
 function sourceSearchBusyError(): HavenError {
   return new HavenError({

@@ -8,6 +8,7 @@ import { recordHistory } from "@/lib/havenState"
 import { getHavenClientMode, type HavenClientMode } from "@/lib/ipc/runtime"
 import { HavenError, toHavenError, type HavenError as HavenErrorDto } from "@/lib/ipc/errors"
 import { useMediaSession } from "@/features/session/useMediaSession"
+import { StoredSourcePicker } from "@/features/session/components/StoredSourcePicker"
 import { fetchSessionResource } from "@/features/session/ipc/resource-fetch"
 import {
   loadDemoBookReaderBookmarks,
@@ -323,7 +324,8 @@ function BookReaderExperience({ clientMode }: { clientMode: ActiveBookReaderMode
 
   // Session + 进度：Tauri 环境接真实 useMediaSession（engine=reader）；
   // 浏览器演示环境保持既有静态演示内容。
-  const { state, retry, registerReleaseBarrier } = useMediaSession(mediaItemId, "reader")
+  const [sourceChoice, setSourceChoice] = useState<{ mediaItemId: string; resourceId?: string } | null>(null)
+  const { state, retry, registerReleaseBarrier } = useMediaSession(mediaItemId, "reader", sourceChoice?.mediaItemId === mediaItemId ? sourceChoice?.resourceId : undefined)
   const sessionView = selectReaderSessionView(state, mediaItemId)
   const sessionContentUri = sessionView.contentUri
   const preferenceEditionId = state.status === "ready" && state.session.mediaItemId === mediaItemId
@@ -1223,9 +1225,17 @@ function BookReaderExperience({ clientMode }: { clientMode: ActiveBookReaderMode
           </div>
         </div>
         <div className="flex items-center gap-1">
-          <button type="button" onClick={() => setDrawerOpen((open) => !open)} disabled={Boolean(pdfSource)} aria-label="打开章节目录与书签" className={cn("flex h-9 w-9 items-center justify-center rounded-full transition-colors hover:bg-black/[0.06] disabled:cursor-not-allowed disabled:opacity-35 dark:hover:bg-white/[0.08]", drawerOpen && "bg-primary/10 text-primary")}><ListTree className="h-[17px] w-[17px]" /></button>
-          <button type="button" onClick={() => setSettingsOpen((open) => !open)} aria-label="打开阅读排版设置" className={cn("flex h-9 w-9 items-center justify-center rounded-full text-sm font-bold transition-colors hover:bg-black/[0.06] dark:hover:bg-white/[0.08]", settingsOpen && "bg-primary/10 text-primary")}>aA</button>
-          <button type="button" onClick={toggleBookmark} disabled={!contentReady || Boolean(pdfSource) || isBookmarkPending || (tauriRuntime && !markersLoaded)} aria-label={isBookmarked ? "取消书签" : "添加书签"} className={cn("flex h-9 w-9 items-center justify-center rounded-full transition-colors hover:bg-black/[0.06] disabled:cursor-not-allowed disabled:opacity-35 dark:hover:bg-white/[0.08]", isBookmarked && "bg-primary/10 text-primary")}><Bookmark className={cn("h-[17px] w-[17px]", isBookmarked && "fill-current")} /></button>
+          {tauriRuntime && state.status === "ready" && state.session.mediaItemId === mediaItemId && <StoredSourcePicker session={state.session} editions beforeSwitch={async () => {
+            const controller = progressControllerRef.current ?? pdfProgressControllerRef.current
+            if (!controller) throw new Error("阅读进度尚未就绪")
+            await controller.flushStrict()
+          }} onSelect={(target, resourceId, engine) => {
+            setSourceChoice({ mediaItemId: target, resourceId })
+            if (target !== mediaItemId) navigate(`/${engine === "article" ? "article" : "reader"}/${target}`)
+          }} />}
+          {!pdfSource && <button type="button" onClick={() => setDrawerOpen((open) => !open)} aria-label="打开章节目录与书签" className={cn("flex h-9 w-9 items-center justify-center rounded-full transition-colors hover:bg-black/[0.06] dark:hover:bg-white/[0.08]", drawerOpen && "bg-primary/10 text-primary")}><ListTree className="h-[17px] w-[17px]" /></button>}
+          {!pdfSource && <button type="button" onClick={() => setSettingsOpen((open) => !open)} aria-label="打开阅读排版设置" className={cn("flex h-9 w-9 items-center justify-center rounded-full text-sm font-bold transition-colors hover:bg-black/[0.06] dark:hover:bg-white/[0.08]", settingsOpen && "bg-primary/10 text-primary")}>aA</button>}
+          {!pdfSource && <button type="button" onClick={toggleBookmark} disabled={!contentReady || isBookmarkPending || (tauriRuntime && !markersLoaded)} aria-label={isBookmarked ? "取消书签" : "添加书签"} className={cn("flex h-9 w-9 items-center justify-center rounded-full transition-colors hover:bg-black/[0.06] disabled:cursor-not-allowed disabled:opacity-35 dark:hover:bg-white/[0.08]", isBookmarked && "bg-primary/10 text-primary")}><Bookmark className={cn("h-[17px] w-[17px]", isBookmarked && "fill-current")} /></button>}
         </div>
       </header>
 
@@ -1301,7 +1311,7 @@ function BookReaderExperience({ clientMode }: { clientMode: ActiveBookReaderMode
             </button>
           </>
         )}
-        {contentReady && pdfSource && state.status === "ready" && <PdfReader key={`${state.session.sessionId}:${initialPosition?.key ?? ""}`} source={pdfSource} restoreLocator={(pageCount) => (
+        {contentReady && pdfSource && state.status === "ready" && <PdfReader mediaItemId={state.session.mediaItemId} key={`${state.session.sessionId}:${initialPosition?.key ?? ""}`} source={pdfSource} restoreLocator={(pageCount) => (
           restorePdfProgress(pageCount, state.session, restoredPdfProgressRef, initialPosition)
         )} onLocatorChange={(locator) => {
           const percentage = locator.pageCount <= 1 ? 0 : Math.round((locator.pageIndex / (locator.pageCount - 1)) * 100)
@@ -1364,7 +1374,7 @@ function BookReaderExperience({ clientMode }: { clientMode: ActiveBookReaderMode
         </div>}
       </main>
 
-      {settingsOpen && (
+      {settingsOpen && !pdfSource && (
         <div className="fixed right-[16px] top-[80px] z-[65] w-[min(330px,calc(100vw-2rem))] rounded-2xl border border-black/[0.08] bg-white/95 p-5 text-[#1d1d1f] shadow-2xl backdrop-blur-2xl dark:border-white/10 dark:bg-[#17181b]/95 dark:text-white">
           <div className="flex items-center justify-between border-b border-current/10 pb-[16px]"><div><p className="text-[10px] font-semibold uppercase tracking-[0.2em] text-primary">Reading Settings</p><h2 className="mt-1 text-base font-semibold">阅读排版</h2></div><button type="button" onClick={() => setSettingsOpen(false)} aria-label="关闭排版设置" className="rounded-full p-1.5 opacity-55 hover:bg-black/[0.06] hover:opacity-100 dark:hover:bg-white/[0.08]"><X className="h-[16px] w-[16px]" /></button></div>
           <div className="mt-5 space-y-5 text-sm">
@@ -1377,7 +1387,7 @@ function BookReaderExperience({ clientMode }: { clientMode: ActiveBookReaderMode
         </div>
       )}
 
-      {drawerOpen && (
+      {drawerOpen && !pdfSource && (
         <div className="fixed inset-0 z-[60]" onClick={() => setDrawerOpen(false)}>
           <aside onClick={(event) => event.stopPropagation()} className={cn("absolute right-0 top-0 flex h-full w-[min(380px,100vw)] flex-col border-l pt-[68px] shadow-2xl backdrop-blur-2xl", isDark ? "border-white/10 bg-[#18181b]/95" : "border-black/[0.08] bg-white/95")}>
             <div className="flex items-center justify-between border-b border-current/10 px-5 py-[16px]"><div className="flex gap-1 rounded-xl bg-black/[0.05] p-1 dark:bg-white/[0.08]"><button type="button" onClick={() => setDrawerTab("toc")} className={cn("rounded-lg px-3 py-1.5 text-xs font-semibold", drawerTab === "toc" ? "bg-background shadow-sm" : "opacity-55")}>章节目录</button><button type="button" onClick={() => setDrawerTab("search")} className={cn("flex items-center gap-1 rounded-lg px-3 py-1.5 text-xs font-semibold", drawerTab === "search" ? "bg-background shadow-sm" : "opacity-55")}><Search className="h-3 w-3" />搜索</button><button type="button" onClick={() => setDrawerTab("bookmarks")} className={cn("rounded-lg px-3 py-1.5 text-xs font-semibold", drawerTab === "bookmarks" ? "bg-background shadow-sm" : "opacity-55")}>书签 {drawerBookmarks.length > 0 && `(${drawerBookmarks.length})`}</button></div><button type="button" onClick={() => setDrawerOpen(false)} aria-label="关闭目录" className="rounded-full p-[8px] opacity-55 hover:bg-black/[0.06] hover:opacity-100 dark:hover:bg-white/[0.08]"><X className="h-[16px] w-[16px]" /></button></div>

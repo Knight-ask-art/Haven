@@ -12,7 +12,7 @@ import { ArtworkImage } from "@/components/ui/haven/ArtworkImage"
 import { defaultCoverCategoryForMediaType } from "@/lib/default-cover"
 import { REPRESENTATIVE_ITEMS } from "@/features/library/components/LibraryGrid"
 import type { LibraryMediaItemData } from "@/features/library/components/MediaItem"
-import { HavenError } from "@/lib/ipc/errors"
+import { HavenError, toHavenError } from "@/lib/ipc/errors"
 import { getHavenClientMode } from "@/lib/ipc/runtime"
 import { onFavoriteChanged, setFavorite } from "../ipc/favorite-gateway"
 import { settleFavoriteMutation } from "../lib/favorite-mutation"
@@ -22,6 +22,7 @@ import { mapWorkDetailHeaderToMediaDetail } from "../lib/work-detail-mapper"
 import { canConsumeDetail, type WorkDetailState } from "../lib/work-detail-state"
 import { loadAllEditionsByWork, normalizeEditionError } from "../ipc/edition-gateway"
 import { getComicWorkChapterCatalog } from "@/features/comic/ipc/comic-work-chapter-catalog-gateway"
+import { prepareRuleComicChapter } from "@/features/comic/ipc/comic-rule-chapter-probe-gateway"
 import {
   projectComicWorkChapterRows,
   projectComicWorkEditions,
@@ -880,7 +881,9 @@ function MediaDetailExperience({ production }: { production: boolean }) {
   const [isFavoriteLoading, setIsFavoriteLoading] = useState(production)
   const [isFavoriteSaving, setIsFavoriteSaving] = useState(false)
   const editionOpenRequestRef = useRef(0)
+  const comicProbeRef = useRef<{ id: string; requestId: number } | null>(null)
   const [editionOpeningId, setEditionOpeningId] = useState<string | null>(null)
+  useEffect(() => () => { editionOpenRequestRef.current += 1; comicProbeRef.current = null }, [requestedId])
   const [isDownloadSaving, setIsDownloadSaving] = useState(false)
   const downloadActionInFlightRef = useRef<number | null>(null)
   const favoriteRequestRef = useRef(0)
@@ -1262,11 +1265,33 @@ function MediaDetailExperience({ production }: { production: boolean }) {
   }
 
   /**
-   * 生产漫画章节行直接用后端目录事实：可打开性只认 `canOpen`。不可打开的章节（暂不可用、
-   * 仅外部来源）只提示，不进入阅读器路由，避免落到没有内容授权的页面；可打开的仍走
-   * `handleEditionOpen` 的在线阅读能力校验。
+   * 后端签发 probeAction 的章节先检查并回源确认 canOpen；其余不可打开的章节只提示。
+   * 阅读导航继续经过 handleEditionOpen 的真实资源能力校验。
    */
   const handleComicChapterOpen = (row: ComicWorkChapterRow) => {
+    if (!row.canOpen && row.chapter.probeAction === "htmlRule") {
+      if (comicProbeRef.current) return
+      const operation = { id: row.id, requestId: ++editionOpenRequestRef.current }
+      comicProbeRef.current = operation
+      setEditionOpeningId(row.id)
+      void prepareRuleComicChapter({ workId: requestedId, mediaItemId: null }, row.chapter)
+        .then(async ({ catalog, chapter }) => {
+          if (editionOpenRequestRef.current !== operation.requestId) return
+          setComicCatalog(catalog)
+          const refreshed = chapter?.canOpen ? projectComicWorkChapterRows(catalog).find(item => item.id === chapter.mediaItemId) : null
+          if (!refreshed?.primaryAction) {
+            setToastMessage("章节尚不可阅读，请刷新目录后重试")
+            return
+          }
+          await handleEditionOpen(refreshed.primaryAction, refreshed.id)
+        })
+        .catch(error => { if (editionOpenRequestRef.current === operation.requestId) setToastMessage(toHavenError(error).dto.userMessage) })
+        .finally(() => {
+          if (comicProbeRef.current === operation) comicProbeRef.current = null
+          if (editionOpenRequestRef.current === operation.requestId) setEditionOpeningId(null)
+        })
+      return
+    }
     if (!row.canOpen) {
       setToastMessage("当前章节暂不可打开")
       setTimeout(() => setToastMessage(null), 2500)
@@ -1821,7 +1846,7 @@ function MediaDetailExperience({ production }: { production: boolean }) {
                 : "text-muted-foreground border-transparent hover:text-foreground"
             )}
           >
-            技术规格与来源
+            技术规格
           </button>
         </div>
 
@@ -2012,6 +2037,7 @@ function MediaDetailExperience({ production }: { production: boolean }) {
                       key={row.id}
                       row={row}
                       isOpening={editionOpeningId === row.id}
+                      probeBusy={editionOpeningId !== null}
                       onOpen={handleComicChapterOpen}
                     />
                   ))}
@@ -2143,7 +2169,7 @@ function MediaDetailExperience({ production }: { production: boolean }) {
           <div className="flex flex-col max-w-3xl">
             { !media.size && !media.specs?.resolution && !media.specs?.codec && !media.specs?.audio && !media.specs?.language && !media.specs?.wordCount && !media.specs?.frequency && !media.specs?.issn && !media.specs?.pageCount && !media.specs?.docVersion && !media.specs?.orientation ? (
               <div className="rounded-2xl border border-dashed border-border/60 px-[16px] py-12 text-center">
-                <span className="text-sm text-muted-foreground">暂无技术规格</span>
+                <span className="text-sm text-muted-foreground">当前资源尚未提供技术规格，不影响播放或阅读。</span>
               </div>
             ) : (
             <div className="flex flex-col divide-y divide-border/40">
@@ -2225,12 +2251,6 @@ function MediaDetailExperience({ production }: { production: boolean }) {
                 </div>
               )}
 
-              <div className="flex items-center justify-between py-5 gap-6">
-                <span className="text-base font-semibold text-muted-foreground whitespace-nowrap shrink-0">来源</span>
-                <span className="text-base font-bold text-emerald-500 flex items-center gap-[8px] text-right">
-                  <CheckCircle className="w-5 h-5" /> 本地媒体库已同步
-                </span>
-              </div>
               
             </div>
             )}
@@ -2258,21 +2278,24 @@ function MediaDetailExperience({ production }: { production: boolean }) {
  * 生产漫画的章节行：标题、章节号、状态、页数、进度、来源与匹配提示都直接读 Work 目录 DTO。
  * `canOpen === false` 的行不导航，与可打开项在可交互性上明确区分。
  */
-function ComicWorkChapterRowItem({ row, isOpening, onOpen }: {
+function ComicWorkChapterRowItem({ row, isOpening, probeBusy, onOpen }: {
   row: ComicWorkChapterRow
   isOpening: boolean
+  probeBusy: boolean
   onOpen: (row: ComicWorkChapterRow) => void
 }) {
+  const canProbe = !row.canOpen && row.chapter.probeAction === "htmlRule"
+  const actionable = row.canOpen || canProbe
   return (
     <div
-      onClick={() => onOpen(row)}
+      onClick={() => { if (!isOpening && !(canProbe && probeBusy)) onOpen(row) }}
       aria-busy={isOpening}
-      aria-disabled={!row.canOpen}
+      aria-disabled={!actionable || isOpening || (canProbe && probeBusy)}
       data-can-open={row.canOpen ? "true" : "false"}
       data-current={row.isCurrent ? "true" : "false"}
       className={cn(
         "flex items-center justify-between py-5 px-[16px] -mx-[16px] rounded-2xl transition-colors group gap-[16px]",
-        row.canOpen ? "hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer" : "cursor-default",
+        actionable ? "hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer" : "cursor-default",
         isOpening && "opacity-70 cursor-wait",
       )}
     >
@@ -2306,6 +2329,7 @@ function ComicWorkChapterRowItem({ row, isOpening, onOpen }: {
         </div>
       </div>
       <div className="flex items-center gap-[16px] shrink-0 pr-[32px]">
+        {canProbe && <button type="button" disabled={probeBusy} onClick={event => { event.stopPropagation(); if (!probeBusy) onOpen(row) }} className="min-h-[32px] rounded-xl border border-border px-[12px] py-[8px] text-xs font-semibold disabled:opacity-50">{isOpening ? "正在检查…" : "检查后阅读"}</button>}
         <div className="flex flex-col items-end gap-0.5">
           <span className="text-sm font-semibold text-muted-foreground">{row.pageCountLabel}</span>
           <span className="text-xs font-semibold text-muted-foreground">{row.sourceSummaryLabel}</span>

@@ -93,15 +93,22 @@ pub(crate) fn loopback_fixture_target(
 
 pub(crate) struct FixtureResponse {
     content_type: &'static str,
-    body: String,
+    body: Vec<u8>,
     location: Option<String>,
 }
 
 impl FixtureResponse {
+    pub(crate) fn epub(body: Vec<u8>) -> Self {
+        Self {
+            content_type: "application/epub+zip",
+            body,
+            location: None,
+        }
+    }
     pub(crate) fn atom(body: impl Into<String>) -> Self {
         Self {
             content_type: "application/atom+xml; charset=utf-8",
-            body: body.into(),
+            body: body.into().into_bytes(),
             location: None,
         }
     }
@@ -109,7 +116,7 @@ impl FixtureResponse {
     pub(crate) fn opensearch(body: impl Into<String>) -> Self {
         Self {
             content_type: "application/opensearchdescription+xml; charset=utf-8",
-            body: body.into(),
+            body: body.into().into_bytes(),
             location: None,
         }
     }
@@ -117,7 +124,7 @@ impl FixtureResponse {
     pub(crate) fn json(body: impl Into<String>) -> Self {
         Self {
             content_type: "application/json; charset=utf-8",
-            body: body.into(),
+            body: body.into().into_bytes(),
             location: None,
         }
     }
@@ -125,7 +132,7 @@ impl FixtureResponse {
     pub(crate) fn text(body: impl Into<String>) -> Self {
         Self {
             content_type: "text/plain; charset=utf-8",
-            body: body.into(),
+            body: body.into().into_bytes(),
             location: None,
         }
     }
@@ -133,7 +140,7 @@ impl FixtureResponse {
     pub(crate) fn redirect(location: &str) -> Self {
         Self {
             content_type: "text/plain",
-            body: String::new(),
+            body: Vec::new(),
             location: Some(location.to_owned()),
         }
     }
@@ -304,7 +311,7 @@ fn serve(
 
     let path = target.split('?').next().unwrap_or("/").to_owned();
     let fallback = FixtureResponse::text("not found");
-    let (status, response) = match routes.get(&path) {
+    let (status, response) = match routes.get(&target).or_else(|| routes.get(&path)) {
         Some(response) => (
             if response.location.is_some() {
                 "302 Found"
@@ -328,7 +335,7 @@ fn serve(
     // 写出失败（客户端提前断开）不改变夹具结论：响应已带 `Connection: close`，
     // 连接在函数返回时关闭，客户端不会等待复用。
     let _ = stream.write_all(head.as_bytes());
-    let _ = stream.write_all(response.body.as_bytes());
+    let _ = stream.write_all(&response.body);
     let _ = stream.flush();
     // 连接在函数返回时关闭。
 }

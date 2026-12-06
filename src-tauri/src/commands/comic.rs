@@ -64,7 +64,10 @@ pub async fn run_comic_work_chapter_catalog_get(
         .work_catalog_get(request)
         .await
         .map_err(|error| to_error_dto(&error))?;
-    haven_application::services::comic_catalog::work_catalog_to_dto(&catalog)
+    state
+        .comic_catalog
+        .work_catalog_dto_with_probes(&catalog)
+        .await
         .map_err(|error| to_error_dto(&error))
 }
 
@@ -90,7 +93,10 @@ pub async fn run_comic_work_chapter_catalog_refresh(
         .work_catalog_refresh_for_target(request)
         .await
         .map_err(|error| to_error_dto(&error))?;
-    haven_application::services::comic_catalog::work_catalog_to_dto(&refreshed.catalog)
+    state
+        .comic_catalog
+        .work_catalog_dto_with_probes(&refreshed.catalog)
+        .await
         .map_err(|error| to_error_dto(&error))
 }
 

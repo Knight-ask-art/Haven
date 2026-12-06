@@ -53,6 +53,19 @@ impl StreamService {
     /// 解析远端流资源。仅 Playback 引擎 + Http 定位 + 已接入的流类资源类型可开。
     /// DASH 保留为领域枚举，但当前 WebView 播放链路未完成，必须 fail-closed。
     pub async fn prepare(&self, request: SessionOpenRequest) -> Result<StreamOpenFacts, AppError> {
+        let requested_resource_id = request
+            .resource_id
+            .as_deref()
+            .map(|value| {
+                value
+                    .parse::<ResourceId>()
+                    .ok()
+                    .filter(|id| id.to_string() == value)
+                    .ok_or_else(|| {
+                        AppError::new("INVALID_ID", ErrorKind::Validation, "无效的资源 ID", false)
+                    })
+            })
+            .transpose()?;
         let media_item_id: MediaItemId = request.media_item_id.parse().map_err(|_| {
             AppError::new(
                 "INVALID_ID",
@@ -98,7 +111,9 @@ impl StreamService {
                 // "not playable" while `stream_open` still registered a grant.
                 // Both call the one shared implementation so a user-scoped M3U
                 // channel is decided identically on both sides.
-                http_stream_online_readable(resource)
+                resource.media_item_id == media_item_id
+                    && requested_resource_id.is_none_or(|id| resource.id == id)
+                    && http_stream_online_readable(resource)
                     && matches!(
                         resource.availability,
                         Availability::Available | Availability::OfflineAvailable

@@ -27,6 +27,9 @@ pub struct GoogleDrivePorts {
     pub auth: Arc<dyn CloudDriveAuthPort>,
     /// Drive 只读访问：list / stat / alt=media / about。
     pub drive: Arc<dyn CloudDrivePort>,
+    pub config: Option<
+        Arc<dyn haven_application::services::cloud_storage::oauth_config::CloudOAuthConfigPort>,
+    >,
 }
 
 impl GoogleDrivePorts {
@@ -48,7 +51,39 @@ impl GoogleDrivePorts {
             browser,
         ));
         let drive = Arc::new(GoogleDriveClient::new(transport));
-        Self { auth, drive }
+        Self {
+            auth,
+            drive,
+            config: None,
+        }
+    }
+
+    pub async fn new_with_store(
+        client_id: Option<String>,
+        client_secret: Option<SecretString>,
+        browser: Arc<dyn CloudOAuthBrowserPort>,
+        store: Arc<dyn haven_domain::credential::CredentialStore>,
+    ) -> Self {
+        let transport = Arc::new(ReqwestGoogleTransport::new());
+        let auth = Arc::new(GoogleDriveAuth::new(
+            Arc::new(GoogleOAuthTokens::new(None, None, transport.clone())),
+            browser,
+        ));
+        let config = Arc::new(
+            super::config::GoogleOAuthConfig::restore(
+                auth.clone(),
+                transport.clone(),
+                store,
+                client_id,
+                client_secret,
+            )
+            .await,
+        );
+        Self {
+            auth,
+            drive: Arc::new(GoogleDriveClient::new(transport)),
+            config: Some(config),
+        }
     }
 }
 

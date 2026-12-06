@@ -1,0 +1,21 @@
+/* Home is a single viewport; spacing contracts with the available height. */
+.haven-home > header { padding-block: clamp(12px, 3vh, 28px); }
+.haven-home > main { min-height: 0; padding-bottom: clamp(12px, 2.5vh, 32px); }
+.haven-home__hero { padding-block: clamp(8px, 2.5vh, 24px); }
+.haven-home__title { margin-top: clamp(16px, 4vh, 40px); }
+.haven-home__message { margin-top: clamp(20px, 5vh, 48px); }
+.haven-home__actions { margin-top: clamp(20px, 5vh, 48px); }
+.haven-home [aria-label="栖阅信息"] { flex-shrink: 0; padding-top: clamp(10px, 2vh, 24px); }
+@media (max-width: 1100px) {
+  .haven-home > .pointer-events-none > div { left: 70%; width: clamp(180px, 24vw, 280px); }
+}
+@media (max-height: 720px) {
+  .haven-home > header img { width: 100%; height: 100%; }
+  .haven-home > header a > span { width: 48px; height: 48px; }
+  .haven-home__title > span:first-child { font-size: clamp(48px, 13vh, 100px); }
+  .haven-home__title > span + span { margin-top: 16px; }
+  .haven-home__message { margin-top: 20px; gap: 12px; }
+  .haven-home__message > p { font-size: 20px; line-height: 1.4; }
+  .haven-home__message aside { font-size: 10px; line-height: 1.5; }
+  .haven-home__actions { margin-top: 20px; }
+}

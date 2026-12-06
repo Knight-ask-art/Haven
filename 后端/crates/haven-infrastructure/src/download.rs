@@ -1,8 +1,5 @@
-//! 本地下载 Worker。
-//!
-//! v0.1 只消费后端已经索引且明确为本地文件的 Resource，并复制到目标 Local
-//! Storage 的离线目录。远程 URL、流媒体和需要 Source Resolver 的资源会进入
-//! Failed，而不是把“可播放”错误地伪装成“可下载”。
+//! 受控下载 Worker：本地文件复制、已接入正文 Provider 与有限 HLS 离线包。
+//! 各获取方式共用任务状态、进度、取消、产物校验和离线资源提交生命周期。
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -329,6 +326,18 @@ struct OfflineResourceHandle {
 }
 
 #[derive(Clone, Copy)]
+enum AcquisitionSource<'a> {
+    Remote {
+        source_id: haven_domain::ids::SourceId,
+        remote_id: &'a str,
+    },
+    Hls {
+        url: &'a str,
+        scope: haven_common::network::StreamUrlScope,
+    },
+}
+
+#[derive(Clone, Copy)]
 struct UnavailableRemoteAcquisition;
 
 #[async_trait]
@@ -606,6 +615,11 @@ impl LocalDownloadRunner {
                 };
                 let registry = SourceRegistryService::new(self.repos.clone());
                 let endpoint = match source_key {
+                    "guwendao" => Some(crate::book_sources::GUWEN.to_owned()),
+                    "archive" => Some("https://archive.org".to_owned()),
+                    "kuaikan" => Some("https://api.kkmh.com".to_owned()),
+                    "webtoon" => Some("https://www.webtoons.com".to_owned()),
+                    "xkcd" => Some("https://xkcd.com".to_owned()),
                     "mangadex" => Some(crate::online_sources::MANGADEX_API.to_owned()),
                     "arxiv" => Some(crate::online_sources::ARXIV_API.to_owned()),
                     "europepmc" => Some(crate::online_sources::EUROPE_PMC_API.to_owned()),
@@ -620,6 +634,15 @@ impl LocalDownloadRunner {
                     })
                     .unwrap_or_else(|| "unknown-network".into());
                 (source_key.to_owned(), host)
+            }
+            ResourceLocator::Http { url }
+                if haven_application::services::resource::http_hls_downloadable(&resource) =>
+            {
+                let host = reqwest::Url::parse(url)
+                    .ok()
+                    .and_then(|url| url.host_str().map(|host| format!("http-host:{host}")))
+                    .unwrap_or_else(|| "unknown-network".to_owned());
+                ("hls".to_owned(), host)
             }
             _ => ("unknown".into(), "unknown-network".into()),
         }
@@ -678,9 +701,36 @@ impl LocalDownloadRunner {
         {
             return self
                 .run_remote_inner(
-                    task_id, &task, &resource, &storage, *source_id, remote_id, policy,
+                    task_id,
+                    &task,
+                    &resource,
+                    &storage,
+                    AcquisitionSource::Remote {
+                        source_id: *source_id,
+                        remote_id,
+                    },
+                    policy,
                 )
                 .await;
+        }
+        if let ResourceLocator::Http { url } = &resource.locator {
+            if haven_application::services::resource::http_hls_downloadable(&resource) {
+                return self
+                    .run_remote_inner(
+                        task_id,
+                        &task,
+                        &resource,
+                        &storage,
+                        AcquisitionSource::Hls {
+                            url,
+                            scope: haven_application::services::resource::resource_stream_scope(
+                                &resource,
+                            ),
+                        },
+                        policy,
+                    )
+                    .await;
+            }
         }
         let source_path = match &resource.locator {
             ResourceLocator::LocalPath { path } => {
@@ -1087,24 +1137,30 @@ impl LocalDownloadRunner {
         task: &DownloadTask,
         resource: &Resource,
         storage: &haven_domain::entities::StorageLocation,
-        source_id: haven_domain::ids::SourceId,
-        remote_id: &str,
+        source: AcquisitionSource<'_>,
         policy: DownloadPolicy,
     ) -> Result<(), DownloadWorkerFailure> {
-        let source_key = source_key_for_id(source_id)
-            .ok_or_else(|| DownloadWorkerFailure::new("DOWNLOAD_SOURCE_UNAVAILABLE", false))?;
         // The task may have been queued before the resource row changed.  Do
         // not let a worker consume a mutated SourceObject merely because its
         // locator still yields a known provider key: the persisted source_id,
         // resource type and opaque remote identity must remain one validated
         // tuple at execution time as well as at task creation time.
-        if resource.source_id != Some(source_id)
-            || validate_remote_source_object(source_key, resource.resource_type, remote_id).is_err()
+        if let AcquisitionSource::Remote {
+            source_id,
+            remote_id,
+        } = source
         {
-            return Err(DownloadWorkerFailure::new(
-                "DOWNLOAD_SOURCE_UNAVAILABLE",
-                false,
-            ));
+            let source_key = source_key_for_id(source_id)
+                .ok_or_else(|| DownloadWorkerFailure::new("DOWNLOAD_SOURCE_UNAVAILABLE", false))?;
+            if resource.source_id != Some(source_id)
+                || validate_remote_source_object(source_key, resource.resource_type, remote_id)
+                    .is_err()
+            {
+                return Err(DownloadWorkerFailure::new(
+                    "DOWNLOAD_SOURCE_UNAVAILABLE",
+                    false,
+                ));
+            }
         }
         let offline_dir = download_category_dir(Path::new(&storage.root_ref), resource);
         fs::create_dir_all(&offline_dir)
@@ -1229,9 +1285,31 @@ impl LocalDownloadRunner {
         // 观察者只写最新值，本循环按界落库并发布 bytes/known total/speed/ETA。
         let progress_slot = RemoteProgressSlot::default();
         let transfer = RemoteTransferContext::new(policy.speed_limit_bps, &progress_slot);
-        let acquisition = self
-            .remote
-            .acquire_controlled(source_key, remote_id, &part_path, &transfer);
+        let acquisition: std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<
+                            haven_application::services::ports::RemoteAcquiredFile,
+                            AppError,
+                        >,
+                    > + Send
+                    + '_,
+            >,
+        > = match source {
+            AcquisitionSource::Remote {
+                source_id,
+                remote_id,
+            } => {
+                let source_key = source_key_for_id(source_id).ok_or_else(|| {
+                    DownloadWorkerFailure::new("DOWNLOAD_SOURCE_UNAVAILABLE", false)
+                })?;
+                self.remote
+                    .acquire_controlled(source_key, remote_id, &part_path, &transfer)
+            }
+            AcquisitionSource::Hls { url, scope } => {
+                Box::pin(crate::hls::acquire(url, scope, &part_path, &transfer))
+            }
+        };
         tokio::pin!(acquisition);
         let acquired = loop {
             tokio::select! {
@@ -1449,6 +1527,12 @@ impl LocalDownloadRunner {
         offline.id = haven_domain::ids::ResourceId::new();
         offline.storage_location_id = Some(target_storage_id);
         offline.locator = ResourceLocator::LocalPath { path: final_string };
+        if source.resource_type == haven_domain::enums::ResourceType::HlsStream
+            && matches!(source.locator, ResourceLocator::Http { .. })
+        {
+            offline.resource_type = haven_domain::enums::ResourceType::LocalFile;
+            offline.mime_type = Some(haven_common::hls::PACKAGE_MIME.to_owned());
+        }
         offline.size = Some(total);
         offline.availability = Availability::OfflineAvailable;
         offline.availability_source = AvailabilitySource::User;
@@ -1842,6 +1926,7 @@ fn safe_extension(path: &Path) -> String {
 
 fn resource_extension(resource: &Resource) -> &'static str {
     match resource.resource_type {
+        haven_domain::enums::ResourceType::HlsStream => "hls.zip",
         haven_domain::enums::ResourceType::ComicArchive => "cbz",
         haven_domain::enums::ResourceType::PublicationFile => {
             if resource
@@ -1872,6 +1957,7 @@ fn normalized_mime(value: &str) -> &str {
 fn remote_mime_matches(resource: &Resource, actual: &str) -> bool {
     let actual = normalized_mime(actual).to_ascii_lowercase();
     match resource.resource_type {
+        haven_domain::enums::ResourceType::HlsStream => actual == haven_common::hls::PACKAGE_MIME,
         haven_domain::enums::ResourceType::ComicArchive => {
             actual == "application/vnd.comicbook+zip" || actual == "application/zip"
         }
@@ -1900,6 +1986,10 @@ fn remote_mime_matches(resource: &Resource, actual: &str) -> bool {
 }
 
 async fn validate_remote_payload(path: &Path, resource: &Resource) -> Result<(), ()> {
+    if resource.resource_type == haven_domain::enums::ResourceType::HlsStream {
+        return crate::hls::validate_package(std::fs::File::open(path).map_err(|_| ())?)
+            .map_err(|_| ());
+    }
     let mut file = File::open(path).await.map_err(|_| ())?;
     let mut header = [0_u8; 8];
     let read = file.read(&mut header).await.map_err(|_| ())?;
@@ -1936,6 +2026,7 @@ fn validate_relative_object_path(path: &str) -> Result<(), ()> {
 
 fn download_category_dir(root: &Path, resource: &Resource) -> PathBuf {
     let category = match resource.resource_type {
+        haven_domain::enums::ResourceType::HlsStream => "videos",
         haven_domain::enums::ResourceType::ComicArchive
         | haven_domain::enums::ResourceType::ImageSequence
         | haven_domain::enums::ResourceType::RemoteChapter
@@ -1959,7 +2050,15 @@ fn download_category_dir(root: &Path, resource: &Resource) -> PathBuf {
 
 fn map_remote_error(error: AppError) -> DownloadWorkerFailure {
     match error.code().as_str() {
+        "DOWNLOAD_SOURCE_UNSUPPORTED" => {
+            DownloadWorkerFailure::new("DOWNLOAD_SOURCE_UNSUPPORTED", false)
+        }
+        "DOWNLOAD_PARTIAL_INVALID" => DownloadWorkerFailure::new("DOWNLOAD_PARTIAL_INVALID", false),
+        "DOWNLOAD_IO_FAILED" => DownloadWorkerFailure::new("DOWNLOAD_IO_FAILED", error.retryable()),
         "DOWNLOAD_DISK_SPACE_LOW" => DownloadWorkerFailure::new("DOWNLOAD_DISK_SPACE_LOW", false),
+        "DOWNLOAD_PERMISSION_DENIED" => {
+            DownloadWorkerFailure::new("DOWNLOAD_PERMISSION_DENIED", false)
+        }
         "DOWNLOAD_DIRECTORY_UNAVAILABLE" | "STORAGE_ERROR" => {
             DownloadWorkerFailure::new("DOWNLOAD_DIRECTORY_UNAVAILABLE", true)
         }
@@ -3201,6 +3300,85 @@ mod tests {
         // Production code never exposes this handle through the service API.
         let settings = settings_service(db.clone());
         (target_root, db, repos, settings, task, resource)
+    }
+
+    #[tokio::test]
+    async fn hls_worker_promotes_a_single_package_and_opens_it_through_a_local_playback_session() {
+        let server = crate::hls::tests::finite_fixture().await;
+        let (target_root, _db, repos, settings, task, mut resource) = seed_remote_download(
+            "m3u",
+            MediaType::Movie,
+            ResourceType::HlsStream,
+            "application/vnd.apple.mpegurl",
+            "fixture-channel",
+        )
+        .await;
+        resource.locator = ResourceLocator::Http {
+            url: format!("{}/index.m3u8", server.url),
+        };
+        repos.resource.save(&resource).await.unwrap();
+        let runner = LocalDownloadRunner::new(
+            repos.clone(),
+            settings,
+            Arc::new(NoopDownloadEventSink),
+            Arc::new(DownloadBatchService::new(repos.clone())),
+        );
+        runner.run(task.id).await;
+        let completed = repos.download.get(task.id).await.unwrap().unwrap();
+        assert_eq!(completed.state, DownloadState::Completed);
+        let offline = repos
+            .resource
+            .get(completed.offline_resource_id.unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(offline.resource_type, ResourceType::LocalFile);
+        assert_eq!(
+            offline.mime_type.as_deref(),
+            Some(haven_common::hls::PACKAGE_MIME)
+        );
+        assert_eq!(offline.availability, Availability::OfflineAvailable);
+        let expected = target_root
+            .path()
+            .join("videos")
+            .join(format!("{}.hls.zip", task.id));
+        assert!(expected.is_file());
+        assert!(!expected.with_extension("part").exists());
+        let session = haven_application::services::session::SessionService::new(
+            repos.clone(),
+            haven_application::services::comic::ComicPageService::new(Arc::new(
+                crate::comic::LocalComicPageProvider::new(),
+            )),
+        );
+        drop(server);
+        let prepared = session
+            .prepare(haven_application::wire::SessionOpenRequest {
+                resource_id: None,
+                media_item_id: resource.media_item_id.to_string(),
+                engine: haven_application::wire::SessionEngineDto::Playback,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            prepared.mime_type.as_deref(),
+            Some(haven_common::hls::PACKAGE_MIME)
+        );
+        let file = prepared.canonical_file.unwrap();
+        let playlist = crate::hls::read_package(
+            std::fs::File::open(&file).unwrap(),
+            haven_common::hls::PLAYLIST_ENTRY,
+            None,
+        )
+        .unwrap();
+        assert!(
+            String::from_utf8(playlist.bytes)
+                .unwrap()
+                .contains("asset-000000.bin")
+        );
+        let asset =
+            crate::hls::read_package(std::fs::File::open(file).unwrap(), "asset-000000.bin", None)
+                .unwrap();
+        assert_eq!(asset.bytes, [0x47u8; 188]);
     }
 
     #[tokio::test]

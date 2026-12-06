@@ -25,6 +25,8 @@ use haven_domain::contracts::{SettingsRepository, SettingsRow};
 
 use super::{SOURCES_SETTINGS_SECTION, SourceRegistryService, SourcesPayload};
 use crate::services::settings::{SettingsTxPorts, SettingsUoW};
+use crate::services::source_assessment::SourceObservationStage;
+use crate::wire::{SourceContentQualityDto, SourceStageHealthDto};
 use crate::wire::{SourceDescriptorDto, SourceHealthDto};
 
 /// 健康段 section 前缀：每个来源一行，避免不同来源的观测互相覆盖。
@@ -201,7 +203,55 @@ impl SourceRegistryService {
         let Some(uow): Option<Arc<dyn SettingsUoW>> = self.settings_uow.clone() else {
             return Ok(());
         };
-        uow.run(&|tx: &dyn SettingsTxPorts| apply_observations(tx, observations))
+        uow.run(&|tx: &dyn SettingsTxPorts| apply_observations(tx, observations, None))
+    }
+
+    pub async fn record_content_observation(
+        &self,
+        stage: SourceObservationStage,
+        observation: SourceSearchObservation,
+    ) -> Result<(), AppError> {
+        let Some(uow) = self.settings_uow.clone() else {
+            return Ok(());
+        };
+        uow.run(&|tx: &dyn SettingsTxPorts| {
+            apply_observations(tx, std::slice::from_ref(&observation), Some(stage))
+        })
+    }
+
+    pub async fn content_quality(
+        &self,
+        source_id: &str,
+    ) -> Result<SourceContentQualityDto, AppError> {
+        let payload = self.payload().await?;
+        let revision = payload.source_revisions.get(source_id).map(String::as_str);
+        let mut stages = Vec::new();
+        for stage in [
+            SourceObservationStage::Detail,
+            SourceObservationStage::Sample,
+        ] {
+            let section = stage_section(source_id, Some(stage));
+            let record = SettingsRepository::get(self.settings.as_settings(), &section)
+                .await?
+                .and_then(|row| serde_json::from_str::<SourceHealthRecord>(&row.data_json).ok());
+            let value = project(record.as_ref(), revision);
+            // This is a recent-machine observation, not a permanent site rating.
+            let recent = value.last_checked.filter(|at| {
+                (0..=24 * 60 * 60 * 1000).contains(&UtcMillis::now().0.saturating_sub(at.0))
+            });
+            stages.push(recent.and_then(|at| {
+                Some(SourceStageHealthDto {
+                    health: value.health,
+                    checked_at_ms: at.0,
+                    latency_ms: value.latency_ms?,
+                    success_rate: value.success_rate?,
+                })
+            }));
+        }
+        Ok(SourceContentQualityDto {
+            detail: stages.remove(0),
+            sample: stages.remove(0),
+        })
     }
 
     /// 把持久化健康事实投影到描述符（陈旧记录按 unknown 处理）。
@@ -244,6 +294,7 @@ impl SourceRegistryService {
 fn apply_observations(
     tx: &dyn SettingsTxPorts,
     observations: &[SourceSearchObservation],
+    stage: Option<SourceObservationStage>,
 ) -> Result<(), AppError> {
     // 一轮搜索只开一次事务、只读取一次来源配置：健康事实只相对**当前**配置成立。
     let payload = match tx.load(SOURCES_SETTINGS_SECTION)? {
@@ -266,7 +317,7 @@ fn apply_observations(
             continue;
         }
 
-        let section = health_section(&observation.source_id);
+        let section = stage_section(&observation.source_id, stage);
         let existing_row = tx.load(&section)?;
         // 损坏的健康行按「无记录」处理：它是诊断数据，不是权威配置，下一次真实观测覆盖它。
         // 版本不一致的记录同样按「无记录」处理：它描述的不是当前配置，于是新版本从**空窗口**
@@ -313,6 +364,14 @@ fn apply_observations(
         }
     }
     Ok(())
+}
+
+fn stage_section(source_id: &str, stage: Option<SourceObservationStage>) -> String {
+    match stage {
+        None => health_section(source_id),
+        Some(SourceObservationStage::Detail) => format!("source_detail_health:{source_id}"),
+        Some(SourceObservationStage::Sample) => format!("source_sample_health:{source_id}"),
+    }
 }
 
 /// 同一来源的健康行被并发方推进：本次观测未被采纳（不是写入成功）。

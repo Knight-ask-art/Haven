@@ -215,6 +215,27 @@ describe("settings registry", () => {
     expect(isSettingsSectionId("sync")).toBe(false)
   })
 
+  it("registers durable workbench conversation history as a real capability", () => {
+    // UX-03：会话历史走真实的 typed command → Application service → SQLite 迁移 055，
+    // 而不是 localStorage 或内存快照，因此登记为 implemented。
+    const feature = FEATURE_REGISTRY["ai.conversationHistory"]
+    expect(feature.status).toBe("implemented")
+    expect(feature.binding).toContain(
+      "HavenClient.aiConversationList/aiConversationGet/aiConversationSave/aiConversationDelete/aiConversationClear",
+    )
+    expect(feature.consumer).toContain("features/settings/lib/useAiConversations.ts")
+    expect(feature.consumer).toContain("features/settings/ipc/conversation-gateway.ts")
+    expect(feature.note).toContain("revision CAS")
+    expect(unbackedFeatures()).not.toContain(feature)
+
+    const ai = settingsRegistryEntry("ai")
+    expect(ai?.features).toContain("ai.conversationHistory")
+    expect(ai?.bindings).toContain(
+      "HavenClient.aiConversationList/aiConversationGet/aiConversationSave/aiConversationDelete/aiConversationClear",
+    )
+    expect(ai?.hiddenFeatures).not.toContain("ai.conversationHistory")
+  })
+
   it("keeps未实现的能力 out of the production sections", () => {
     for (const entry of SETTINGS_REGISTRY) {
       expect(entry.status, `${entry.id} 不该以 absent 出现在生产分区里`).not.toBe("absent")

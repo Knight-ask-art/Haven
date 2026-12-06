@@ -4,7 +4,7 @@ import { act, cleanup, fireEvent, render, screen, within } from "@testing-librar
 import { MemoryRouter, Route, Routes, useLocation } from "react-router"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { HavenClientMode } from "@/lib/ipc/runtime"
-import type { SearchSourceEvent, WorkCardDto } from "@/lib/ipc/generated/wire"
+import type { SearchSourceEvent, WorkCardDto, TrendingBoardDto } from "@/lib/ipc/generated/wire"
 import type { LocalSearchResult } from "../ipc/search-gateway"
 import type { startSourceSearch as StartSourceSearch } from "../ipc/source-search-gateway"
 import libraryFixture from "../../../../../../contracts/ipc/v1/fixtures/library/list.normal.json"
@@ -12,11 +12,15 @@ import { SearchPage } from "./SearchPage"
 
 const mocks = vi.hoisted(() => ({
   mode: "mock" as HavenClientMode,
+  boards: [] as TrendingBoardDto[],
   searchLocalLibrary: vi.fn(),
   startSourceSearch: vi.fn<typeof StartSourceSearch>(),
   cancelSourceSearch: vi.fn(),
   importSourceWork: vi.fn(),
   recordSearchHistory: vi.fn(),
+  listSearchHistory: vi.fn(),
+  clearSearchHistory: vi.fn(),
+  removeSearchHistory: vi.fn(),
 }))
 
 vi.mock("@/lib/ipc/runtime", () => ({ getHavenClientMode: () => mocks.mode }))
@@ -27,17 +31,17 @@ vi.mock("../ipc/source-search-gateway", () => ({
   importSourceWork: mocks.importSourceWork,
 }))
 vi.mock("../ipc/search-history-gateway", () => ({
-  listSearchHistory: async () => [],
+  listSearchHistory: mocks.listSearchHistory,
   getSearchHistorySetting: async () => true,
   recordSearchHistory: mocks.recordSearchHistory,
-  clearSearchHistory: async () => [],
-  removeSearchHistory: async () => [],
+  clearSearchHistory: mocks.clearSearchHistory,
+  removeSearchHistory: mocks.removeSearchHistory,
 }))
 vi.mock("../hooks/use-trending-boards", () => ({
-  useTrendingBoards: () => ({ boards: { boards: [] }, status: "success", error: null, retry: vi.fn() }),
+  useTrendingBoards: () => ({ boards: { boards: mocks.boards }, status: "success", error: null, retry: vi.fn() }),
 }))
 vi.mock("@/components/ui/haven/ArtworkImage", () => ({
-  ArtworkImage: ({ alt }: { alt: string }) => <span role="img" aria-label={alt} />,
+  ArtworkImage: ({ alt, fallbackCategory }: { alt: string; fallbackCategory?: string }) => <span role="img" aria-label={alt} data-cover-category={fallbackCategory} />,
 }))
 
 const localItems: LocalSearchResult[] = [
@@ -56,7 +60,7 @@ function event(kind: SearchSourceEvent["kind"], works: WorkCardDto[] = [], sourc
 }
 
 function candidate(workId = "content-candidate-test", title = "来源里的三体"): WorkCardDto {
-  return { ...libraryFixture.items[0], workId, title } as WorkCardDto
+  return { ...libraryFixture.items[0], workId, title, sourceImportable: true } as WorkCardDto
 }
 
 function LocationProbe() {
@@ -80,8 +84,27 @@ async function renderPage(entry = "/search?q=三体") {
   return result
 }
 
+it("folds incidental matches, groups video sources, and imports the selected original source index", async () => {
+  const video = (id: string) => ({ ...candidate(id, "三体"), originalTitle: null, categories: ["video"], availableMediaTypes: ["series"], releaseYear: 2025 }) as WorkCardDto
+  mocks.startSourceSearch.mockImplementation(async (_query, onEvent) => {
+    onEvent(event("started"))
+    onEvent(event("source_result", [{ ...candidate("content-candidate-wikisource-court", "民事裁判文书"), originalTitle: null, description: "正文偶然提到三体" }], "wikisource"))
+    onEvent(event("source_result", [video("cms10-candidate-100")], "cms10"))
+    onEvent(event("source_result", [video("cms10-source-candidate-cms10_ikun-100")], "cms10_ikun"))
+    onEvent(event("completed"))
+    return { operationId: "op-test", taskId: "task-test", alreadyRunning: false }
+  })
+  await renderPage()
+  expect(screen.queryByRole("heading", { name: "民事裁判文书" })).toBeNull()
+  const sources = screen.getByRole("group", { name: "三体的可选片源" })
+  fireEvent.click(within(sources).getByRole("button", { name: "爱坤影视" }))
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "导入媒体库：三体" })) })
+  expect(mocks.importSourceWork).toHaveBeenCalledWith({ operationId: "op-test", index: 2 })
+})
+
 beforeEach(() => {
   mocks.mode = "mock"
+  mocks.boards = []
   mocks.searchLocalLibrary.mockReset().mockResolvedValue(localItems)
   mocks.startSourceSearch.mockReset().mockImplementation(async (_query, onEvent) => {
     onEvent(event("started"))
@@ -91,11 +114,95 @@ beforeEach(() => {
   mocks.cancelSourceSearch.mockReset().mockResolvedValue(undefined)
   mocks.importSourceWork.mockReset().mockResolvedValue({ workId: "imported-work" })
   mocks.recordSearchHistory.mockReset().mockResolvedValue([])
+  mocks.listSearchHistory.mockReset().mockResolvedValue([])
+  mocks.clearSearchHistory.mockReset().mockResolvedValue([])
+  mocks.removeSearchHistory.mockReset().mockResolvedValue([])
 })
 
 afterEach(() => cleanup())
 
+it.each(["book", "comic", "video"] as const)("filters %s boards and searches with their explicit category", async (category) => {
+  mocks.boards = (["book", "comic", "video"] as const).map((kind) => ({ boardId: `unrelated-${kind}`, category: kind, title: `${kind}榜`, subtitle: "官方榜单", items: [{title: `${kind}作品`, subtitle: "作者", description: "", posterUri: null, statusBadge: null}] }))
+  await renderPage(`/search?category=${category}`)
+  expect(screen.getByRole("heading", { name: `${category}榜` })).toBeTruthy()
+  expect(screen.getByRole("img", { name: `${category}作品` }).getAttribute("data-cover-category")).toBe(category)
+  for (const other of ["book", "comic", "video"].filter((kind) => kind !== category)) expect(screen.queryByRole("heading", { name: `${other}榜` })).toBeNull()
+  await act(async () => { fireEvent.click(screen.getByText(`${category}作品`)) })
+  expect(screen.getByTestId("location").textContent).toContain(`category=${category}`)
+  expect(mocks.searchLocalLibrary).toHaveBeenLastCalledWith(`${category}作品`, category, expect.any(AbortSignal))
+})
+
+it("shows all media boards in all category", async () => {
+  mocks.boards = (["book", "comic", "video"] as const).map((category) => ({ boardId: category, category, title: `${category}榜`, subtitle: "", items: [] }))
+  await renderPage("/search")
+  for (const kind of ["book", "comic", "video"]) expect(screen.getByRole("heading", { name: `${kind}榜` })).toBeTruthy()
+})
+
 describe("SearchPage result presentation and existing actions", () => {
+  it("serializes a pending record before deletion and ignores its older history snapshot", async () => {
+    let finishRecord!: (terms: string[]) => void
+    mocks.listSearchHistory.mockResolvedValue(["旧搜索"])
+    mocks.recordSearchHistory.mockImplementation(() => new Promise((resolve) => { finishRecord = resolve }))
+    await renderPage("/search")
+    await act(async () => {
+      fireEvent.change(screen.getByPlaceholderText("搜索本地媒体库"), { target: { value: "三体" } })
+      fireEvent.keyDown(screen.getByPlaceholderText("搜索本地媒体库"), { key: "Enter" })
+    })
+    await act(async () => { fireEvent.change(screen.getByPlaceholderText("搜索本地媒体库"), { target: { value: "" } }) })
+    fireEvent.click(screen.getByRole("button", { name: "清空全部" }))
+    expect(mocks.clearSearchHistory).not.toHaveBeenCalled()
+    await act(async () => { finishRecord(["旧搜索", "三体"]) })
+    expect(mocks.clearSearchHistory).toHaveBeenCalledTimes(1)
+    expect(screen.queryByRole("button", { name: /^旧搜索$/ })).toBeNull()
+    expect(screen.queryByRole("button", { name: /^三体$/ })).toBeNull()
+  })
+  it("keeps history on a delete failure and retries that exact deletion", async () => {
+    mocks.listSearchHistory.mockResolvedValue(["三体"])
+    mocks.removeSearchHistory.mockRejectedValueOnce(new Error("busy")).mockResolvedValueOnce([])
+    await renderPage("/search")
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "删除搜索历史：三体" })) })
+    expect(screen.getByRole("alert").textContent).toContain("原记录仍保留")
+    expect(screen.getByRole("button", { name: "删除搜索历史：三体" })).toBeTruthy()
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "重试删除" })) })
+    expect(mocks.removeSearchHistory).toHaveBeenNthCalledWith(1, "三体")
+    expect(mocks.removeSearchHistory).toHaveBeenNthCalledWith(2, "三体")
+    expect(screen.queryByRole("button", { name: "删除搜索历史：三体" })).toBeNull()
+  })
+  it("does not query sources during typing pauses; explicit submit starts the search", async () => {
+    vi.useFakeTimers()
+    try {
+      await renderPage("/search")
+      fireEvent.change(screen.getByPlaceholderText("搜索本地媒体库"), { target: { value: "三体" } })
+      await act(async () => { vi.advanceTimersByTime(1000) })
+      expect(mocks.startSourceSearch).not.toHaveBeenCalled()
+      expect(mocks.searchLocalLibrary).not.toHaveBeenCalled()
+      await act(async () => { fireEvent.keyDown(screen.getByPlaceholderText("搜索本地媒体库"), { key: "Enter" }) })
+      expect(mocks.startSourceSearch).toHaveBeenCalledTimes(1)
+    } finally { vi.useRealTimers() }
+  })
+  it("does not offer video charts in book, comic or periodical discovery", async () => {
+    mocks.boards = [{boardId: "anime", category: "video", title: "动漫热门", subtitle: "", items: []}]
+    await renderPage("/search")
+    for (const category of ["book", "comic", "periodical"]) {
+      await act(async () => { fireEvent.change(screen.getByRole("combobox", { name: "搜索分类" }), { target: { value: category } }) })
+      expect(screen.queryByRole("heading", { name: "动漫热门" })).toBeNull()
+      expect(mocks.startSourceSearch).not.toHaveBeenCalled()
+    }
+    await act(async () => { fireEvent.change(screen.getByRole("combobox", { name: "搜索分类" }), { target: { value: "video" } }) })
+    expect(screen.getByRole("heading", { name: "热门排行" })).toBeTruthy()
+  })
+  it.each(["video", "book", "comic", "periodical"])("uses the search-bar selector before submitting a %s query", async (category) => {
+    await renderPage("/search")
+    await act(async () => { fireEvent.change(screen.getByRole("combobox", { name: "搜索分类" }), { target: { value: category } }) })
+    expect(mocks.startSourceSearch).not.toHaveBeenCalled()
+    await act(async () => {
+      fireEvent.change(screen.getByPlaceholderText("搜索本地媒体库"), { target: { value: "三体" } })
+      fireEvent.click(screen.getByRole("button", { name: /^搜索$/ }))
+    })
+    expect(mocks.searchLocalLibrary).toHaveBeenLastCalledWith("三体", category, expect.any(AbortSignal))
+    expect(mocks.startSourceSearch).toHaveBeenLastCalledWith("三体", expect.any(Function), category)
+    expect((screen.getByRole("combobox", { name: "搜索分类" }) as HTMLSelectElement).value).toBe(category)
+  })
   it("clears submitted results and URL when the input is erased by keyboard", async () => {
     await renderPage()
     await act(async () => {
@@ -168,6 +275,7 @@ describe("SearchPage result presentation and existing actions", () => {
     await renderPage()
     await act(async () => { fireEvent.click(screen.getByRole("button", { name: "图书" })) })
     expect(screen.getByRole("button", { name: "图书" }).getAttribute("aria-pressed")).toBe("true")
+    expect((screen.getByRole("combobox", { name: "搜索分类" }) as HTMLSelectElement).value).toBe("book")
     expect(mocks.searchLocalLibrary).toHaveBeenLastCalledWith("三体", "book", expect.any(AbortSignal))
     expect(mocks.startSourceSearch).toHaveBeenLastCalledWith("三体", expect.any(Function), "book")
     expect(screen.getByTestId("location").textContent).toContain("category=book")
@@ -235,15 +343,31 @@ describe("SearchPage result presentation and existing actions", () => {
     expect(screen.getByTestId("location").textContent).toBe("/work/imported-work")
   })
 
-  it("does not add an import action for search-only candidates", async () => {
+  it("shows search-only candidates only when the user requests metadata", async () => {
     mocks.startSourceSearch.mockImplementation(async (_query, onEvent) => {
-      onEvent(event("source_result", [candidate("opds-candidate-custom-example")], "custom-example"))
+      onEvent(event("source_result", [{ ...candidate("opds-candidate-custom-example"), sourceImportable: false }], "custom-example"))
       onEvent(event("completed"))
       return { operationId: "op-test", taskId: "task-test", alreadyRunning: false }
     })
     await renderPage()
-    expect(screen.getByText("仅搜索")).toBeTruthy()
+    expect(screen.getByText("未找到可阅读或播放的资源")).toBeTruthy()
+    expect(screen.queryByRole("heading", { level: 3, name: "来源里的三体" })).toBeNull()
+    fireEvent.click(screen.getByRole("checkbox", { name: "显示作品资料（1）" }))
+    expect(screen.getByText("作品资料", { exact: true })).toBeTruthy()
     expect(screen.queryByRole("button", { name: /^导入媒体库/ })).toBeNull()
+  })
+
+  it("preserves the backend import index when a preceding metadata card is hidden", async () => {
+    mocks.startSourceSearch.mockImplementation(async (_query, onEvent) => {
+      onEvent(event("source_result", [{ ...candidate("metadata-candidate-bangumi-1"), sourceImportable: false }], "bangumi"))
+      onEvent(event("source_result", [candidate()], "opds_gutenberg"))
+      onEvent(event("completed"))
+      return { operationId: "op-test", taskId: "task-test", alreadyRunning: false }
+    })
+    await renderPage()
+    expect(screen.getAllByRole("button", { name: /^导入媒体库/ })).toHaveLength(1)
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "导入媒体库：来源里的三体" })) })
+    expect(mocks.importSourceWork).toHaveBeenCalledWith({ operationId: "op-test", index: 1 })
   })
 
   it("keeps warning details collapsed and independent of usable local results", async () => {
@@ -387,19 +511,19 @@ describe("SearchPage result presentation and existing actions", () => {
     let finishImport!: (result: { workId: string }) => void
     mocks.importSourceWork.mockImplementation(() => new Promise((resolve) => { finishImport = resolve }))
     mocks.startSourceSearch.mockImplementation(async (query, onEvent) => {
-      onEvent(event("source_result", [candidate(`content-candidate-${query}`, `${query}来源条目`)], "m3u"))
+      onEvent(event("source_result", [candidate(`content-candidate-${query}`, query)], "m3u"))
       onEvent(event("completed"))
       return { operationId: "op-test", taskId: "task-test", alreadyRunning: false }
     })
     await renderPage()
-    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "导入媒体库：三体来源条目" })) })
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "导入媒体库：三体" })) })
     await act(async () => { fireEvent.change(screen.getByPlaceholderText("搜索本地媒体库"), { target: { value: "沙丘" } }) })
     await act(async () => { fireEvent.click(screen.getByRole("button", { name: "搜索" })) })
-    expect((screen.getByRole("button", { name: "导入媒体库：沙丘来源条目" }) as HTMLButtonElement).disabled).toBe(false)
+    expect((screen.getByRole("button", { name: "导入媒体库：沙丘" }) as HTMLButtonElement).disabled).toBe(false)
     const currentLocation = screen.getByTestId("location").textContent
     await act(async () => { finishImport({ workId: "old-query-work" }) })
     expect(screen.getByTestId("location").textContent).toBe(currentLocation)
-    expect(screen.getByRole("heading", { name: "沙丘来源条目" })).toBeTruthy()
+    expect(screen.getByRole("heading", { name: "沙丘" })).toBeTruthy()
   })
 
   it("ignores an old import failure while the new query has an import in flight", async () => {
@@ -409,18 +533,18 @@ describe("SearchPage result presentation and existing actions", () => {
       .mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectOld = reject }))
       .mockImplementationOnce(() => new Promise((resolve) => { finishNew = resolve }))
     mocks.startSourceSearch.mockImplementation(async (query, onEvent) => {
-      onEvent(event("source_result", [candidate(`content-candidate-${query}`, `${query}来源条目`)], "m3u"))
+      onEvent(event("source_result", [candidate(`content-candidate-${query}`, query)], "m3u"))
       onEvent(event("completed"))
       return { operationId: "op-test", taskId: "task-test", alreadyRunning: false }
     })
     await renderPage()
-    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "导入媒体库：三体来源条目" })) })
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "导入媒体库：三体" })) })
     await act(async () => { fireEvent.change(screen.getByPlaceholderText("搜索本地媒体库"), { target: { value: "沙丘" } }) })
     await act(async () => { fireEvent.click(screen.getByRole("button", { name: "搜索" })) })
-    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "导入媒体库：沙丘来源条目" })) })
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "导入媒体库：沙丘" })) })
     await act(async () => { rejectOld(new Error("旧来源请求失败")) })
     expect(within(screen.getByRole("region", { name: "来源结果" })).queryByRole("alert")).toBeNull()
-    expect((screen.getByRole("button", { name: "导入中…：沙丘来源条目" }) as HTMLButtonElement).disabled).toBe(true)
+    expect((screen.getByRole("button", { name: "导入中…：沙丘" }) as HTMLButtonElement).disabled).toBe(true)
     await act(async () => { finishNew({ workId: "new-query-work" }) })
     expect(screen.getByTestId("location").textContent).toBe("/work/new-query-work")
   })
@@ -451,8 +575,8 @@ describe("SearchPage result presentation and existing actions", () => {
     await renderPage()
     await act(async () => { fireEvent.click(screen.getByRole("button", { name: "导入媒体库：来源里的三体" })) })
     expect(within(screen.getByRole("region", { name: "来源结果" })).getByRole("alert")).toBeTruthy()
-    expect((screen.getByRole("button", { name: "导入媒体库：来源里的三体" }) as HTMLButtonElement).disabled).toBe(false)
-    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "导入媒体库：来源里的三体" })) })
+    expect((screen.getByRole("button", { name: "仅重试失败来源：来源里的三体" }) as HTMLButtonElement).disabled).toBe(false)
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "仅重试失败来源：来源里的三体" })) })
     expect(mocks.importSourceWork).toHaveBeenCalledTimes(2)
     expect(screen.getByTestId("location").textContent).toBe("/work/imported-work")
   })

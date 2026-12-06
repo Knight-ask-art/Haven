@@ -181,6 +181,10 @@ fn live_local_provider_recommendation_approval_and_receipt() {
             &secret,
         );
         let session_id = AgentSessionId::new();
+        db.with_tx(|tx| {
+            tx.execute("INSERT INTO ai_conversations(id,title,revision,created_at,updated_at) VALUES(?1,'trace',1,0,0)", [session_id.to_string()]).unwrap();
+            Ok(())
+        }).unwrap();
         let started = std::time::Instant::now();
         let result = checked_ipc(
             &webview,
@@ -275,7 +279,12 @@ fn live_local_provider_recommendation_approval_and_receipt() {
             &secret,
         );
         assert_eq!(after_replay["revision"], after_approve["revision"]);
-        let trace = app.state::<AppState>().agent_trace.snapshot(session_id);
+        let trace =
+            tauri::async_runtime::block_on(haven_application::services::AgentTraceQueryPort::read(
+                app.state::<AppState>().agent_trace.as_ref(),
+                session_id,
+            ))
+            .unwrap();
         assert!(
             trace.len() >= 8,
             "real request and approval must produce trace events"

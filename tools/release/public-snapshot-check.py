@@ -258,6 +258,9 @@ def check_sources(root: Path, errors: list[str]) -> None:
     ids: list[str] = []
     counts = {category: 0 for category in SOURCE_CATEGORIES}
     implementation_files = [
+        # CMS adapters consume is_cms10_source and BUILTIN_VIDEO_ENDPOINTS
+        # from this canonical registry rather than repeating provider IDs.
+        root / "后端/crates/haven-application/src/services/source_registry.rs",
         root / "后端/crates/haven-infrastructure/src/metadata_sources.rs",
         root / "后端/crates/haven-infrastructure/src/opds.rs",
         root / "后端/crates/haven-infrastructure/src/cms10.rs",

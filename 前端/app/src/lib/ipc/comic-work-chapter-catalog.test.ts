@@ -89,6 +89,15 @@ describe("isComicWorkChapterCatalogDto", () => {
     expect(isComicWorkChapterCatalogDto(normal())).toBe(true)
   })
 
+  it("accepts only the explicit optional rule-probe action and preserves unavailable state", () => {
+    const catalog = normal()
+    const withAction = { ...catalog, chapters: [{ ...catalog.chapters[0], canOpen: false, status: "unknown", probeAction: "htmlRule" }, ...catalog.chapters.slice(1)] }
+    expect(isComicWorkChapterCatalogDto(withAction)).toBe(true)
+    for (const probeAction of [null, undefined, "open", "https://example.invalid"]) {
+      expect(isComicWorkChapterCatalogDto({ ...withAction, chapters: [{ ...withAction.chapters[0], probeAction }, ...withAction.chapters.slice(1)] })).toBe(false)
+    }
+  })
+
   it("accepts the identity echo for both target shapes", () => {
     expect(isComicWorkChapterCatalogDto(normal(), { workId: WORK_ID })).toBe(true)
     expect(isComicWorkChapterCatalogDto(normal(), { mediaItemId: MEDIA_ITEM_ID })).toBe(true)

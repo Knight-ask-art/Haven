@@ -24,6 +24,73 @@
   ],
   "sources": [
     {
+      "sourceId": "cms10_haohua", "displayName": "豪华影视", "categories": ["video"], "mode": "single",
+      "kinds": ["search", "online_read", "offline_download"],
+      "notes": "内置标题搜索与 HLS 片源。已抽测详情、完整时长清单与分片；部分作品与红牛、金鹰、光速共用 CDN，不保证独立播放线路或正片内容，受来源和网络影响。"
+    },
+    {
+      "sourceId": "cms10_hongniu", "displayName": "红牛影视", "categories": ["video"], "mode": "single",
+      "kinds": ["search", "online_read", "offline_download"],
+      "notes": "内置标题搜索与 HLS 片源。已抽测详情、完整时长清单与分片；部分作品与豪华、金鹰、光速共用 CDN，不保证独立播放线路或正片内容，受来源和网络影响。"
+    },
+    {
+      "sourceId": "cms10_jinying", "displayName": "金鹰影视", "categories": ["video"], "mode": "single",
+      "kinds": ["search", "online_read", "offline_download"],
+      "notes": "内置标题搜索与 HLS 片源。已抽测详情、完整时长清单与分片；部分作品与豪华、红牛、光速共用 CDN，不保证独立播放线路或正片内容，受来源和网络影响。"
+    },
+    {
+      "sourceId": "cms10_guangsu", "displayName": "光速影视", "categories": ["video"], "mode": "single",
+      "kinds": ["search", "online_read", "offline_download"],
+      "notes": "内置标题搜索与 HLS 片源。已抽测详情、完整时长清单与分片；部分作品与豪华、红牛、金鹰共用 CDN，不保证独立播放线路或正片内容，受来源和网络影响。"
+    },
+    {
+      "sourceId": "cms10_modu", "displayName": "魔都影视", "categories": ["video"], "mode": "single",
+      "kinds": ["search", "online_read", "offline_download"],
+      "notes": "独立影视采集与播放 CDN，支持标题搜索、选集播放和有限时长 HLS 下载。可与主源、爱坤互为备选，可用性取决于来源服务和当前网络。"
+    },
+    {
+      "sourceId": "cms10_uku", "displayName": "U酷影视（可选）", "categories": ["video"], "mode": "single",
+      "kinds": ["search", "online_read", "offline_download"],
+      "notes": "可选的独立影视接口，支持搜索和直接播放组；当前环境的播放 CDN 曾返回拒绝或超时，默认停用，可按自己的网络启用测试，不代表已验证可播放。"
+    },
+    {
+      "sourceId": "cms10_xinlang", "displayName": "新浪影视（可选）", "categories": ["video"], "mode": "single",
+      "kinds": ["search", "online_read", "offline_download"],
+      "notes": "可选的独立影视接口，支持搜索和直接播放组；当前环境的播放 CDN 曾超时，默认停用，可按自己的网络启用测试，不代表已验证可播放。"
+    },
+    {
+      "sourceId": "cms10_ikun",
+      "displayName": "爱坤影视",
+      "categories": ["video"],
+      "mode": "single",
+      "kinds": ["search", "online_read", "offline_download"],
+      "notes": "独立影视片源，可与 360 影视互为备选。支持标题搜索、选集播放和有限时长 HLS 下载；实际可用性取决于来源服务和当前网络。"
+    },
+    {
+      "sourceId": "webtoon",
+      "displayName": "WEBTOON（繁體中文公開章節）",
+      "categories": ["comic"],
+      "mode": "single",
+      "kinds": ["search", "online_read", "offline_download"],
+      "notes": "繁體中文官方標題搜尋和章節目錄；僅讀取免登入公開章節，付費、App 限定或鎖定章節不可用。下載為 CBZ；網路與地區可用性依來源而定。"
+    },
+    {
+      "sourceId": "xkcd",
+      "displayName": "xkcd（英文静态漫画）",
+      "categories": ["comic"],
+      "mode": "single",
+      "kinds": ["search", "online_read", "offline_download"],
+      "notes": "英文官方归档标题筛选，每篇为单页静态漫画；不提供互动或动画体验。在线阅读和 CBZ 下载依官方服务和当前网络可用性。"
+    },
+    {
+      "sourceId": "kuaikan",
+      "displayName": "快看漫画（公开免费章节）",
+      "categories": ["comic"],
+      "mode": "single",
+      "kinds": ["search", "online_read", "offline_download"],
+      "notes": "中文漫画标题搜索与官方公开章节目录；仅可在线阅读和下载无需登录的免费章节，付费或锁定章节不可获取。下载保存为本地 CBZ。可用性取决于来源服务与当前网络。"
+    },
+    {
       "sourceId": "tvmaze",
       "displayName": "TVMaze",
       "categories": ["video"],
@@ -76,8 +143,16 @@
       "displayName": "Internet Archive",
       "categories": ["book"],
       "mode": "single",
-      "kinds": ["search"],
-      "notes": "公开图书资料搜索 API，限定文本类条目，提供作品标题和描述。"
+      "kinds": ["search", "online_read", "offline_download"],
+      "notes": "1600–1928 年文本图书标题搜索；导入时核验公共领域公开 PDF，拒绝借阅、受限、私有或无 PDF 条目。使用文章 PDF 阅读器；首次打开有界获取完整 PDF 后支持稳定范围读取。"
+    },
+    {
+      "sourceId": "guwendao",
+      "displayName": "古文岛（公开古籍）",
+      "categories": ["book"],
+      "mode": "single",
+      "kinds": ["search", "online_read", "offline_download"],
+      "notes": "公开古籍目录标题筛选；完整获取目录内各章，清洗为安全 HTML 并使用文章阅读器。只访问匿名公开目录，不使用需要登录的搜索。"
     },
     {
       "sourceId": "opds_gutenberg",
@@ -133,15 +208,15 @@
       "categories": ["video"],
       "mode": "collection",
       "kinds": ["search", "online_read", "offline_download"],
-      "notes": "聚合来源：一个采集接口可以汇总多个视频站点；支持搜索、在线播放和用户明确发起的下载。"
+      "notes": "影视聚合来源：新安装预设 360 资源接口，可在设置中更换；支持搜索、在线播放和完整 HLS 视频离线保存。"
     },
     {
       "sourceId": "m3u",
       "displayName": "M3U 播放列表",
       "categories": ["video"],
       "mode": "collection",
-      "kinds": ["search", "online_read"],
-      "notes": "聚合来源：配置一个 M3U 播放列表后，可按频道名称搜索并返回受控在线播放候选。"
+      "kinds": ["search", "online_read", "offline_download"],
+      "notes": "聚合来源：配置 M3U 播放列表后可按频道名称搜索和播放；带完整结束清单的 HLS 视频可离线保存。"
     }
   ]
 }

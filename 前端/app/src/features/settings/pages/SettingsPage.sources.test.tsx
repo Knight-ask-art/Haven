@@ -16,6 +16,7 @@ import { NoticeProvider } from "@/app/notice-center/NoticeCenter"
 
 const TVBOX_CONFIG_URL = "https://config.example.invalid/tvbox.json"
 const TVBOX_SOURCE_ID = "custom_tvbox_0123456789ab"
+const additionFixtureIds = new Set<string>()
 
 function tvboxFacts(overrides: Partial<TvboxConfigPreviewDto> = {}): TvboxConfigPreviewDto {
   return {
@@ -68,9 +69,11 @@ function deferred<T>() {
   return { promise, resolve }
 }
 
-afterEach(() => {
+afterEach(async () => {
   cleanup()
   vi.restoreAllMocks()
+  for (const sourceId of additionFixtureIds) await getHavenClient().sourceRemove({ sourceId })
+  additionFixtureIds.clear()
 })
 
 function renderSourcesSettings(withNotices = false) {
@@ -85,17 +88,70 @@ function renderSourcesSettings(withNotices = false) {
 }
 
 describe("来源页的设计骨架", () => {
-  it("自定义 OPDS 只声明搜索能力，并说明正文尚未开放", async () => {
+  it("在添加前说明目录搜索与配置预览的真实限制", async () => {
+    renderSourcesSettings()
+    fireEvent.click(await screen.findByRole("button", { name: "添加来源" }))
+    expect(screen.getByRole("menuitem", { name: /TVBox.*识别 HTTP JSON 站点，加入独立影视子来源/ })).toBeTruthy()
+    expect(screen.getByRole("menuitem", { name: /OPDS.*同源 EPUB 导入、阅读与下载/ })).toBeTruthy()
+  })
+
+  it("添加后清除会隐藏新来源的筛选，并通过真实动作启用下一次搜索", async () => {
+    const client = getHavenClient()
+    renderSourcesSettings()
+    await screen.findByRole("heading", { name: "来源" })
+    fireEvent.click(screen.getByRole("tab", { name: "影视" }))
+    fireEvent.change(screen.getByRole("searchbox", { name: "搜索来源" }), { target: { value: "不存在的筛选" } })
+    fireEvent.click(screen.getByRole("button", { name: "添加来源" }))
+    fireEvent.click(screen.getByRole("menuitem", { name: /RSS \/ Atom/ }))
+    fireEvent.change(screen.getByPlaceholderText("科技新闻订阅"), { target: { value: "完成后可见的订阅" } })
+    fireEvent.change(screen.getByPlaceholderText("https://example.org/feed.xml"), { target: { value: "https://feed.example.invalid/visible/" } })
+    fireEvent.click(screen.getByRole("button", { name: "继续" }))
+    await screen.findByText("来源已保存，尚未启用")
+    const before = (await client.sourceRegistryList()).sources.find(source => source.displayName === "完成后可见的订阅")!
+    additionFixtureIds.add(before.sourceId)
+    expect(before.enabled).toBe(false)
+    expect((screen.getByRole("searchbox", { name: "搜索来源" }) as HTMLInputElement).value).toBe("")
+    const enable = screen.getByRole("button", { name: "启用并用于搜索" }) as HTMLButtonElement
+    await waitFor(() => expect(enable.disabled).toBe(false))
+    fireEvent.click(enable)
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull())
+    expect((await client.sourceRegistryList()).sources.find(source => source.sourceId === before.sourceId)?.enabled).toBe(true)
+    expect(await screen.findByText("完成后可见的订阅")).toBeTruthy()
+  })
+
+  it("启用失败保留已保存来源与重试入口，不重复添加", async () => {
+    const client = getHavenClient()
+    const add = vi.spyOn(client, "sourceAdd")
+    const enable = vi.spyOn(client, "sourceRegistrySet").mockRejectedValueOnce(new HavenError({ code: "REVISION_CONFLICT", userMessage: "来源已变更，请重试启用", retryable: true }))
+    renderSourcesSettings()
+    fireEvent.click(await screen.findByRole("button", { name: "添加来源" }))
+    fireEvent.click(screen.getByRole("menuitem", { name: /RSS \/ Atom/ }))
+    fireEvent.change(screen.getByPlaceholderText("科技新闻订阅"), { target: { value: "等待启用的订阅" } })
+    fireEvent.change(screen.getByPlaceholderText("https://example.org/feed.xml"), { target: { value: "https://feed.example.invalid/retry.xml" } })
+    fireEvent.click(screen.getByRole("button", { name: "继续" }))
+    await screen.findByText("来源已保存，尚未启用")
+    additionFixtureIds.add((await client.sourceRegistryList()).sources.find(source => source.displayName === "等待启用的订阅")!.sourceId)
+    await waitFor(() => expect((screen.getByRole("button", { name: "启用并用于搜索" }) as HTMLButtonElement).disabled).toBe(false))
+    fireEvent.click(screen.getByRole("button", { name: "启用并用于搜索" }))
+    expect(await screen.findByRole("alert")).toHaveProperty("textContent", "来源已变更，请重试启用")
+    expect(screen.getByRole("dialog")).toBeTruthy()
+    expect(add).toHaveBeenCalledTimes(1)
+    fireEvent.click(screen.getByRole("button", { name: "启用并用于搜索" }))
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull())
+    expect(enable).toHaveBeenCalledTimes(2)
+    expect(add).toHaveBeenCalledTimes(1)
+  })
+
+  it("自定义 OPDS 声明 EPUB 消费能力，并说明 PDF 边界", async () => {
     const client = getHavenClient()
     const { sourceId } = await client.sourceAdd({ displayName: "能力回归书库", endpoint: "https://catalog.example.invalid/opds", kind: "opds" })
     const descriptor = (await client.sourceRegistryList()).sources.find((source) => source.sourceId === sourceId)
-    expect(descriptor?.kinds).toEqual(["search"])
-    expect(descriptor?.notes).toContain("当前仅支持搜索")
+    expect(descriptor?.kinds).toEqual(["search", "online_read", "offline_download"])
+    expect(descriptor?.notes).toContain("暂不支持 PDF")
     renderSourcesSettings()
     await screen.findByText("能力回归书库")
     const row = within(document.querySelector(`[data-source-id="${sourceId}"]`) as HTMLElement)
-    expect(row.getByText("搜索")).toBeTruthy()
-    expect(row.queryByText(/下载/)).toBeNull()
+    expect(row.getByText("搜索 · 阅读 · 下载")).toBeTruthy()
   })
   it("在列表上方提供紧凑分类、搜索和添加入口，不使用示例来源占位", async () => {
     renderSourcesSettings()
@@ -123,6 +179,101 @@ describe("来源页的设计骨架", () => {
     expect(update).not.toHaveBeenCalled()
   })
 
+})
+
+describe("明确使用内置影视源", () => {
+  function cms10(configured = false): SourceDescriptorDto {
+    return { ...tvboxDescriptor(), sourceId: "cms10", displayName: "CMS10 影视采集", kinds: ["search", "online_read"], endpointConfigured: configured }
+  }
+
+  it("旧配置无端点时直接提供入口，成功后回源读取并显示真实状态", async () => {
+    const client = getHavenClient()
+    const list = vi.spyOn(client, "sourceRegistryList").mockResolvedValue(registryWith([cms10()]))
+    const apply = vi.spyOn(client, "sourceRegistryApplyVideoPreset").mockImplementation(async () => {
+      list.mockResolvedValue(registryWith([{ ...cms10(true), enabled: true }]))
+      return { sourceId: "cms10", enabled: true }
+    })
+    renderSourcesSettings(true)
+    fireEvent.click(await screen.findByRole("button", { name: "使用内置影视源" }))
+    await screen.findByText("已配置并启用内置影视源组，可前往搜索并选择片源")
+    await waitFor(() => expect((screen.getByRole("button", { name: "使用内置影视源" }) as HTMLButtonElement).disabled).toBe(false))
+    expect(apply).toHaveBeenCalledOnce()
+    expect(apply).toHaveBeenCalledWith()
+    expect(list.mock.calls.length).toBeGreaterThan(1)
+    expect(screen.getByText("已启用")).toBeTruthy()
+  })
+
+  it("后端拒绝覆盖并发写入时显示真实错误并重新读取", async () => {
+    const client = getHavenClient()
+    const list = vi.spyOn(client, "sourceRegistryList").mockResolvedValue(registryWith([cms10()]))
+    vi.spyOn(client, "sourceRegistryApplyVideoPreset").mockRejectedValue(new HavenError({ code: "REVISION_CONFLICT", userMessage: "影视源已配置其他接口，请重新加载后查看现有配置", retryable: false }))
+    renderSourcesSettings(true)
+    fireEvent.click(await screen.findByRole("button", { name: "使用内置影视源" }))
+    await screen.findByText("影视源已配置其他接口，请重新加载后查看现有配置")
+    expect(list.mock.calls.length).toBeGreaterThan(1)
+  })
+
+  it("已有接口默认收起预设，打开配置后仍可显式启用来源组", async () => {
+    vi.spyOn(getHavenClient(), "sourceRegistryList").mockResolvedValue(registryWith([cms10(true)]))
+    renderSourcesSettings()
+    await screen.findByText("CMS10 影视采集")
+    expect(screen.queryByRole("button", { name: "使用内置影视源" })).toBeNull()
+    fireEvent.click(screen.getByRole("button", { name: "CMS10 影视采集 更多操作" }))
+    fireEvent.click(screen.getByRole("menuitem", { name: "配置接口" }))
+    expect(screen.getByRole("button", { name: "使用内置影视源" })).toBeTruthy()
+  })
+
+  it.each([
+    { pendingAction: "preset", configured: false },
+    { pendingAction: "toggle", configured: false },
+    { pendingAction: "toggle", configured: true },
+  ])("$pendingAction pending / configured=$configured 时锁定所有写入，面板重建和回源期间仍持有锁", async ({ pendingAction, configured }) => {
+    const client = getHavenClient()
+    const pending = deferred<{ sourceId: string; enabled: boolean }>()
+    const reload = deferred<SourceRegistryDto>()
+    const list = vi.spyOn(client, "sourceRegistryList").mockResolvedValue(registryWith([cms10(configured)]))
+    const apply = vi.spyOn(client, "sourceRegistryApplyVideoPreset")
+    const toggle = vi.spyOn(client, "sourceRegistrySet")
+    const endpoint = vi.spyOn(client, "sourceRegistrySetEndpoint")
+    if (pendingAction === "preset") apply.mockReturnValue(pending.promise)
+    else toggle.mockReturnValue(pending.promise)
+    renderSourcesSettings(true)
+    const sourceSwitch = await screen.findByRole("switch", { name: "CMS10 影视采集 启用" })
+    if (configured) {
+      fireEvent.click(screen.getByRole("button", { name: "CMS10 影视采集 更多操作" }))
+      fireEvent.click(screen.getByRole("menuitem", { name: "配置接口" }))
+    }
+    fireEvent.change(screen.getByLabelText(/用户配置采集接口地址/), { target: { value: "https://other.example.invalid/vod" } })
+    fireEvent.click(pendingAction === "preset" ? screen.getByRole("button", { name: "使用内置影视源" }) : sourceSwitch)
+    expect((sourceSwitch as HTMLButtonElement).disabled).toBe(true)
+    fireEvent.click(sourceSwitch)
+    fireEvent.click(screen.getByRole("button", { name: "保存端点" }))
+    if (configured) fireEvent.click(screen.getByRole("button", { name: "清除端点" }))
+
+    // 筛选使整个行与端点面板卸载，再恢复；父级锁不能随面板重建而丢失。
+    fireEvent.change(screen.getByRole("searchbox", { name: "搜索来源" }), { target: { value: "无匹配" } })
+    expect(screen.queryByRole("switch")).toBeNull()
+    fireEvent.change(screen.getByRole("searchbox", { name: "搜索来源" }), { target: { value: "" } })
+    const reopenedSwitch = screen.getByRole("switch", { name: "CMS10 影视采集 启用" })
+    expect((reopenedSwitch as HTMLButtonElement).disabled).toBe(true)
+    fireEvent.click(reopenedSwitch)
+    if (!configured) {
+      expect((screen.getByRole("button", { name: "使用内置影视源" }) as HTMLButtonElement).disabled).toBe(true)
+      fireEvent.click(screen.getByRole("button", { name: "使用内置影视源" }))
+      fireEvent.change(screen.getByLabelText(/用户配置采集接口地址/), { target: { value: "https://competing.example.invalid/vod" } })
+      expect((screen.getByRole("button", { name: "保存端点" }) as HTMLButtonElement).disabled).toBe(true)
+      fireEvent.click(screen.getByRole("button", { name: "保存端点" }))
+    }
+    list.mockReturnValue(reload.promise)
+    await act(async () => { pending.resolve({ sourceId: "cms10", enabled: true }) })
+    expect((screen.getByRole("switch", { name: "CMS10 影视采集 启用" }) as HTMLButtonElement).disabled).toBe(true)
+    fireEvent.click(screen.getByRole("switch", { name: "CMS10 影视采集 启用" }))
+    expect(endpoint).not.toHaveBeenCalled()
+    expect(apply).toHaveBeenCalledTimes(pendingAction === "preset" ? 1 : 0)
+    expect(toggle).toHaveBeenCalledTimes(pendingAction === "toggle" ? 1 : 0)
+    await act(async () => { reload.resolve(registryWith([{ ...cms10(true), enabled: true }])) })
+    await waitFor(() => expect((screen.getByRole("switch", { name: "CMS10 影视采集 启用" }) as HTMLButtonElement).disabled).toBe(false))
+  })
 })
 
 describe("来源设置中的 RSS/Atom 添加流程", () => {
@@ -166,7 +317,7 @@ describe("来源设置中的 RSS/Atom 添加流程", () => {
         kind: "feed",
       })
     })
-    expect(await screen.findByText("来源已添加")).toBeTruthy()
+    expect(await screen.findByText("来源已保存，尚未启用")).toBeTruthy()
     expect(screen.getByText(/RSS\/Atom 订阅源（不使用访问凭据）/)).toBeTruthy()
     expect(screen.queryByLabelText("访问凭据（可选）")).toBeNull()
   })
@@ -312,21 +463,21 @@ describe("来源设置中的 TVBox / FongMi 配置导入", () => {
     expect(tvboxConfigSave).not.toHaveBeenCalled()
   })
 
-  it("测试通过后保存一次、刷新来源列表，并把 TVBox 来源展示成不可启用的只读行", async () => {
+  it("测试通过后保存一次，展示逐项报告，父容器通过刷新管理子来源", async () => {
     const listSourcesSpy = vi
       .spyOn(getHavenClient(), "sourceRegistryList")
       .mockResolvedValue(registryWith([tvboxDescriptor()]))
     vi.spyOn(getHavenClient(), "tvboxConfigPreview").mockResolvedValue(tvboxFacts())
     const tvboxConfigSave = vi
       .spyOn(getHavenClient(), "tvboxConfigSave")
-      .mockResolvedValue({ schemaVersion: 1, sourceId: TVBOX_SOURCE_ID, preview: tvboxFacts() })
+      .mockResolvedValue({ schemaVersion: 1, sourceId: TVBOX_SOURCE_ID, preview: tvboxFacts(), childSourceIds: [], sites: [], cacheSaved: true })
     const setSourceEnabled = vi.spyOn(getHavenClient(), "sourceRegistrySet")
 
     renderSourcesSettings()
     // 已登记的 TVBox 来源：只读、停用，且没有启用开关。
     expect(await screen.findByText("客厅电视源")).toBeTruthy()
     expect(screen.getByText("外部 · TVBox / FongMi · 单一来源")).toBeTruthy()
-    expect(screen.getByText("当前版本不支持启用")).toBeTruthy()
+    expect(screen.getByText("刷新可重新识别支持的 HTTP JSON 站点")).toBeTruthy()
     expect(screen.queryByRole("switch", { name: "客厅电视源 启用" })).toBeNull()
     const listCallsBeforeImport = listSourcesSpy.mock.calls.length
 
@@ -352,12 +503,86 @@ describe("来源设置中的 TVBox / FongMi 配置导入", () => {
     await waitFor(() => {
       expect(listSourcesSpy.mock.calls.length).toBeGreaterThan(listCallsBeforeImport)
     })
-    expect(screen.getByText("只读")).toBeTruthy()
-    expect(screen.getByText("当前版本不支持启用")).toBeTruthy()
+    expect(screen.getByRole("dialog", { name: "TVBox 导入报告" })).toBeTruthy()
+    expect(screen.getByText(/此配置中没有可识别的 HTTP JSON 站点/)).toBeTruthy()
+    fireEvent.click(screen.getByRole("button", { name: "返回来源列表" }))
+    expect(screen.getByRole("button", { name: "刷新子来源" })).toBeTruthy()
+    expect(screen.getByText("刷新可重新识别支持的 HTTP JSON 站点")).toBeTruthy()
     // 没有任何启用/停用入口，也没有调用过注册表开关。
     expect(screen.queryByRole("menuitem")).toBeNull()
     expect(screen.queryByRole("button", { name: /启用来源|停用来源/ })).toBeNull()
     expect(setSourceEnabled).not.toHaveBeenCalled()
+  })
+
+  it("刷新只提交已保存来源的身份和版本，并保留不支持站点的明确原因", async () => {
+    const parent = { ...tvboxDescriptor(), configuration: { protocol: "tvbox" as const, inputKind: "url" as const, configReady: true, credentialSupported: false, revision: "parent-revision" } }
+    vi.spyOn(getHavenClient(), "sourceRegistryList").mockResolvedValue(registryWith([parent]))
+    const child = "custom_cms10_0123456789ab"
+    const save = vi.spyOn(getHavenClient(), "tvboxConfigSave").mockResolvedValue({ schemaVersion: 1, sourceId: parent.sourceId,
+      preview: tvboxFacts(), childSourceIds: [child], sites: [{ row: 1, sourceId: child, status: "identified" }, { row: 2, sourceId: null, status: "executable_unsupported" }], cacheSaved: false })
+    renderSourcesSettings()
+    fireEvent.click(await screen.findByRole("button", { name: "刷新子来源" }))
+    await screen.findByRole("dialog", { name: "TVBox 导入报告" })
+    expect(save).toHaveBeenCalledWith({ displayName: parent.displayName, url: "", sourceId: parent.sourceId, expectedRevision: "parent-revision" })
+    expect(screen.getByText(/需要 Spider/)).toBeTruthy()
+    expect(screen.getByRole("status").textContent).toContain("运行配置已保存")
+    expect(screen.queryByText(TVBOX_CONFIG_URL)).toBeNull()
+  })
+
+  it.each(["编辑来源", "配置访问凭据"])("OPDS 内联%s不阻塞 TVBox 添加和刷新", async (action) => {
+    const parent = { ...tvboxDescriptor(), configuration: { protocol: "tvbox" as const, inputKind: "url" as const, configReady: true, credentialSupported: false, revision: "parent-revision" } }
+    const other = { ...tvboxDescriptor(), sourceId: "custom_opds_0123456789ab", displayName: "内联书库", categories: ["book" as const], configuration: { protocol: "opds" as const, inputKind: "url" as const, configReady: true, credentialSupported: true, revision: "opds-revision" } }
+    vi.spyOn(getHavenClient(), "sourceRegistryList").mockResolvedValue(registryWith([parent, other]))
+    const save = vi.spyOn(getHavenClient(), "tvboxConfigSave").mockResolvedValue({ schemaVersion: 1, sourceId: parent.sourceId, preview: tvboxFacts(), childSourceIds: [], sites: [], cacheSaved: true })
+    renderSourcesSettings()
+    fireEvent.click(await screen.findByRole("button", { name: "内联书库 更多操作" }))
+    fireEvent.click(screen.getByRole("menuitem", { name: action }))
+    expect(screen.queryByRole("dialog")).toBeNull()
+    fireEvent.click(screen.getByRole("button", { name: "添加来源" }))
+    fireEvent.click(screen.getByRole("menuitem", { name: /TVBox \/ FongMi/ }))
+    const form = await screen.findByRole("dialog", { name: "导入 TVBox / FongMi 配置" })
+    fireEvent.click(within(form).getByRole("button", { name: "取消" }))
+    fireEvent.click(screen.getByRole("button", { name: "刷新子来源" }))
+    await screen.findByRole("dialog", { name: "TVBox 导入报告" })
+    expect(save).toHaveBeenCalledOnce()
+  })
+
+  it("后台 TVBox 刷新完成时不会抢走验证窗口，关闭验证后再显示报告", async () => {
+    const parent = { ...tvboxDescriptor(), configuration: { protocol: "tvbox" as const, inputKind: "url" as const, configReady: true, credentialSupported: false, revision: "parent-revision" } }
+    const other = { ...tvboxDescriptor(), sourceId: "custom_feed_0123456789ab", displayName: "待验证订阅", categories: ["periodical" as const], configuration: { protocol: "feed" as const, inputKind: "url" as const, configReady: true, credentialSupported: false, revision: "feed-revision" } }
+    vi.spyOn(getHavenClient(), "sourceRegistryList").mockResolvedValue(registryWith([parent, other]))
+    const pending = deferred<import("@/lib/ipc/generated/wire").TvboxConfigSaveResult>()
+    vi.spyOn(getHavenClient(), "tvboxConfigSave").mockReturnValue(pending.promise)
+    renderSourcesSettings()
+    fireEvent.click(await screen.findByRole("button", { name: "刷新子来源" }))
+    fireEvent.click(screen.getByRole("button", { name: "待验证订阅 更多操作" }))
+    fireEvent.click(screen.getByRole("menuitem", { name: "验证来源" }))
+    await screen.findByRole("dialog", { name: "验证来源" })
+    await act(async () => pending.resolve({ schemaVersion: 1, sourceId: parent.sourceId, preview: tvboxFacts(), childSourceIds: [], sites: [], cacheSaved: false }))
+    expect(screen.getAllByRole("dialog")).toHaveLength(1)
+    expect(screen.getByRole("dialog", { name: "验证来源" })).toBeTruthy()
+    expect(screen.queryByRole("dialog", { name: "TVBox 导入报告" })).toBeNull()
+    fireEvent.click(within(screen.getByRole("dialog", { name: "验证来源" })).getAllByRole("button", { name: "关闭" })[0])
+    await screen.findByRole("dialog", { name: "TVBox 导入报告" })
+    expect(screen.getAllByRole("dialog")).toHaveLength(1)
+  })
+
+  it("刷新期间请求添加配置会在关闭报告后再打开，始终只有一个模态窗口", async () => {
+    const parent = { ...tvboxDescriptor(), configuration: { protocol: "tvbox" as const, inputKind: "url" as const, configReady: true, credentialSupported: false, revision: "parent-revision" } }
+    vi.spyOn(getHavenClient(), "sourceRegistryList").mockResolvedValue(registryWith([parent]))
+    const pending = deferred<import("@/lib/ipc/generated/wire").TvboxConfigSaveResult>()
+    vi.spyOn(getHavenClient(), "tvboxConfigSave").mockReturnValue(pending.promise)
+    renderSourcesSettings()
+    fireEvent.click(await screen.findByRole("button", { name: "刷新子来源" }))
+    fireEvent.click(screen.getByRole("button", { name: "添加来源" }))
+    fireEvent.click(screen.getByRole("menuitem", { name: /TVBox \/ FongMi/ }))
+    expect(screen.queryByRole("dialog")).toBeNull()
+    pending.resolve({ schemaVersion: 1, sourceId: parent.sourceId, preview: tvboxFacts(), childSourceIds: [], sites: [], cacheSaved: true })
+    await screen.findByRole("dialog", { name: "TVBox 导入报告" })
+    expect(screen.getAllByRole("dialog")).toHaveLength(1)
+    fireEvent.click(screen.getByRole("button", { name: "返回来源列表" }))
+    await screen.findByRole("dialog", { name: "导入 TVBox / FongMi 配置" })
+    expect(screen.getAllByRole("dialog")).toHaveLength(1)
   })
 })
 
@@ -418,7 +643,7 @@ describe("来源管理异步交互回归", () => {
     expect(screen.getByLabelText("访问凭据（可选）")).toBe(password)
     expect(password.value).toBe("mock-only-not-a-credential")
     fireEvent.click(screen.getByRole("button", { name: "稍后配置" }))
-    expect(screen.getByText("来源已添加")).toBeTruthy()
+    expect(screen.getByText("来源已保存，尚未启用")).toBeTruthy()
     fireEvent.click(screen.getByRole("button", { name: "返回来源列表" }))
     expect(screen.queryByRole("dialog")).toBeNull()
   })

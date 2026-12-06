@@ -814,6 +814,20 @@ const searchableBuiltinSourceIds = new Set([
   "crossref",
   "openalex",
   "cms10",
+  // Native participants/catalog routes use the fixed video provider table.
+  "cms10_ikun",
+  "cms10_modu",
+  "cms10_uku",
+  "cms10_xinlang",
+  "cms10_haohua",
+  "cms10_hongniu",
+  "cms10_jinying",
+  "cms10_guangsu",
+  // Real public-content adapters share the normal import/session/download ports.
+  "guwendao",
+  "kuaikan",
+  "webtoon",
+  "xkcd",
   "m3u",
   "opds_gutenberg",
 ]);

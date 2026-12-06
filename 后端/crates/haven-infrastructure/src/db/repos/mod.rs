@@ -6,6 +6,7 @@
 //! - Locator 序列化走 `Locator` 自身的 version + kind + data envelope（未知版本拒绝）。
 
 pub mod agent_bindings;
+pub mod agent_conversations;
 pub mod agent_skills;
 pub mod ai_provider_profiles;
 pub mod appearance;
@@ -44,6 +45,7 @@ use haven_domain::entities::ArtworkSet;
 use haven_domain::locator::Locator;
 
 pub use agent_bindings::SqliteAgentActionBindingRepository;
+pub use agent_conversations::SqliteAiConversationRepository;
 pub use agent_skills::SqliteAgentSkillStateRepository;
 pub use ai_provider_profiles::SqliteAiProviderProfileRepository;
 pub use appearance::SqliteAppearanceRepository;
@@ -111,6 +113,7 @@ pub struct SqliteRepositories {
     pub reading_activity: SqliteReadingActivityRepository,
     pub agent_skills: SqliteAgentSkillStateRepository,
     pub ai_provider_profiles: SqliteAiProviderProfileRepository,
+    pub agent_conversations: SqliteAiConversationRepository,
 }
 
 impl SqliteRepositories {
@@ -148,7 +151,8 @@ impl SqliteRepositories {
             appearance: SqliteAppearanceRepository::new(db.clone()),
             reading_activity: SqliteReadingActivityRepository::new(db.clone()),
             agent_skills: SqliteAgentSkillStateRepository::new(db.clone()),
-            ai_provider_profiles: SqliteAiProviderProfileRepository::new(db),
+            ai_provider_profiles: SqliteAiProviderProfileRepository::new(db.clone()),
+            agent_conversations: SqliteAiConversationRepository::new(db),
         }
     }
 }
@@ -224,6 +228,12 @@ impl haven_domain::contracts::WorkRepository for SqliteRepositories {
     async fn delete(&self, id: haven_domain::ids::WorkId) -> Result<bool, haven_common::AppError> {
         self.work.delete(id).await
     }
+    async fn remove_from_library(
+        &self,
+        id: haven_domain::ids::WorkId,
+    ) -> Result<bool, haven_common::AppError> {
+        self.work.remove_from_library(id).await
+    }
     async fn id_for_source_ref(
         &self,
         provider: &str,
@@ -275,6 +285,12 @@ impl haven_domain::contracts::ComicCatalogRefreshOutcomeRepository for SqliteRep
 
 #[async_trait::async_trait]
 impl haven_domain::contracts::EditionRepository for SqliteRepositories {
+    async fn source_reference(
+        &self,
+        id: haven_domain::ids::EditionId,
+    ) -> Result<Option<(String, String)>, AppError> {
+        self.edition.source_reference(id).await
+    }
     async fn get(
         &self,
         id: haven_domain::ids::EditionId,
@@ -1519,5 +1535,46 @@ impl haven_domain::contracts::AgentSkillStateRepository for SqliteRepositories {
         updated_at_ms: i64,
     ) -> Result<(), haven_common::AppError> {
         self.agent_skills.put(enablement, updated_at_ms).await
+    }
+}
+
+#[async_trait::async_trait]
+impl haven_domain::contracts::AiConversationRepository for SqliteRepositories {
+    async fn list(
+        &self,
+        limit: u32,
+    ) -> Result<Vec<haven_domain::agent_conversation::AiConversationSummary>, haven_common::AppError>
+    {
+        self.agent_conversations.list(limit).await
+    }
+
+    async fn get(
+        &self,
+        id: haven_domain::ids::AgentSessionId,
+    ) -> Result<Option<haven_domain::agent_conversation::AiConversation>, haven_common::AppError>
+    {
+        self.agent_conversations.get(id).await
+    }
+
+    async fn cas_save(
+        &self,
+        conversation: &haven_domain::agent_conversation::AiConversation,
+        expected_revision: Option<i64>,
+    ) -> Result<Option<haven_domain::agent_conversation::AiConversation>, haven_common::AppError>
+    {
+        self.agent_conversations
+            .cas_save(conversation, expected_revision)
+            .await
+    }
+
+    async fn delete(
+        &self,
+        id: haven_domain::ids::AgentSessionId,
+    ) -> Result<bool, haven_common::AppError> {
+        self.agent_conversations.delete(id).await
+    }
+
+    async fn clear(&self) -> Result<u64, haven_common::AppError> {
+        self.agent_conversations.clear().await
     }
 }

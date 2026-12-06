@@ -141,13 +141,13 @@ beforeEach(() => {
 afterEach(cleanup)
 
 describe("DownloadsPage asynchronous refreshes", () => {
-  it("uses clear storage and file-import copy", async () => {
+  it("keeps the empty download page free of static quota and unsupported-import banners", async () => {
     listDownloads.mockResolvedValueOnce([])
 
     renderPage()
 
-    expect(await screen.findByText(/空间不足时，请释放空间后手动重试失败的任务。/)).toBeTruthy()
-    expect(screen.getByText("当前版本暂不支持拖拽导入本地文件")).toBeTruthy()
+    expect(await screen.findByText("当前没有下载任务")).toBeTruthy()
+    expect(screen.queryByText(/存储配额|当前版本暂不支持拖拽导入本地文件/)).toBeNull()
     expect(screen.queryByText(/WaitingForSpace|P1 预览|拖拽文件到此处可导入/)).toBeNull()
   })
 

@@ -114,8 +114,16 @@ pub async fn agent_broker_enable(
     state: State<'_, AppState>,
 ) -> Result<AgentBrokerStatusResultDto, ErrorDto> {
     let broker = state.agent_broker.clone();
-    let agent_settings = state.agent_settings.clone();
-    let agent_context = state.agent_context.clone();
+    // External sessions are bounded process-local diagnostics. They never create
+    // conversation rows or become a fallback for deleted workbench history.
+    let agent_settings = state
+        .agent_settings
+        .clone()
+        .with_trace(state.external_agent_trace.clone());
+    let agent_context = state
+        .agent_context
+        .clone()
+        .with_trace(state.external_agent_trace.clone());
     run_blocking(move || async move {
         run_agent_broker_enable(&broker, &agent_settings, &agent_context).await
     })

@@ -42,7 +42,7 @@ export function StorageSettings({ showNotice }: { showNotice: (message: string) 
     } catch (failure) { if (alive.current) showNotice(toHavenError(failure).message) }
     finally { removeLock.current = false; if (alive.current) setRemoving(false) }
   }
-  if (view.kind === "connect") return <CloudConnectPanel key={view.accountId ?? "new"} available={available} accountId={view.accountId} onBack={() => setView({ kind: "overview" })}
+  if (view.kind === "connect") return <CloudConnectPanel key={view.accountId ?? "new"} available={available} accountId={view.accountId} onConfigurationChanged={refresh} onBack={() => setView({ kind: "overview" })}
     onAuthorized={account => { void refresh(); setView({ kind: "browse", account }) }} />
   if (view.kind === "browse") return <CloudBrowsePanel key={`${view.account.id}-${view.locationId ?? "choose"}`} account={view.account} locationId={view.locationId} onBack={() => { setView({ kind: "overview" }); void refresh() }}
     onRegistered={id => { void refresh(); setView({ kind: "browse", account: view.account, locationId: id }); showNotice("已登记云盘目录；选择 PDF 后加入媒体库") }}

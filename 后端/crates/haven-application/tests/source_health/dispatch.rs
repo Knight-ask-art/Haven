@@ -95,9 +95,12 @@ async fn await_terminal(rx: &mut UnboundedReceiver<SearchSourceEvent>) -> Search
 
 fn card(work_id: &str, title: &str) -> WorkCardDto {
     WorkCardDto {
+        authors: None,
+        source_importable: None,
         work_id: work_id.to_owned(),
         title: title.to_owned(),
         original_title: None,
+        alternate_titles: None,
         description: None,
         categories: vec![ContentCategory::Comic],
         available_media_types: vec![MediaTypeDto::Comic],
@@ -109,6 +112,7 @@ fn card(work_id: &str, title: &str) -> WorkCardDto {
         favorite: false,
         progress: None,
         primary_action: None,
+        source_reference: None,
         external_ids: Vec::new(),
     }
 }

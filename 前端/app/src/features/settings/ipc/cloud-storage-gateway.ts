@@ -20,6 +20,7 @@ import {
   guardCloudLocationId,
   guardCloudObject,
   guardCloudStorageList,
+  guardCloudOAuthClientState,
 } from "@/lib/ipc/cloud-storage-client"
 import type {
   CloudAccountDisconnectRequestWire,
@@ -34,6 +35,7 @@ import type {
   CloudObjectWire,
   CloudRegisterFolderRequestWire,
   CloudStorageListWire,
+  CloudOAuthClientStateWire,
 } from "@/lib/ipc/cloud-storage-client"
 import { toHavenError } from "@/lib/ipc/errors"
 import { getHavenClient } from "@/lib/ipc/runtime"
@@ -75,6 +77,15 @@ export const CLOUD_STORAGE_SLICE_CAPABILITIES = Object.freeze({
 /** 本机授权可用性 + 全部账户（含断开墓碑）。 */
 export function fetchCloudStorageList(): Promise<CloudStorageListWire> {
   return call(() => getHavenClient().cloudStorageList(), guardCloudStorageList)
+}
+
+export function fetchCloudOAuthClientState(): Promise<CloudOAuthClientStateWire> {
+  return call(() => getHavenClient().cloudOAuthClientState(), guardCloudOAuthClientState)
+}
+
+/** File selection and JSON parsing happen in native Rust; no secret or path enters JS. */
+export function importCloudOAuthClient(): Promise<CloudOAuthClientStateWire> {
+  return call(() => getHavenClient().cloudOAuthClientImport(), guardCloudOAuthClientState)
 }
 
 /** 发起一次授权（`accountId` 省略即新连接）。返回的只是本机尝试句柄。 */
@@ -148,6 +159,8 @@ export function importCloudPdf(request: CloudImportPdfRequestWire): Promise<Clou
 
 /** 设置 feature 内部用例门面；全部委托上面的 typed 绑定。 */
 export const cloudStorageGateway = {
+  oauthClientState: fetchCloudOAuthClientState,
+  importOAuthClient: importCloudOAuthClient,
   list: fetchCloudStorageList,
   begin: beginCloudAccountConnect,
   poll: pollCloudAccountConnect,

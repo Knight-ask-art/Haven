@@ -10,6 +10,7 @@ pub mod agent_context;
 pub mod agent_settings_ipc;
 pub mod agent_skill;
 pub mod agent_trace;
+pub mod ai_conversation;
 pub mod ai_provider;
 pub mod app_info;
 pub mod appearance;
@@ -29,6 +30,7 @@ pub mod error_report;
 pub mod favorite;
 pub mod history;
 pub mod home;
+pub mod html_rule;
 pub mod interface_fonts;
 pub mod library;
 pub mod marker;
@@ -49,9 +51,11 @@ pub mod session;
 pub mod setting_proposals;
 pub mod settings;
 pub mod settings_file;
+pub mod source_assessment;
 pub mod source_config_cache;
 pub mod source_import;
 pub mod source_registry;
+pub mod source_validation;
 pub mod storage_location;
 pub mod stream;
 pub mod trending;
@@ -75,6 +79,7 @@ pub use agent_trace::{
     AgentTraceQueryPort, AgentTraceQueryService, InMemoryAgentTraceCollector,
     MAX_TRACE_EVENTS_PER_SESSION,
 };
+pub use ai_conversation::AiConversationService;
 pub use ai_provider::{
     AI_CREDENTIAL_PROVIDER, AiModelCatalogPort, AiProviderProfileService,
     AiSettingsRecommendationInput, AiSettingsRecommendationPort, AiSettingsRecommendationRequest,

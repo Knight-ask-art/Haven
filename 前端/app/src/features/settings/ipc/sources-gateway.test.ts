@@ -161,6 +161,7 @@ function saved(overrides: Record<string, unknown> = {}) {
     schemaVersion: 1,
     sourceId: "custom_tvbox_0123456789ab",
     preview: preview(),
+    childSourceIds: [], sites: [], cacheSaved: true,
     ...overrides,
   }
 }

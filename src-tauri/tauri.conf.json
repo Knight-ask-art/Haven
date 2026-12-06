@@ -22,7 +22,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; script-src 'self'; style-src 'self' blob: data:; font-src 'self' data: blob: haven-resource: http://haven-resource.font http://haven-resource.appearance; frame-src 'self' blob:; worker-src 'self' blob:; media-src 'self' blob: haven-resource: http://haven-resource.session http://haven-resource.stream http://haven-resource.appearance; img-src 'self' https: data: blob: haven-resource: http://haven-resource.session http://haven-resource.comic-page http://haven-resource.artwork http://haven-resource.appearance; connect-src 'self' ipc: http://ipc.localhost blob: haven-resource: http://haven-resource.session http://haven-resource.comic-page http://haven-resource.stream http://haven-resource.artwork http://haven-resource.appearance; base-uri 'none'; object-src 'none'"
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' blob: data:; font-src 'self' data: blob: haven-resource: http://haven-resource.font http://haven-resource.appearance; frame-src 'self' blob:; worker-src 'self' blob:; media-src 'self' blob: haven-resource: http://haven-resource.session http://haven-resource.stream http://haven-resource.appearance; img-src 'self' https: data: blob: haven-resource: http://haven-resource.session http://haven-resource.comic-page http://haven-resource.artwork http://haven-resource.appearance; connect-src 'self' ipc: http://ipc.localhost blob: haven-resource: http://haven-resource.session http://haven-resource.comic-page http://haven-resource.stream http://haven-resource.hls http://haven-resource.artwork http://haven-resource.appearance; base-uri 'none'; object-src 'none'"
     }
   },
   "bundle": {

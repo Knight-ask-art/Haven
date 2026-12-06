@@ -7,6 +7,63 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, rename_all = "snake_case")]
+pub enum CloudOAuthClientSourceDto {
+    None,
+    Build,
+    Imported,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub enum CloudOAuthClientBlockedReasonDto {
+    ConnectedAccounts,
+    AuthorizationInProgress,
+}
+
+/// 公开部署配置事实；不含 Secret、配置正文或本地文件路径。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct CloudOAuthClientStateDto {
+    pub configured: bool,
+    pub source: CloudOAuthClientSourceDto,
+    pub client_id: Option<String>,
+    pub change_allowed: bool,
+    pub blocked_reason: Option<CloudOAuthClientBlockedReasonDto>,
+    pub error_code: Option<String>,
+}
+
+impl From<crate::services::cloud_storage::oauth_config::CloudOAuthConfigView>
+    for CloudOAuthClientStateDto
+{
+    fn from(value: crate::services::cloud_storage::oauth_config::CloudOAuthConfigView) -> Self {
+        use crate::services::cloud_storage::oauth_config::{
+            CloudOAuthConfigBlockedReason as Blocked, CloudOAuthConfigSource as Source,
+        };
+        Self {
+            configured: value.configured,
+            source: match value.source {
+                Source::None => CloudOAuthClientSourceDto::None,
+                Source::Build => CloudOAuthClientSourceDto::Build,
+                Source::Imported => CloudOAuthClientSourceDto::Imported,
+            },
+            client_id: value.client_id,
+            change_allowed: value.change_allowed,
+            blocked_reason: value.blocked_reason.map(|reason| match reason {
+                Blocked::ConnectedAccounts => CloudOAuthClientBlockedReasonDto::ConnectedAccounts,
+                Blocked::AuthorizationInProgress => {
+                    CloudOAuthClientBlockedReasonDto::AuthorizationInProgress
+                }
+            }),
+            error_code: value.error_code,
+        }
+    }
+}
+
 use crate::services::cloud_storage::browse::{CloudBrowseEntryView, CloudBrowsePage};
 use crate::services::cloud_storage::views::{
     CloudAccountView, CloudConnectAttemptView, CloudConnectBeginRequest as CloudConnectBeginInput,
