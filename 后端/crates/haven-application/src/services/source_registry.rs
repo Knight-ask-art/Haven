@@ -161,14 +161,13 @@ struct SourcesPayload {
     /// 用户自定义来源（V2-H 收尾批次；旧数据缺字段时按空表处理）。
     #[serde(default)]
     custom_sources: Vec<CustomSourceRecord>,
-    /// sourceId → 配置版本 token（健康事实的新鲜度依据）。
-    ///
-    /// 任何会改变该来源出站行为的配置变更（端点写入/清除、凭据写入/清除、来源新增）
-    /// 都会生成新 token。搜索观测携带分发时读到的 token，写入健康时必须在同一事务里
-    /// 重新比对：端点 A→B、A→B→A、删除重建都会让旧观测失效，而**其它**来源的 token
-    /// 不受影响（编辑一个来源不会丢掉别人的健康历史）。
+    /// 来源状态版本：端点、凭据及启停变化都撤销旧候选、导入和阅读会话。
     #[serde(default)]
     source_revisions: std::collections::BTreeMap<String, String>,
+    /// 仅启停时保留原端点的健康版本。缺条目沿用 source_revisions（兼容旧设置），
+    /// 显式 null 表示首次启停前没有版本。实际改址、改凭据或删除时清除此覆盖。
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    health_revision_overrides: std::collections::BTreeMap<String, Option<String>>,
     /// 已落库、尚未被采纳的凭据版本槽（外部写入**之前**登记）。
     ///
     /// 它是「一次被中断的凭据写入仍然有清理所有者」的全部依据：进程在外部写入与采纳
@@ -187,6 +186,15 @@ struct SourcesPayload {
     /// 「库里已经没有身份指向的原始配置」这一事实。
     #[serde(default)]
     cache_cleanup: Vec<String>,
+}
+
+impl SourcesPayload {
+    fn health_revision(&self, source_id: &str) -> Option<&str> {
+        match self.health_revision_overrides.get(source_id) {
+            Some(revision) => revision.as_deref(),
+            None => self.source_revisions.get(source_id).map(String::as_str),
+        }
+    }
 }
 
 impl std::fmt::Debug for SourcesPayload {
@@ -421,6 +429,8 @@ pub struct EnabledSourcesSnapshot {
     pub sources: Vec<SourceDescriptorDto>,
     /// sourceId → 配置版本 token（没有条目 = 该来源从未发生过影响出站的配置变更）。
     pub revisions: std::collections::BTreeMap<String, String>,
+    /// 端点与凭据的版本，不因启停而变化。和状态版本来自同一次读取。
+    pub health_revisions: std::collections::BTreeMap<String, String>,
 }
 
 /// 一次出站请求使用的**只读**已登记来源上下文快照。
@@ -689,8 +699,20 @@ impl SourceRegistryService {
         let (mut sources, payload) = self.descriptors().await?;
         sources.retain(|source| source.enabled);
         self.project_health(&mut sources, &payload).await?;
+        let mut health_revisions = payload.source_revisions.clone();
+        for (id, revision) in payload.health_revision_overrides {
+            match revision {
+                Some(revision) => {
+                    health_revisions.insert(id, revision);
+                }
+                None => {
+                    health_revisions.remove(&id);
+                }
+            }
+        }
         Ok(EnabledSourcesSnapshot {
             sources,
+            health_revisions,
             revisions: payload.source_revisions,
         })
     }
@@ -893,7 +915,7 @@ impl SourceRegistryService {
             let mut sorted: Vec<String> = current.into_iter().collect();
             sorted.sort();
             payload.enabled_sources = sorted;
-            bump_source_revision(payload, &source_id);
+            bump_source_toggle_revision(payload, &source_id);
             Ok(SourcesMutation::Changed(()))
         })
         .await?;
@@ -936,6 +958,9 @@ impl SourceRegistryService {
                 for source_id in DEFAULT_VIDEO_SOURCE_IDS {
                     if !payload.enabled_sources.iter().any(|id| id == source_id) {
                         payload.enabled_sources.push(source_id.into());
+                        if source_id != "cms10" || !endpoint_changed {
+                            bump_source_toggle_revision(payload, source_id);
+                        }
                     }
                 }
                 payload.enabled_sources.sort();
@@ -1367,7 +1392,7 @@ impl SourceRegistryService {
             }
             record.enabled = enabled;
             // Revocation followed by re-enable must not revive old candidates.
-            bump_source_revision(payload, source_id);
+            bump_source_toggle_revision(payload, source_id);
             Ok(SourcesMutation::Changed(()))
         })
         .await
@@ -1706,6 +1731,9 @@ fn strip_custom_source(payload: &mut SourcesPayload, source_id: &str) -> bool {
     payload
         .source_revisions
         .retain(|id, _| !removed.contains(id));
+    payload
+        .health_revision_overrides
+        .retain(|id, _| !removed.contains(id));
     payload.custom_sources.len() != before
 }
 
@@ -1768,11 +1796,23 @@ fn custom_descriptor(custom: &CustomSourceRecord) -> SourceDescriptorDto {
     }
 }
 
-/// 推进一个来源的配置版本。
-///
-/// 版本是**状态版本**语义：每一次影响出站的配置变更都产生一个新 token，因此
-/// A→B→A 也会与分发时的版本不同，携带旧版本的观测永远不会被采纳。
+/// 实际出站配置变化同时撤销旧操作和旧健康观测，包含 A→B→A。
 fn bump_source_revision(payload: &mut SourcesPayload, source_id: &str) {
+    advance_source_revision(payload, source_id);
+    payload.health_revision_overrides.remove(source_id);
+}
+
+/// 启停只撤销旧操作；已经发出的真实观测仍可描述未变更的端点和凭据。
+fn bump_source_toggle_revision(payload: &mut SourcesPayload, source_id: &str) {
+    let current = payload.source_revisions.get(source_id).cloned();
+    payload
+        .health_revision_overrides
+        .entry(source_id.to_owned())
+        .or_insert(current);
+    advance_source_revision(payload, source_id);
+}
+
+fn advance_source_revision(payload: &mut SourcesPayload, source_id: &str) {
     let previous = payload.source_revisions.get(source_id);
     let mut token = new_revision();
     // 同一毫秒内连续两次变更也必须产生不同版本（否则旧观测会被误判为仍然新鲜）。

@@ -451,7 +451,7 @@ impl SearchSourceService {
             }
         }
         let health = HealthContext {
-            revisions: snapshot.revisions,
+            revisions: snapshot.health_revisions,
             recorder: self.health.clone(),
         };
 

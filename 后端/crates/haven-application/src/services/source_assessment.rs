@@ -147,6 +147,7 @@ impl SourceAssessmentService {
             return Err(disabled());
         }
         let revision = snapshot.revisions.get(&source_id).cloned();
+        let health_revision = snapshot.health_revisions.get(&source_id).cloned();
         if expected
             .as_ref()
             .is_some_and(|expected| expected != &revision)
@@ -179,7 +180,14 @@ impl SourceAssessmentService {
         };
         let result = cell
             .get_or_init(|| {
-                self.inspect_uncached(operation_id, index, handle, &source_id, revision.clone())
+                self.inspect_uncached(
+                    operation_id,
+                    index,
+                    handle,
+                    &source_id,
+                    revision.clone(),
+                    health_revision,
+                )
             })
             .await
             .clone();
@@ -216,6 +224,7 @@ impl SourceAssessmentService {
         handle: &str,
         source_id: &str,
         revision: Option<String>,
+        health_revision: Option<String>,
     ) -> Result<SourceCandidateAssessmentDto, AppError> {
         let _slot = self.slots.try_acquire().map_err(|_| {
             AppError::new(
@@ -333,7 +342,7 @@ impl SourceAssessmentService {
         if !unsupported && !timed_out && !incomplete && !not_observed {
             let observation = |succeeded, latency_ms| SourceSearchObservation {
                 source_id: source_id.into(),
-                source_revision: revision.clone(),
+                source_revision: health_revision.clone(),
                 started_at,
                 succeeded,
                 latency_ms,

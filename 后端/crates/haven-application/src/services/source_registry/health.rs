@@ -13,7 +13,7 @@
 //! - 观测在 `SettingsUoW` 的 BEGIN IMMEDIATE 事务内落地，并在**同一事务**里重新读取
 //!   来源配置：只有「来源仍然存在」且「配置版本与分发时一致」的观测才会被采纳。
 //!   端点编辑、来源删除、凭据变更以及 A→B→A 这样的地址回环都会让旧观测作废；
-//!   更早开始的检查即使更晚完成，也不会回退更晚开始的结果。
+//!   启停只撤销旧操作，不更改端点健康版本；更早开始的检查也不会回退更新的结果。
 //! - 配置版本变化后从**空窗口**重新开始：旧版本的窗口描述的不是当前来源，旧版本
 //!   （可能领先的）时间戳也不得压掉新版本的观测。
 //! - 记录里只有布尔窗口与时间戳：没有地址、查询串、凭据或错误原文。
@@ -224,7 +224,7 @@ impl SourceRegistryService {
         source_id: &str,
     ) -> Result<SourceContentQualityDto, AppError> {
         let payload = self.payload().await?;
-        let revision = payload.source_revisions.get(source_id).map(String::as_str);
+        let revision = payload.health_revision(source_id);
         let mut stages = Vec::new();
         for stage in [
             SourceObservationStage::Detail,
@@ -269,13 +269,7 @@ impl SourceRegistryService {
                     Some(row) => serde_json::from_str(&row.data_json).ok(),
                     None => None,
                 };
-            let projection = project(
-                record.as_ref(),
-                payload
-                    .source_revisions
-                    .get(&source.source_id)
-                    .map(String::as_str),
-            );
+            let projection = project(record.as_ref(), payload.health_revision(&source.source_id));
             source.health = projection.health;
             source.last_checked = projection
                 .last_checked
@@ -308,10 +302,7 @@ fn apply_observations(
 
     for observation in observations {
         if !source_is_registered(&payload, &observation.source_id)
-            || payload
-                .source_revisions
-                .get(&observation.source_id)
-                .map(String::as_str)
+            || payload.health_revision(&observation.source_id)
                 != observation.source_revision.as_deref()
         {
             continue;
