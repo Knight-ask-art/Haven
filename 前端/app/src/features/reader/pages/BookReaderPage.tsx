@@ -1,3 +1,4 @@
+import { reportFirstContentRendered } from "@/features/onboarding/content-opened"
 import { useMarkerNavigation } from "@/features/markers/lib/use-marker-navigation"
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react"
 import { useNavigate, useParams } from "react-router"
@@ -491,6 +492,13 @@ function BookReaderExperience({ clientMode }: { clientMode: ActiveBookReaderMode
     ? "text"
     : (contentState.status === "ready" && contentMatchesSession ? contentState.format : "text")
   const pdfSource = contentState.status === "pdf_ready" && contentMatchesSession ? contentState.source : null
+  // This effect runs after the real text article has been mounted. PDFs
+  // confirm separately, after PDF.js has rendered a page.
+  useEffect(() => {
+    if (tauriRuntime && contentReady && !pdfSource && chapters.length > 0) {
+      reportFirstContentRendered(mediaItemId)
+    }
+  }, [tauriRuntime, contentReady, pdfSource, chapters.length, mediaItemId])
   const isTextPagination = !pdfSource && paginationMode !== "scroll"
   // Paginated articles use the same 24px inline padding at every breakpoint.
   // The column gap intentionally matches the total inline padding (48px):
@@ -1314,6 +1322,7 @@ function BookReaderExperience({ clientMode }: { clientMode: ActiveBookReaderMode
         {contentReady && pdfSource && state.status === "ready" && <PdfReader mediaItemId={state.session.mediaItemId} key={`${state.session.sessionId}:${initialPosition?.key ?? ""}`} source={pdfSource} restoreLocator={(pageCount) => (
           restorePdfProgress(pageCount, state.session, restoredPdfProgressRef, initialPosition)
         )} onLocatorChange={(locator) => {
+          if (tauriRuntime) reportFirstContentRendered(state.session.mediaItemId)
           const percentage = locator.pageCount <= 1 ? 0 : Math.round((locator.pageIndex / (locator.pageCount - 1)) * 100)
           setReadingProgress(percentage)
           pdfProgressControllerRef.current?.locatorChange(locator)

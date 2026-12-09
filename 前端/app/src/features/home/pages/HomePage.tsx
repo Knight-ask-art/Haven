@@ -10,6 +10,7 @@ import { HavenMascot } from "../components/mascot"
 import { HOME_WALLPAPER_SURFACE_CLASS, useSystemPreference } from "@/features/settings/lib/appearance-runtime"
 import { getSettingsRuntimeSnapshot, publishSettingsRuntimeValue, subscribeSettingsRuntime } from "@/features/settings/lib/settings-runtime-state"
 import { settingsGateway } from "@/features/settings/ipc/gateway"
+import { FirstContentCard } from "@/features/onboarding/FirstContentCard"
 import "./home-page.css"
 
 const navLinks = [
@@ -182,6 +183,7 @@ export function HomePage() {
             </div>
           </div>
 
+          <FirstContentCard />
           <div className="haven-home__actions flex flex-wrap items-center gap-[12px]">
             <Link
               to="/library"

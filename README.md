@@ -16,6 +16,10 @@
   </p>
 
   <p>
+    <strong><a href="https://github.com/Knight-ask-art/Haven/releases/latest">下载 Windows 版</a></strong>
+  </p>
+
+  <p>
     <img src="https://img.shields.io/badge/Tauri-2-24C8DB?logo=tauri&logoColor=white" alt="Tauri 2" />
     <img src="https://img.shields.io/badge/React-19-61DAFB?logo=react&logoColor=111827" alt="React 19" />
     <img src="https://img.shields.io/badge/Rust-1.94.1-000000?logo=rust&logoColor=white" alt="Rust 1.94.1" />
@@ -23,6 +27,14 @@
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-2ea44f" alt="MIT License" /></a>
   </p>
 </div>
+
+## 下载 Windows 版
+
+**[前往 GitHub Releases 下载安装包](https://github.com/Knight-ask-art/Haven/releases/latest)**。在发布页的 **Assets** 中选择 Windows 安装包（`.exe` 或 `.msi`），不要下载 **Source code** 压缩包。使用桌面版不需要安装 Node.js 或 Rust。
+
+第一次使用，打开栖阅，从首页添加一个放有 PDF 的本地文件夹，等扫描结束后打开文档。不需要注册、联网登录、配置 AI 或连接网盘。旧版本若没有新手指引卡片，可从「设置 → 存储」添加并扫描目录，再从「媒体库」打开文件。
+
+只想查看界面或从源码构建？跳到[开发者预览与构建](#开发者预览与构建)。
 
 ## Overview
 
@@ -78,20 +90,25 @@ Rust + SQLite 是持久化事实源。前端的 Mock 只在显式浏览器开发
 
 影视优化分支正在接入受控外挂字幕：当前实现覆盖 SRT/VTT/SBV 的编码归一化、轨道切换与资源生命周期，但尚未完成 runtime/release 四层验收，不能宣称已进入 `v0.1.0-beta.1` 发布能力。音轨切换和 HEVC 控制仍未开放；OCR/翻译、Sync 和“清除全部本地数据”需要独立 Foundation/风险评审后再开放。AI 工作台已接入真实 typed IPC 与消费者，但真实 Provider 响应尚待本机凭据下的联调验收。自动更新在签名 Release 正式发布前保持不可用。
 
-## Quick start (Windows)
+## 开发者预览与构建
 
-安装 Node.js 22、仓库锁定的 Rust 1.94.1 和 Tauri 2 所需的 Windows 构建工具后：
+### 浏览器界面预览（Mock）
+
+仅用于查看界面：开发服务器默认使用演示数据，不读取本地目录，也不能验证真实扫描、SQLite 或续读。安装 Node.js 22 后运行：
 
 ```powershell
 cd 前端/app
-npm install
+npm ci
 npm run dev
 ```
 
-构建可独立启动的 custom-protocol 调试程序（不依赖 `localhost:1420`）：
+### 独立 Windows 桌面构建
+
+另需仓库锁定的 Rust 1.94.1 和 Tauri 2 所需的 Windows 构建工具。使用 custom-protocol 构建可独立启动的调试程序（不依赖 `localhost:1420`）：
 
 ```powershell
 cd 前端/app
+npm ci
 npm run build
 cd ../../src-tauri
 cargo build --locked --features custom-protocol
@@ -99,7 +116,7 @@ cargo build --locked --features custom-protocol
 
 也可以在仓库根目录运行 `.\build.ps1` 一键完成依赖安装、前端构建和 Tauri 构建；已有依赖时可使用 `.\build.ps1 -SkipInstall`。
 
-浏览器 Preview 只验证 Mock/不可用分支，不能替代真实 Tauri、SQLite、Windows 权限或重启恢复验收。
+发布前在干净的 Windows 环境按[首次使用验收清单](docs/operations/windows-first-run.md)检查安装包、真实本地 PDF 扫描和重启续读。浏览器预览不能替代这些检查。
 
 ## Development checks
 

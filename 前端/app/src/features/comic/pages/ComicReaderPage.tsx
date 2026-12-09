@@ -1,3 +1,4 @@
+import { reportFirstContentRendered } from "@/features/onboarding/content-opened"
 import { useMarkerNavigation } from "@/features/markers/lib/use-marker-navigation"
 import { useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo } from "react"
 import { useNavigate, useParams } from "react-router"
@@ -902,7 +903,12 @@ function ComicReaderExperience({ demoMode }: { demoMode: boolean }) {
 
   const handlePageLoad = useCallback((pageNumber: number, event: React.SyntheticEvent<HTMLImageElement>, generation: number) => {
     markPageLoaded(pageNumber, event, generation)
-  }, [markPageLoaded])
+    const { naturalWidth, naturalHeight } = event.currentTarget
+    if (!demoMode && sessionView.status === "ready"
+      && generation === resourcePoolGenerationRef.current && naturalWidth && naturalHeight) {
+      reportFirstContentRendered(mediaItemId)
+    }
+  }, [demoMode, markPageLoaded, mediaItemId, sessionView.status])
 
   const handlePageError = useCallback((pageNumber: number, generation: number) => {
     markPageFailed(pageNumber, generation)
@@ -1779,7 +1785,7 @@ function ComicReaderExperience({ demoMode }: { demoMode: boolean }) {
                     page={getPage(pageNum)}
                     src={demoMode ? getImageSrc(pageNum) : null}
                     onError={() => handlePageError(pageNum, renderResourcePoolGeneration)}
-                    onLoad={(e) => handlePageLoad(pageNum, e, renderResourcePoolGeneration)}
+                    onLoad={(e) => markPageLoaded(pageNum, e, renderResourcePoolGeneration)}
                     alt={`Page ${pageNum}`}
                     className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
                     resourcePool={renderResourcePool}

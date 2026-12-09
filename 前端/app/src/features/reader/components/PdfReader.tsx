@@ -44,8 +44,8 @@ export interface PdfReaderLocator {
 
 interface PdfReaderProps {
   mediaItemId?: string
-  /** A bounded in-memory payload for legacy/local callers. */
-  bytes?: ArrayBuffer
+  /** A bounded payload or a factory for a fresh buffer per worker load. */
+  bytes?: ArrayBuffer | (() => ArrayBuffer)
   /** Range-backed session source for remote or large local PDFs. */
   source?: PdfDocumentSource
   restoreLocator?: (pageCount: number) => PdfInitialLocator | null
@@ -204,7 +204,7 @@ export function PdfReader({ bytes, source, mediaItemId, restoreLocator, onLocato
   }, [state])
 
   useEffect(() => {
-    const documentSource = source ?? bytes
+    const documentSource = source ?? (typeof bytes === "function" ? bytes() : bytes)
     if (!documentSource) {
       setState({
         status: "error",

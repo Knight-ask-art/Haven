@@ -1,3 +1,4 @@
+import { reportFirstContentRendered } from "@/features/onboarding/content-opened"
 import { useMarkerNavigation } from "@/features/markers/lib/use-marker-navigation"
 import { initialPositionForSession } from "@/features/progress/lib/restore-position"
 import { useCallback, useMemo, useState, useRef, useEffect, useLayoutEffect } from "react"
@@ -1038,6 +1039,12 @@ export function PlayerPage() {
             if (videoRef.current) {
               setCurrentTime(videoRef.current.currentTime)
               progressControllerRef.current?.timeupdate(videoRef.current.currentTime)
+            }
+          }}
+          onCanPlay={(event) => {
+            if (productionMode && sessionView.status === "ready" && sessionContentUri
+              && event.currentTarget.dataset.sessionSource === activePlaybackSourceRef.current) {
+              reportFirstContentRendered(mediaItemId)
             }
           }}
           onLoadedMetadata={(event) => {

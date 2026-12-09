@@ -1,3 +1,4 @@
+import { reportFirstContentRendered } from "@/features/onboarding/content-opened"
 import { useMarkerNavigation } from "@/features/markers/lib/use-marker-navigation"
 import { createElement, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import type { CSSProperties, KeyboardEvent, MouseEvent as ReactMouseEvent, ReactNode } from "react"
@@ -355,6 +356,9 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
     )
     : null
   const pdfSource = contentState.status === "pdf_ready" && contentMatchesSession ? contentState.source : null
+  useEffect(() => {
+    if (tauriRuntime && contentReady && articleDocument) reportFirstContentRendered(mediaItemId)
+  }, [tauriRuntime, contentReady, articleDocument, mediaItemId])
 
   const readingCustom = resolveReadingCustomRender(theme, font, readingCustomAppearance)
   // 自定义的浅色背景同样要用浅色外壳：外壳明暗由实际背景亮度决定，不再把 custom
@@ -1185,6 +1189,7 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
         {contentReady && pdfSource && state.status === "ready" && <PdfReader mediaItemId={state.session.mediaItemId} key={`${state.session.sessionId}:${initialPosition?.key ?? ""}`} source={pdfSource} restoreLocator={(pageCount) => (
           restorePdfProgress(pageCount, state.session, restoredPdfProgressRef, initialPosition)
         )} onLocatorChange={(locator) => {
+          if (tauriRuntime) reportFirstContentRendered(state.session.mediaItemId)
           const progression = locator.pageCount <= 1 ? 0 : locator.pageIndex / (locator.pageCount - 1)
           setProgress(progression * 100)
           pdfProgressControllerRef.current?.locatorChange(locator)
