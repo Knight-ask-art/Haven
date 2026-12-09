@@ -1,6 +1,6 @@
 import { useState, useMemo, useEffect, useRef, useCallback } from "react"
 import { useNavigate, useSearchParams } from "react-router"
-import { FirstContentCard } from "@/features/onboarding/FirstContentCard"
+import { FirstContentEntry } from "@/features/onboarding/FirstContentEntry"
 import { LibraryTVExpandedSidebar } from "../components/LibraryTVExpandedSidebar"
 import { LibraryTVHeroInfo } from "../components/LibraryTVHeroInfo"
 import { LibraryTVRowShelf } from "../components/LibraryTVRowShelf"
@@ -345,7 +345,7 @@ export function LibraryPage() {
         )}
         
 
-        <div className="px-[32px]"><FirstContentCard libraryEmpty={sliceState.kind === "empty"} /></div>
+        <div className="px-[32px]"><FirstContentEntry libraryEmpty={sliceState.kind === "empty"} /></div>
 
         {/* 顶部选中的媒体原信息展示 (Hero Info Section) */}
         {focusedItem && <LibraryTVHeroInfo item={focusedItem} />}

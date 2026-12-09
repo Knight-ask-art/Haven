@@ -5,17 +5,21 @@ import { pickLocalDirectory } from "@/features/settings/ipc/storage-gateway"
 import { startTrackedScan } from "@/features/settings/lib/scan-store"
 import { primaryActionRoute } from "@/features/media/lib/primary-action-route"
 
-interface Flow { locationId: string | null; picking: boolean; error: string | null; later: boolean }
-const LATER = "haven.firstContent.later.v1"
-function readLater() { try { return localStorage.getItem(LATER) === "1" } catch { return false } }
-let state: Flow = { locationId: null, picking: false, error: null, later: readLater() }
+interface Flow { locationId: string | null; picking: boolean; error: string | null; offered: boolean }
+// Keep the previous dismissal key so existing users are not prompted again.
+const OFFERED = "haven.firstContent.later.v1"
+function readOffered() { try { return localStorage.getItem(OFFERED) === "1" } catch { return false } }
+let state: Flow = { locationId: null, picking: false, error: null, offered: readOffered() }
 const listeners = new Set<() => void>()
 function update(patch: Partial<Flow>) { state = { ...state, ...patch }; listeners.forEach(notify => notify()) }
 function subscribe(notify: () => void) { listeners.add(notify); return () => { listeners.delete(notify) } }
 export function useFirstContentFlow() { return useSyncExternalStore(subscribe, () => state) }
-export function deferFirstContent(later: boolean) {
-  try { if (later) localStorage.setItem(LATER, "1"); else localStorage.removeItem(LATER) } catch { /* optional preference */ }
-  update({ later })
+/** Claim the automatic prompt, synchronously shared by both entry routes. */
+export function claimFirstContentPrompt(): boolean {
+  if (state.offered) return false
+  try { localStorage.setItem(OFFERED, "1") } catch { /* the in-memory guard still applies */ }
+  update({ offered: true })
+  return true
 }
 export async function pickFirstDirectory() {
   if (state.picking) return

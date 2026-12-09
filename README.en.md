@@ -30,7 +30,7 @@
 
 **[Download the desktop app from GitHub Releases](https://github.com/Knight-ask-art/Haven/releases/latest)**. Under **Assets**, choose a Windows installer (`.exe` or `.msi`), not a **Source code** archive. You do not need Node.js or Rust to run the desktop app.
 
-On first launch, add a local folder containing a PDF from the home screen. When the scan ends, open a document. There is no account, sign-in, AI setup, or cloud-drive connection required. If your release does not yet show the first-run card, add and scan the folder from **Settings → Storage**, then open it in **Library**.
+On first launch with an empty library, Haven opens a first-run dialog. Add a local folder containing a PDF, then open a document when scanning finishes. You can dismiss the dialog and reopen it from Home or the empty Library. There is no account, sign-in, AI setup, or cloud-drive connection required. If your release does not yet show the first-run dialog, add and scan the folder from **Settings → Storage**, then open it in **Library**.
 
 To preview the interface or build from source, see [Developer preview and builds](#developer-preview-and-builds).
 
