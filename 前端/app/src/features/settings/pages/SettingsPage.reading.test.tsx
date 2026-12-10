@@ -368,7 +368,9 @@ describe("reading typography preview", () => {
 
   it("applies the stored custom family to the sample and says so when it is missing", () => {
     renderReading(readingValue({ fontFamily: "custom", customFontFamily: "思源宋体" }))
-    expect(previewMeasure().style.fontFamily).toBe('"思源宋体", sans-serif')
+    const expected = document.createElement("span").style
+    expected.fontFamily = '"思源宋体", sans-serif'
+    expect(previewMeasure().style.fontFamily).toBe(expected.fontFamily)
     expect(previewMeta()).toContain("思源宋体")
     cleanup()
     renderReading(readingValue({ fontFamily: "custom", customFontFamily: null }))
