@@ -36,6 +36,7 @@ vi.mock("../lib/pdf-document", () => pdfDocument)
 
 vi.mock("pdfjs-dist/legacy/build/pdf.mjs", () => ({
   TextLayer: class TextLayer {
+    readonly textDivs: HTMLElement[] = []
     constructor(_options: unknown) {}
     async render(): Promise<void> {}
     cancel(): void {}
@@ -132,6 +133,41 @@ describe("PdfReader canvas rendering", () => {
     await waitFor(() => expect(onLocatorChange).toHaveBeenCalledWith({
       pageIndex: 0, pageCount: 2, zoom: 1.4, textAnchor: null,
     }))
+  })
+
+  it("cancels a hidden PDF search before it can move the current reading page", async () => {
+    const renderCalls: RenderParams[] = []
+    let provideText!: (text: { items: Array<{ str: string }> }) => void
+    const delayedText = new Promise<{ items: Array<{ str: string }> }>((resolve) => { provideText = resolve })
+    const first = createFakePage(renderCalls)
+    const second = { ...createFakePage(renderCalls), getTextContent: vi.fn(() => delayedText) }
+    pdfDocument.loadPdfDocument.mockResolvedValue({
+      numPages: 2,
+      getPage: async (page: number) => page === 2 ? second : first,
+    })
+    const onLocatorChange = vi.fn()
+    const view = render(<PdfReader bytes={new ArrayBuffer(8)} onLocatorChange={onLocatorChange} />)
+    await waitFor(() => expect(onLocatorChange).toHaveBeenCalledTimes(1))
+
+    fireEvent.click(view.getByRole("button", { name: "打开全文搜索" }))
+    const field = view.getByRole("textbox", { name: "PDF 全文搜索" })
+    fireEvent.change(field, { target: { value: "needle" } })
+    fireEvent.keyDown(field, { key: "Enter" })
+    await waitFor(() => expect(second.getTextContent).toHaveBeenCalledTimes(1))
+    fireEvent.click(view.getByRole("button", { name: "关闭全文搜索" }))
+    await act(async () => { provideText({ items: [{ str: "needle" }] }); await delayedText })
+
+    expect(view.queryByRole("textbox", { name: "PDF 全文搜索" })).toBeNull()
+    expect(view.getByLabelText("PDF 第 1 页")).toBeTruthy()
+    expect(onLocatorChange).toHaveBeenCalledTimes(1)
+
+    fireEvent.click(view.getByRole("button", { name: "打开全文搜索" }))
+    const reopened = view.getByRole("textbox", { name: "PDF 全文搜索" }) as HTMLInputElement
+    expect(reopened.value).toBe("")
+    fireEvent.change(reopened, { target: { value: "needle" } })
+    fireEvent.keyDown(reopened, { key: "Enter" })
+    await waitFor(() => expect(onLocatorChange).toHaveBeenLastCalledWith(expect.objectContaining({ pageIndex: 1 })))
+    expect(view.getByLabelText("PDF 第 2 页")).toBeTruthy()
   })
 
   it("leaves first open incomplete until a page actually renders", async () => {

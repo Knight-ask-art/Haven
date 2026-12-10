@@ -519,6 +519,7 @@ export function PdfReader({ bytes, source, mediaItemId, restoreLocator, onLocato
         getPageText: getTextForPage,
         signal: controller.signal,
         onProgress: (scanned) => {
+          if (controller.signal.aborted || searchAbortRef.current !== controller) return
           setSearchState((current) => current.status === "scanning" ? { ...current, scanned } : current)
         },
       })
@@ -589,7 +590,10 @@ export function PdfReader({ bytes, source, mediaItemId, restoreLocator, onLocato
         <span className="mx-1 h-4 w-px bg-current/15" aria-hidden="true" />
         <button
           type="button"
-          onClick={() => setSearchOpen((open) => !open)}
+          onClick={() => {
+            if (searchOpen) clearSearch()
+            setSearchOpen(!searchOpen)
+          }}
           aria-label={searchOpen ? "关闭全文搜索" : "打开全文搜索"}
           aria-expanded={searchOpen}
           className={cn(
