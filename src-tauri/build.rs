@@ -20,48 +20,13 @@ fn main() {
         panic!("tauri-build 失败: {error:#}");
     }
 
-    // Windows **package target** 下，tauri-build/embed-resource 生成资源库；默认
-    // Common-Controls manifest 在下方以链接指令对象重新注入（EXE 需它才能正确加载
-    // 系统控件依赖，否则测试进程启动即 0xC0000139 STATUS_ENTRYPOINT_NOT_FOUND，缺
-    // TaskDialogIndirect 入口）。
-    //
-    // 注意：`#[cfg(target_os = "windows")]` 在 build-script 中是 **build host** 的 cfg，
-    // 不代表 Cargo package target；这里按运行时环境变量 `CARGO_CFG_TARGET_OS` 判断。
-    // 产物在不同 host/toolchain 下可能是 `resource.lib` 或 `libresource.a`：
-    // 在两个候选中**恰好一个**必须是 is_file()，0 个或 2 个都 panic 并给清楚错误。
+    // tauri-build 2.8 calls compile_for_everything(): it links the icon and
+    // version resource into binaries *and* test harnesses. Linking resource.lib
+    // explicitly here would duplicate RT_VERSION and fail with CVT1100.
+    // We disable the upstream app manifest above, so still inject the Common
+    // Controls v6 dependency for both the application and its test processes.
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         let out_dir = std::env::var("OUT_DIR").expect("build script 运行时 OUT_DIR 必须存在");
-        let mut candidates = Vec::new();
-        for name in ["resource.lib", "libresource.a"] {
-            let path = std::path::Path::new(&out_dir).join(name);
-            if path.is_file() {
-                candidates.push(path);
-            }
-        }
-        let resource_lib = match candidates.len() {
-            1 => candidates.pop().expect("恰好 1 个候选"),
-            0 => panic!(
-                "Windows target 下未在 OUT_DIR({out_dir}) 找到 resource.lib 或 libresource.a \
-                 —— tauri-build/embed-resource 未生成 Windows 资源库，测试进程将因 \
-                 缺少 Common-Controls v6 manifest 启动失败（0xC0000139）"
-            ),
-            n => panic!(
-                "Windows target 下 OUT_DIR({out_dir}) 同时存在 {n} 个资源库候选: {candidates:?} \
-                 —— 无法判定应链接哪一个"
-            ),
-        };
-        // Integration-test targets receive the compiled icon/version resource
-        // through the dedicated test link argument.  Package unit-test
-        // harnesses do not receive that Cargo directive.  The complete
-        // resource library is intentionally not sent through the generic
-        // package link argument because that would duplicate the bin resource;
-        // the unit-test path injects only the standard Common Controls v6
-        // manifest dependency via the linker.  This gives every test harness
-        // the activation context needed by WebView/Tauri startup code.
-        println!(
-            "cargo:rustc-link-arg-tests={}",
-            resource_lib.to_string_lossy()
-        );
         // Cargo's generic `rustc-link-arg` is the only stable way to reach a
         // package unit-test harness, but passing `/MANIFESTDEPENDENCY:"..."`
         // as a link argument is split by rustc/link.exe when the long link
