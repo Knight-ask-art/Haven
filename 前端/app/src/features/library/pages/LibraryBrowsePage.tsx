@@ -561,11 +561,11 @@ export function LibraryBrowsePage() {
     syncParams({}, "", "最近添加")
   }
 
-  // 默认展示针对该分类精选的前 4 组主要筛选条件
   // WorkCard exposes releaseYear and titles, but no file extension/genre/source
   // facts. Keep only filters whose predicates are backed by the production DTO.
   const productionSupported = new Set(["year", "letter"])
-  const supportedFilterGroups = isTauriRuntime()
+  const desktopFilters = isTauriRuntime()
+  const supportedFilterGroups = desktopFilters
     ? filterGroups.filter((group) => productionSupported.has(group.key))
     : filterGroups
   const yearOptions = (options: string[]) => {
@@ -574,9 +574,12 @@ export function LibraryBrowsePage() {
     return ["全部", ...Array.from(yearChoices).sort((a,b) => b-a).map(String), ...options.filter(v => v.endsWith("以前"))]
   }
   const searchingLaterPages = activeFilterCount > 0 && nextCursor !== null && !partialError
-  const visibleFilterGroups = isFilterExpanded
-    ? supportedFilterGroups
+  // 桌面只有年份和首字母；沿用演示的前四组会让「收起」什么都不收。
+  // 保留常用年份选项，自定义年份和首字母属于更多筛选。
+  const compactFilterGroups = desktopFilters
+    ? supportedFilterGroups.filter((group) => group.key === "year")
     : supportedFilterGroups.slice(0, 4)
+  const visibleFilterGroups = isFilterExpanded ? supportedFilterGroups : compactFilterGroups
 
   return (
     <div
@@ -728,11 +731,12 @@ export function LibraryBrowsePage() {
               
               <button
                 type="button"
-                onClick={() => setIsFilterExpanded(!isFilterExpanded)}
+                onClick={() => setIsFilterExpanded((expanded) => !expanded)}
+                aria-expanded={isFilterExpanded}
                 className="flex items-center gap-1 text-xs font-semibold text-muted-foreground hover:text-foreground transition-colors px-3 py-1.5 rounded-full bg-black/5 dark:bg-white/5"
               >
-                <span>{isFilterExpanded ? "收起筛选" : "展开全部筛选"}</span>
-                {isFilterExpanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+                <span>{isFilterExpanded ? "收起更多筛选" : "展开更多筛选"}</span>
+                {isFilterExpanded ? <ChevronUp size={14} aria-hidden="true" /> : <ChevronDown size={14} aria-hidden="true" />}
               </button>
             </div>
           </div>
@@ -743,14 +747,16 @@ export function LibraryBrowsePage() {
                 <FilterRow label={group.label}
                   options={group.key === "year" ? yearOptions(group.options) : group.options}
                   value={filters[group.key]} onChange={(value) => updateFilter(group.key, value)} />
-                {group.key === "year" && <form className="mt-2 flex items-center gap-2" onSubmit={(event) => {
-                  event.preventDefault()
-                  const year = String(new FormData(event.currentTarget).get("browse-year") ?? "")
-                  if (/^[1-9]\d{3}$/.test(year)) updateFilter("year", year)
-                }}>
-                  <input aria-label="自定义年份" name="browse-year" inputMode="numeric" pattern="[1-9][0-9]{3}" placeholder="输入年份" required maxLength={4} className="w-24 rounded-lg border border-border px-2 py-1 text-xs" />
-                  <button type="submit" className="rounded-lg border border-border px-2 py-1 text-xs">筛选年份</button>
-                </form>}
+                {group.key === "year" && <div hidden={desktopFilters && !isFilterExpanded}>
+                  <form className="mt-2 flex items-center gap-2" onSubmit={(event) => {
+                    event.preventDefault()
+                    const year = String(new FormData(event.currentTarget).get("browse-year") ?? "")
+                    if (/^[1-9]\d{3}$/.test(year)) updateFilter("year", year)
+                  }}>
+                    <input aria-label="自定义年份" name="browse-year" inputMode="numeric" pattern="[1-9][0-9]{3}" placeholder="输入年份" required maxLength={4} className="w-24 rounded-lg border border-border px-2 py-1 text-xs" />
+                    <button type="submit" className="rounded-lg border border-border px-2 py-1 text-xs">筛选年份</button>
+                  </form>
+                </div>}
               </div>
             ))}
           </div>

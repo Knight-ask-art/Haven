@@ -1,13 +1,14 @@
 // @vitest-environment jsdom
 
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import { MemoryRouter, Route, Routes } from "react-router"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { LibraryMediaItemData } from "../components/MediaItem"
 import type { LibraryBrowsePage, LibraryBrowseQuery } from "../ipc/gateway"
 import { LibraryBrowsePage as BrowsePage } from "./LibraryBrowsePage"
 
-const { getLibraryBrowsePage } = vi.hoisted(() => ({
+const { desktop, getLibraryBrowsePage } = vi.hoisted(() => ({
+  desktop: vi.fn(() => true),
   getLibraryBrowsePage: vi.fn<(cursor: string | null, query: LibraryBrowseQuery) => Promise<LibraryBrowsePage>>(),
 }))
 
@@ -15,7 +16,7 @@ vi.mock("../ipc/gateway", async (importOriginal) => {
   const original = await importOriginal<typeof import("../ipc/gateway")>()
   return { ...original, getLibraryBrowsePage }
 })
-vi.mock("@/lib/ipc/runtime", () => ({ isTauriRuntime: () => true }))
+vi.mock("@/lib/ipc/runtime", () => ({ isTauriRuntime: desktop }))
 vi.mock("@/lib/ipc/events", () => ({
   onFavoriteChanged: vi.fn(async () => () => undefined),
   onLibraryChanged: vi.fn(async () => () => undefined),
@@ -49,6 +50,7 @@ function renderPage(initialEntry: string) {
 }
 
 beforeEach(() => {
+  desktop.mockReturnValue(true)
   getLibraryBrowsePage.mockReset()
 })
 afterEach(() => {
@@ -131,4 +133,89 @@ it("exposes missing letters and years, and waits to report a zero during later-p
   page2.resolve({items:[item("future","Voyage",2027)],nextCursor:null,total:4})
   await screen.findByText("Voyage")
   expect(screen.getByRole("button",{name:"2027"})).toBeTruthy()
+})
+
+
+describe("LibraryBrowsePage additional filter disclosure", () => {
+  it("removes desktop extras from keyboard order while keeping the year shortcuts and toggle focus", async () => {
+    getLibraryBrowsePage.mockResolvedValue({ items: [item("only", "Sample")], nextCursor: null, total: 1 })
+    const view = renderPage("/library/video")
+    await screen.findByText("Sample")
+    const filters = within(screen.getByRole("region", { name: "影视库筛选" }))
+    const toggle = filters.getByRole("button", { name: /收起.*筛选/ })
+    const preset = filters.getByRole("button", { name: "2026" })
+    const customYear = filters.getByRole("textbox", { name: "自定义年份" })
+    const yearSubmit = filters.getByRole("button", { name: "筛选年份" })
+    const letter = filters.getByRole("button", { name: "V" })
+    const sort = screen.getByRole("button", { name: "最近添加" })
+    // jsdom cannot run native Tab, so assert DOM tab order and actual focus.
+    const stops = () => Array.from(view.container.querySelectorAll<HTMLElement>("button:not(:disabled), input:not(:disabled)"))
+      .filter(control => control.tabIndex >= 0 && !control.closest("[hidden], [inert]"))
+    const ordered = (...controls: Element[]) => {
+      const indexes = controls.map(control => stops().indexOf(control as HTMLElement))
+      expect(indexes.every((index, i) => index >= 0 && (i === 0 || index > indexes[i - 1]))).toBe(true)
+    }
+    ordered(toggle, preset, customYear, yearSubmit, letter, sort)
+    fireEvent.change(customYear, { target: { value: "2014" } })
+
+    act(() => toggle.focus())
+    fireEvent.click(toggle, { detail: 0 })
+    expect(filters.getByRole("button", { name: /展开.*筛选/ })).toBe(toggle)
+    expect(document.activeElement).toBe(toggle)
+    expect(filters.getByRole("button", { name: "2026" })).toBe(preset)
+    expect(filters.queryByRole("textbox", { name: "自定义年份" })).toBeNull()
+    expect(filters.queryByRole("button", { name: "筛选年份" })).toBeNull()
+    expect(filters.queryByRole("button", { name: "V" })).toBeNull()
+    for (const extra of [customYear, yearSubmit, letter]) expect(stops()).not.toContain(extra)
+    ordered(toggle, preset, sort)
+    expect(toggle.getAttribute("aria-expanded")).toBe("false")
+
+    fireEvent.click(toggle, { detail: 0 })
+    expect(document.activeElement).toBe(toggle)
+    expect(toggle.getAttribute("aria-expanded")).toBe("true")
+    expect(filters.getByRole("textbox", { name: "自定义年份" })).toBe(customYear)
+    expect(customYear).toHaveProperty("value", "2014")
+    ordered(toggle, preset, customYear,
+      filters.getByRole("button", { name: "筛选年份" }), filters.getByRole("button", { name: "V" }), sort)
+  })
+
+  it("retains applied filters and allows reset while the extra controls are closed", async () => {
+    getLibraryBrowsePage.mockResolvedValue({
+      items: [item("voyage", "Voyage"), item("under", "Under the Sea"), item("old", "Vintage", 2025)],
+      nextCursor: null, total: 3,
+    })
+    renderPage("/library/video?year=2026&letter=V")
+    await screen.findByText("Voyage")
+    const filters = within(screen.getByRole("region", { name: "影视库筛选" }))
+    expect(screen.queryByText("Under the Sea")).toBeNull()
+    expect(screen.queryByText("Vintage")).toBeNull()
+
+    fireEvent.click(filters.getByRole("button", { name: /收起.*筛选/ }))
+    expect(filters.queryByRole("button", { name: "V" })).toBeNull()
+    expect(filters.getByText("已选 2 项")).toBeTruthy()
+    expect(screen.getByText("Voyage")).toBeTruthy()
+    expect(screen.queryByText("Under the Sea")).toBeNull()
+    expect(screen.queryByText("Vintage")).toBeNull()
+    expect(getLibraryBrowsePage).toHaveBeenCalledTimes(1)
+
+    fireEvent.click(filters.getByRole("button", { name: "重置筛选" }))
+    expect(await screen.findByText("Under the Sea")).toBeTruthy()
+    expect(screen.getByText("Vintage")).toBeTruthy()
+    expect(filters.queryByText("已选 2 项")).toBeNull()
+    expect(filters.getByRole("button", { name: /展开.*筛选/ }).getAttribute("aria-expanded")).toBe("false")
+  })
+
+  it("still collapses only the extra groups in the browser demo", async () => {
+    desktop.mockReturnValue(false)
+    getLibraryBrowsePage.mockResolvedValue({ items: [item("only", "Sample")], nextCursor: null, total: 1 })
+    renderPage("/library/video")
+    await screen.findByText("Sample")
+    const filters = within(screen.getByRole("region", { name: "影视库筛选" }))
+    const toggle = filters.getByRole("button", { name: /收起.*筛选/ })
+    expect(filters.getByText("观看状态")).toBeTruthy()
+    fireEvent.click(toggle)
+    expect(filters.queryByText("观看状态")).toBeNull()
+    expect(filters.getByText("地区")).toBeTruthy()
+    expect(filters.getByRole("textbox", { name: "自定义年份" })).toBeTruthy()
+  })
 })
