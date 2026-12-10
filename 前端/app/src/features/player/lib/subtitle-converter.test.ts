@@ -33,6 +33,60 @@ describe("subtitle converter", () => {
     expect(result.webVtt).toContain("Hello")
   })
 
+  it("keeps WebVTT cue IDs with directive-like prefixes while ignoring real directives", () => {
+    const result = normalizeSubtitle(utf8([
+      "WEBVTT",
+      "",
+      "NOTE\tA real comment",
+      "not caption text",
+      "",
+      "STYLE\t",
+      "::cue { color: lime }",
+      "",
+      "REGION ",
+      "id:top width:40%",
+      "",
+      "NOTEWORTHY",
+      "00:00:01.000 --> 00:00:02.000",
+      "A caption",
+      "",
+      "STYLEguide",
+      "00:00:03.000 --> 00:00:04.000",
+      "Another caption",
+      "",
+      "region-1",
+      "00:00:05.000 --> 00:00:06.000",
+      "One more caption",
+      "",
+      "STYLE",
+      "00:00:07.000 --> 00:00:08.000",
+      "Exact STYLE cue ID",
+      "",
+      "NOTE",
+      "00:00:09.000 --> 00:00:10.000",
+      "Exact NOTE cue ID",
+      "",
+      "NOTE field label",
+      "00:00:11.000 --> 00:00:12.000",
+      "NOTE label caption",
+      "",
+      "REGION",
+      "00:00:13.000 --> 00:00:14.000",
+      "Exact REGION cue ID",
+    ].join("\n")), "vtt")
+
+    expect(result).toMatchObject({ status: "ok", cueCount: 7, warnings: [] })
+    if (result.status !== "ok") throw new Error("expected renderable captions")
+    expect(result.webVtt).toContain("00:00:01.000 --> 00:00:02.000\nA caption")
+    expect(result.webVtt).toContain("00:00:03.000 --> 00:00:04.000\nAnother caption")
+    expect(result.webVtt).toContain("00:00:05.000 --> 00:00:06.000\nOne more caption")
+    expect(result.webVtt).toContain("00:00:07.000 --> 00:00:08.000\nExact STYLE cue ID")
+    expect(result.webVtt).toContain("00:00:09.000 --> 00:00:10.000\nExact NOTE cue ID")
+    expect(result.webVtt).toContain("00:00:11.000 --> 00:00:12.000\nNOTE label caption")
+    expect(result.webVtt).toContain("00:00:13.000 --> 00:00:14.000\nExact REGION cue ID")
+    expect(result.webVtt).not.toMatch(/real comment|not caption text|color: lime|id:top|NOTE field label/)
+  })
+
   it("normalizes SBV timestamps and sorts cues by their start time", () => {
     const result = normalizeSubtitle(
       utf8("0:00:05.000,0:00:06.000\nsecond\n\n0:00:01.000,0:00:02.000\nfirst\n"),

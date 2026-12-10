@@ -328,8 +328,17 @@ function parseVtt(
   }
 
   const blocks = splitBlocks(lines.slice(firstNonEmpty + 1)).filter(({ lines: block }) => {
-    const first = block[0]?.trim().toUpperCase() ?? ""
-    return !first.startsWith("NOTE") && !first.startsWith("STYLE") && !first.startsWith("REGION")
+    const first = block[0] ?? ""
+    const hasDirectiveHeader = /^NOTE(?:[ \t]|$)/.test(first) || /^(?:STYLE|REGION)[ \t]*$/.test(first)
+    if (!hasDirectiveHeader) return true
+    // These case-sensitive headers can also be cue IDs. A legal identifier
+    // followed immediately by a valid timing line takes precedence.
+    if (first.includes("-->")) return false
+    const timing = parseTimingLine(block[1] ?? "")
+    if (timing === null) return false
+    const start = parseTimestamp(timing.start)
+    const end = parseTimestamp(timing.end)
+    return start !== null && end !== null && end > start
   })
   return parseBlocks(
     blocks.map((block) => ({ ...block, startLine: block.startLine + firstNonEmpty + 1 })),
