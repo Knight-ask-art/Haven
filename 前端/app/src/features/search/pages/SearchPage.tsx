@@ -357,7 +357,7 @@ export function SearchPage() {
           disabled={clientMode === "unavailable"}
           placeholder={clientMode === "unavailable" ? "搜索服务未启用" : "搜索媒体库和已启用的在线来源"}
         />
-        {clientMode !== "unavailable" && <p className="mt-1 px-6 text-xs text-muted-foreground">提交后，搜索词也会发送给已启用的在线来源。</p>}
+        {clientMode !== "unavailable" && <p className="mt-1 px-6 text-xs text-muted-foreground">{clientMode === "mock" ? "浏览器预览只演示检索流程，不会向在线来源发送搜索词。" : "提交后，搜索词也会发送给已启用的在线来源。"}</p>}
         {searchInputTooLong && <p role="alert" className="mt-2 px-6 text-sm text-destructive">搜索词过长，请缩短到 200 个字符以内。</p>}
         {historyLoadFailed && (
           <div role="alert" className="mt-2 flex items-center gap-3 px-6 text-xs text-muted-foreground">

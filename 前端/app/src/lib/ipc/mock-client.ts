@@ -2222,14 +2222,14 @@ export class MockHavenClient implements HavenClient {
     const record = { queryKey, finished: false, onEvent, nextSequence: 1 };
     this.searchOperations.set(operationId, record);
 
-    const emit = (kind: SearchSourceEventKind, sourceId: string | null) => {
+    const emit = (kind: SearchSourceEventKind, sourceId: string | null, code: string | null = null) => {
       if (!record.onEvent || record.finished) return;
       const event: SearchSourceEvent = {
         operationId,
         sequence: record.nextSequence++,
         at: new Date().toISOString(),
         kind,
-        data: { sourceId, works: [], code: null, message: null },
+        data: { sourceId, works: [], code, message: null },
       };
       record.onEvent(event);
     };
@@ -2237,9 +2237,15 @@ export class MockHavenClient implements HavenClient {
     emit("started", null);
     const registry = await this.sourceRegistryList();
     const deliverRest = async (): Promise<void> => {
-      for (const source of registry.sources) {
+      const eligible = registry.sources.filter(source => source.enabled && source.kinds.includes("search")
+        && (!request.category || request.category === "all" || source.categories.includes(request.category)));
+      if (request.category === "video" && !eligible.some(source =>
+        source.kinds.includes("online_read") && source.endpointConfigured)) {
+        emit("warning", null, "NO_VIDEO_PLAYBACK_SOURCE");
+      }
+      for (const source of eligible) {
         if (record.finished) return;
-        if (!source.enabled) continue;
+        if (request.category === "video" && source.kinds.includes("online_read") && !source.endpointConfigured) continue;
         emit("source_result", source.sourceId);
         await Promise.resolve();
       }
