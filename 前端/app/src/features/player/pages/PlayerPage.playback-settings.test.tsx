@@ -4,6 +4,8 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { MemoryRouter, Route, Routes, useLocation } from "react-router"
 import { afterEach, beforeEach, expect, it, vi } from "vitest"
 
+import { NoticeContext, type NoticeInput } from "@/app/notice-center/notice-context"
+import { HavenError } from "@/lib/ipc/errors"
 import type { MediaItemSummaryDto, ProgressSaveRequest, ProgressSaveResult } from "@/lib/ipc/generated/wire"
 import type { SettingsSnapshot } from "@/lib/ipc/settings-wire"
 import { PlayerPage } from "./PlayerPage"
@@ -16,6 +18,8 @@ const ipc = vi.hoisted(() => ({
   barrier: vi.fn(),
   save: vi.fn<(request: ProgressSaveRequest) => Promise<ProgressSaveResult>>(),
   settingsGet: vi.fn<(section: string) => Promise<SettingsSnapshot>>(),
+  push: vi.fn<(_notice: NoticeInput) => string>(() => "notice"),
+  captureKeyframe: vi.fn<(video: HTMLVideoElement) => Promise<string | null>>(),
 }))
 
 vi.mock("@/features/session/useMediaSession", () => ({
@@ -51,6 +55,7 @@ vi.mock("@/features/progress/ipc/progress-gateway", async (original) => ({
   ...await original<typeof import("@/features/progress/ipc/progress-gateway")>(),
   saveProgress: ipc.save,
 }))
+vi.mock("../lib/video-keyframe", () => ({ captureVideoKeyframe: ipc.captureKeyframe }))
 vi.mock("../hooks/usePlayerEpisodeActions", () => ({
   usePlayerEpisodeActions: () => ({ favorite: { canWrite: false }, downloads: { viewOf: () => ({ kind: "unknown", canDownload: false }) } }),
 }))
@@ -81,10 +86,15 @@ function CurrentRoute() {
 }
 
 async function show(state?: unknown) {
-  const view = render(<MemoryRouter initialEntries={[{ pathname: "/player/first", state }]}>
-    <CurrentRoute />
-    <Routes><Route path="/player/:mediaItemId" element={<PlayerPage />} /></Routes>
-  </MemoryRouter>)
+  const view = render(<NoticeContext.Provider value={{
+    notices: [], push: ipc.push, dismiss: () => undefined, clear: () => undefined,
+    resolveConfirm: () => undefined, confirm: async () => false,
+  }}>
+    <MemoryRouter initialEntries={[{ pathname: "/player/first", state }]}>
+      <CurrentRoute />
+      <Routes><Route path="/player/:mediaItemId" element={<PlayerPage />} /></Routes>
+    </MemoryRouter>
+  </NoticeContext.Provider>)
   await screen.findByTitle("S1:E1 first")
   return view
 }
@@ -105,6 +115,8 @@ function route() { return screen.getByTestId("route").textContent }
 
 beforeEach(() => {
   ipc.states.clear()
+  ipc.push.mockClear()
+  ipc.captureKeyframe.mockReset().mockResolvedValue(null)
   ipc.items = [episode("first", 1), episode("second", 2), episode("third", 3)]
   ipc.save.mockReset().mockResolvedValue({ revision: "next" })
   ipc.settingsGet.mockReset().mockResolvedValue(preference(false, false))
@@ -255,4 +267,66 @@ it("keeps an explicit same-duration source-switch position when the settings rea
   ipc.settingsGet.mockRejectedValueOnce(new Error("synthetic read failure"))
   const { container } = await show(sourceSwitchNavigationState("first", 17, 90))
   expect(loadMetadata(container).currentTime).toBe(17)
+})
+
+it("does not report a late failure from the previous episode in the new player's progress controls", async () => {
+  let failOld!: (error: Error) => void
+  ipc.save.mockImplementationOnce(() => new Promise((_, reject) => { failOld = reject }))
+  const { container } = await show()
+  const oldVideo = loadMetadata(container)
+  oldVideo.currentTime = 12
+  await act(async () => { fireEvent.pause(oldVideo) })
+  expect(ipc.save).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ mediaItemId: "first" }))
+
+  fireEvent.click(screen.getByTitle("S1:E2 second"))
+  expect(route()).toBe("/player/second")
+  const current = loadMetadata(container)
+  await act(async () => { failOld(new Error("old session write failure")) })
+  expect(screen.queryByText("播放进度尚未保存，可继续播放。")).toBeNull()
+  expect(screen.queryByRole("button", { name: "重试保存进度" })).toBeNull()
+
+  current.currentTime = 18
+  await act(async () => { fireEvent.pause(current) })
+  expect(ipc.save.mock.calls.map(([request]) => request.mediaItemId)).toEqual(["first", "second"])
+  expect(screen.queryByText("播放进度尚未保存，可继续播放。")).toBeNull()
+})
+
+it("cancels a manual retry still preparing the previous episode's keyframe", async () => {
+  let finishCapture!: (value: string | null) => void
+  ipc.captureKeyframe.mockResolvedValueOnce(null)
+    .mockImplementationOnce(() => new Promise((resolve) => { finishCapture = resolve }))
+  ipc.save.mockRejectedValueOnce(new HavenError({
+    code: "DATABASE_ERROR", userMessage: "synthetic write failure", retryable: true,
+  }))
+  const { container } = await show()
+  const oldVideo = loadMetadata(container)
+  oldVideo.currentTime = 12
+  await act(async () => { fireEvent.pause(oldVideo) })
+  fireEvent.click(screen.getByRole("button", { name: "重试保存进度" }))
+  expect(ipc.captureKeyframe).toHaveBeenCalledTimes(2)
+  expect(ipc.save).toHaveBeenCalledTimes(1)
+
+  fireEvent.click(screen.getByTitle("S1:E2 second"))
+  expect(route()).toBe("/player/second")
+  await act(async () => { finishCapture(null) })
+  expect(ipc.save).toHaveBeenCalledTimes(1)
+  expect(screen.queryByRole("button", { name: "重试保存进度" })).toBeNull()
+})
+
+it("warns once without a stale retry action when a failed completion save still auto-advances", async () => {
+  ipc.settingsGet.mockResolvedValueOnce(preference(false, true))
+  ipc.save.mockRejectedValueOnce(new HavenError({
+    code: "DATABASE_ERROR", userMessage: "synthetic write failure", retryable: true,
+  }))
+  const { container } = await show()
+  await end(loadMetadata(container))
+  expect(route()).toBe("/player/second")
+  expect(ipc.save).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    mediaItemId: "first", completion: "completed",
+  }))
+  const warnings = ipc.push.mock.calls.map(([notice]) => notice)
+    .filter((notice) => notice.title === "上一集播放进度未保存")
+  expect(warnings).toHaveLength(1)
+  expect(warnings[0]).not.toHaveProperty("action")
+  expect(screen.queryByRole("button", { name: "重试保存进度" })).toBeNull()
 })

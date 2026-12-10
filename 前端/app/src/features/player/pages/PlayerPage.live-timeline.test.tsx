@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { MemoryRouter, Route, Routes } from "react-router"
 import { afterEach, beforeEach, expect, it, vi } from "vitest"
 import type { SessionOpenResultDto } from "@/lib/ipc/generated/wire"
+import { HavenError } from "@/lib/ipc/errors"
 import { PlayerPage } from "./PlayerPage"
 
 const fixtures = vi.hoisted(() => ({
@@ -294,4 +295,96 @@ it("retains the ended live window without restoring or persisting absolute VOD p
   fireEvent.ended(video)
   await releasePlayer()
   expect(fixtures.save).not.toHaveBeenCalled()
+})
+
+it("keeps playback usable and shows failed persistence instead of silently losing progress", async () => {
+  fixtures.save.mockRejectedValueOnce(new HavenError({
+    code: "DATABASE_ERROR", userMessage: "synthetic write failure", retryable: true,
+  }))
+  const { video } = await open(90, 42)
+  await act(async () => { fireEvent.pause(video) })
+  expect(fixtures.save).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    locator: { version: 1, kind: "video", data: { positionMs: 42_000 } },
+  }))
+  expect(await screen.findByText("播放进度尚未保存，可继续播放。")).toBeTruthy()
+  expect(screen.getByRole("slider", { name: "播放进度" })).toBeTruthy()
+  expect(screen.getByRole("button", { name: "重试保存进度" })).toBeTruthy()
+})
+
+it("only clears the warning after the retry of the current playhead is acknowledged", async () => {
+  let acknowledge!: (value: { revision: string }) => void
+  fixtures.save.mockRejectedValueOnce(new HavenError({
+    code: "DATABASE_ERROR", userMessage: "synthetic write failure", retryable: true,
+  })).mockImplementationOnce(() => new Promise((resolve) => { acknowledge = resolve }))
+  const { video } = await open(90, 42)
+  await act(async () => { fireEvent.pause(video) })
+  const retry = screen.getByRole("button", { name: "重试保存进度" })
+  video.currentTime = 47
+  fireEvent.timeUpdate(video)
+  fireEvent.click(retry)
+  fireEvent.click(retry)
+  await waitFor(() => expect(fixtures.save).toHaveBeenCalledTimes(2))
+  expect(fixtures.save).toHaveBeenLastCalledWith(expect.objectContaining({
+    locator: { version: 1, kind: "video", data: { positionMs: 47_000 } },
+  }))
+  expect(screen.getByText("播放进度尚未保存，可继续播放。")).toBeTruthy()
+  expect((screen.getByRole("button", { name: "正在保存…" }) as HTMLButtonElement).disabled).toBe(true)
+  expect(screen.getByRole("slider", { name: "播放进度" })).toBeTruthy()
+
+  await act(async () => { acknowledge({ revision: "acknowledged" }) })
+  expect(screen.queryByText("播放进度尚未保存，可继续播放。")).toBeNull()
+  expect(screen.queryByRole("button", { name: "重试保存进度" })).toBeNull()
+})
+
+it("keeps reporting an unsaved position when the explicitly retried write is rejected", async () => {
+  fixtures.save.mockRejectedValue(new HavenError({
+    code: "DATABASE_ERROR", userMessage: "synthetic write failure", retryable: true,
+  }))
+  const { video } = await open(90, 42)
+  await act(async () => { fireEvent.pause(video) })
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "重试保存进度" })) })
+  expect(fixtures.save).toHaveBeenCalledTimes(2)
+  expect(screen.getByText("播放进度尚未保存，可继续播放。")).toBeTruthy()
+  expect((screen.getByRole("button", { name: "重试保存进度" }) as HTMLButtonElement).disabled).toBe(false)
+})
+
+it("does not offer a retry for a non-retryable write error", async () => {
+  fixtures.save.mockRejectedValueOnce(new HavenError({
+    code: "INVALID_ARGUMENT", userMessage: "synthetic permanent error", retryable: false,
+  }))
+  const { video } = await open(90, 42)
+  await act(async () => { fireEvent.pause(video) })
+  expect(screen.getByText("播放进度尚未保存，可继续播放。")).toBeTruthy()
+  expect(screen.queryByRole("button", { name: "重试保存进度" })).toBeNull()
+  expect(screen.getByRole("slider", { name: "播放进度" })).toBeTruthy()
+})
+
+it("never shows a warning for a normally acknowledged progress write", async () => {
+  const { video } = await open(90, 42)
+  await act(async () => { fireEvent.pause(video) })
+  expect(fixtures.save).toHaveBeenCalledTimes(1)
+  expect(screen.queryByText("播放进度尚未保存，可继续播放。")).toBeNull()
+  expect(screen.queryByRole("button", { name: "重试保存进度" })).toBeNull()
+})
+
+it("drops a retry offer when validated VOD becomes live and then retained ended live", async () => {
+  fixtures.session.streamKind = "hls"
+  fixtures.save.mockRejectedValueOnce(new HavenError({
+    code: "DATABASE_ERROR", userMessage: "synthetic write failure", retryable: true,
+  }))
+  const { video } = await open(90, 0, [[0, 90]])
+  acceptPlaylist(false, 0, 90)
+  video.currentTime = 42
+  await act(async () => { fireEvent.pause(video) })
+  const staleRetry = screen.getByRole("button", { name: "重试保存进度" })
+
+  acceptPlaylist(true, 10, 90)
+  expect(screen.queryByRole("button", { name: "重试保存进度" })).toBeNull()
+  expect(screen.queryByText("播放进度尚未保存，可继续播放。")).toBeNull()
+  acceptPlaylist(false, 10, 90)
+  expect(screen.getByText("直播已结束")).toBeTruthy()
+  expect(screen.queryByRole("button", { name: "重试保存进度" })).toBeNull()
+  fireEvent.click(staleRetry)
+  await act(async () => { fireEvent.ended(video) })
+  expect(fixtures.save).toHaveBeenCalledTimes(1)
 })

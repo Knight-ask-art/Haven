@@ -235,6 +235,11 @@ export function PlayerPage() {
   const videoRef = useRef<HTMLVideoElement>(null)
   const activePlaybackSourceRef = useRef<string | null>(sessionContentUri)
   const progressControllerRef = useRef<VideoProgressController | null>(null)
+  const progressSessionOwnerRef = useRef<string | null>(null)
+  const progressRetryRef = useRef<VideoProgressController | null>(null)
+  const progressFailureRef = useRef<{ retryable: boolean } | null>(null)
+  const [progressFailure, setProgressFailure] = useState<{ retryable: boolean } | null>(null)
+  const [retryingProgress, setRetryingProgress] = useState(false)
   const restoredProgressRef = useRef<string | null>(null)
   const automaticResumeDecidedRef = useRef(false)
   const metadataReadyRef = useRef(false)
@@ -463,6 +468,10 @@ export function PlayerPage() {
     switchGeneration.current += 1
     setHlsStage("manifest")
     activePlaybackSourceRef.current = sessionContentUri
+    progressSessionOwnerRef.current = activeSessionId
+    progressFailureRef.current = null
+    setProgressFailure(null)
+    setRetryingProgress(false)
     metadataReadyRef.current = false
     restoredProgressRef.current = null
     automaticResumeDecidedRef.current = false
@@ -484,6 +493,14 @@ export function PlayerPage() {
     else if (video) hlsTimelines.current.delete(video)
     video?.pause()
     video?.load()
+    return () => {
+      progressSessionOwnerRef.current = null
+      const retryingController = progressRetryRef.current
+      progressRetryRef.current = null
+      // Cancel a manual retry that has not reached IPC (e.g. waiting for a
+      // keyframe) rather than replaying it against a session we're leaving.
+      retryingController?.discardPending()
+    }
   }, [activeSessionId, mediaItemId, sessionContentUri, streamKind])
 
   useEffect(() => {
@@ -799,13 +816,22 @@ export function PlayerPage() {
     progressControllerRef.current = null
     const video = videoRef.current
     if (sessionView.status !== "ready" || state.status !== "ready" || !video) return
+    const session = state.session
     const isVod = () => readPlaybackTimeline(video).kind === "vod"
     let releaseIsVod: boolean | undefined
     const controller = createVideoProgressController({
-      session: state.session,
+      session,
       retry,
       canPersist: () => releaseIsVod ?? isVod(),
       captureKeyframe: () => captureVideoKeyframe(video),
+      onWriteStatus: (status) => {
+        if (!productionMode || releaseIsVod !== undefined || progressControllerRef.current !== controller
+          || progressSessionOwnerRef.current !== session.sessionId || videoRef.current !== video) return
+        if (status.kind === "unsaved" && !isVod()) return
+        const failure = status.kind === "unsaved" ? { retryable: status.retryable } : null
+        progressFailureRef.current = failure
+        setProgressFailure(failure)
+      },
     })
     progressControllerRef.current = controller
     registerReleaseBarrier(() => {
@@ -814,7 +840,27 @@ export function PlayerPage() {
       return controller.cleanup()
     })
     return () => { progressControllerRef.current = null; registerReleaseBarrier(null) }
-  }, [mediaItemId, readPlaybackTimeline, sessionContentUri, sessionView.status, state, retry, registerReleaseBarrier])
+  }, [mediaItemId, productionMode, readPlaybackTimeline, sessionContentUri, sessionView.status, state, retry, registerReleaseBarrier])
+
+  const retryVideoProgress = async () => {
+    const controller = progressControllerRef.current
+    const position = vodPosition(videoRef.current)
+    if (!controller || progressRetryRef.current || !progressFailureRef.current?.retryable
+      || !activeSessionId || progressSessionOwnerRef.current !== activeSessionId || position === undefined) return
+    progressRetryRef.current = controller
+    setRetryingProgress(true)
+    try {
+      controller.timeupdate(position)
+      await controller.flushStrict()
+    } catch {
+      // The controller reports the write result; settlement alone is not a save.
+    } finally {
+      if (progressRetryRef.current === controller) {
+        progressRetryRef.current = null
+        setRetryingProgress(false)
+      }
+    }
+  }
 
   // 播放 / 暂停切换
   const togglePlay = () => {
@@ -996,8 +1042,16 @@ export function PlayerPage() {
       return
     }
 
+    if (progressFailureRef.current) {
+      // The current warning would disappear on navigation. Do not attach a
+      // retry action for a playback session the user is about to leave.
+      push({
+        kind: "warning", title: "上一集播放进度未保存", message: "已继续播放下一集。",
+        dedupeKey: `video-progress:ended:${activeSessionId}`,
+      })
+    }
     navigate(`/player/${nextEpisodeId}`)
-  }, [currentEpisodeId, demoMode, drawerEpisodes, navigate, playbackSettings.autoNext, playbackSettings.status])
+  }, [activeSessionId, currentEpisodeId, demoMode, drawerEpisodes, navigate, playbackSettings.autoNext, playbackSettings.status, push])
 
   const handleVideoEnded = useCallback(() => {
     automaticResumeDecidedRef.current = true
@@ -1127,6 +1181,9 @@ export function PlayerPage() {
     window.addEventListener("keydown", handleKeyDown)
     return () => window.removeEventListener("keydown", handleKeyDown)
   }, [isPlaying, readPlaybackTimeline, sessionView.status])
+
+  const showVideoSources = productionMode && (videoSources.sources.length > 1 || videoSources.error)
+  const showProgressFailure = timeline.kind === "vod" && progressFailure !== null
 
   return (
     <div 
@@ -1292,22 +1349,32 @@ export function PlayerPage() {
           if (position !== undefined) controller.timeupdate(position)
           await controller.flushStrict()
         }} onSelect={(target, resourceId) => { switchGeneration.current += 1; autoTriedItem.current = target; setSourceChoice({ mediaItemId: target, resourceId }) }} /></div>}
-        {productionMode && (videoSources.sources.length > 1 || videoSources.error) && <div className="absolute right-5 top-5 z-40 max-w-[min(320px,70vw)] rounded-xl bg-black/80 p-3 text-sm text-white">
-          {videoSources.sources.length > 0 && <label className="flex items-center gap-2">
-            <span className="shrink-0">播放来源</span>
-            <select aria-label="播放来源" value={editionId ?? ""} disabled={videoSources.switching || sessionView.status !== "ready"}
-              className="min-w-0 flex-1 rounded bg-neutral-900 p-1.5"
-              onChange={(event) => {
-                void videoSources.select(event.target.value).then((target) => {
-                  if (!target) return
-                  void switchEdition(target)
-                })
-              }}>
-              {videoSources.sources.map((source, index) => <option key={source.editionId} value={source.editionId}>{source.subtitle ?? `${source.title} · 版本 ${index + 1}`}</option>)}
-            </select>
-          </label>}
-          {videoSources.switching && <p role="status" className="mt-2 text-xs">正在读取对应选集…</p>}
-          {videoSources.error && <p role="alert" className="mt-2 text-xs leading-5">{videoSources.error}</p>}
+        {(showVideoSources || showProgressFailure) && <div className="pointer-events-none absolute right-5 top-5 z-40 flex max-w-[calc(100%-2.5rem)] flex-col items-end gap-2 text-white">
+          {showVideoSources && <div className="pointer-events-auto max-w-[min(320px,70vw)] rounded-xl bg-black/80 p-3 text-sm">
+            {videoSources.sources.length > 0 && <label className="flex items-center gap-2">
+              <span className="shrink-0">播放来源</span>
+              <select aria-label="播放来源" value={editionId ?? ""} disabled={videoSources.switching || sessionView.status !== "ready"}
+                className="min-w-0 flex-1 rounded bg-neutral-900 p-1.5"
+                onChange={(event) => {
+                  void videoSources.select(event.target.value).then((target) => {
+                    if (!target) return
+                    void switchEdition(target)
+                  })
+                }}>
+                {videoSources.sources.map((source, index) => <option key={source.editionId} value={source.editionId}>{source.subtitle ?? `${source.title} · 版本 ${index + 1}`}</option>)}
+              </select>
+            </label>}
+            {videoSources.switching && <p role="status" className="mt-2 text-xs">正在读取对应选集…</p>}
+            {videoSources.error && <p role="alert" className="mt-2 text-xs leading-5">{videoSources.error}</p>}
+          </div>}
+          {showProgressFailure && <div role="status" className="pointer-events-auto rounded-lg bg-black/90 px-3 py-2 text-sm">
+            <span>播放进度尚未保存，可继续播放。</span>
+            {progressFailure.retryable && <button type="button"
+              className="ml-2 underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 disabled:opacity-60"
+              onClick={() => void retryVideoProgress()} disabled={retryingProgress}>
+              {retryingProgress ? "正在保存…" : "重试保存进度"}
+            </button>}
+          </div>}
         </div>}
         <VideoControls
           title={displayTitle}

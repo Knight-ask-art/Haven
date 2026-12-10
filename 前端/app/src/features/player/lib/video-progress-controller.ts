@@ -3,11 +3,16 @@ import type { ProgressSaveRequest, ProgressSaveResult, SessionOpenResultDto } fr
 import { HavenError } from "@/lib/ipc/errors"
 import { saveProgress } from "@/features/progress/ipc/progress-gateway"
 
+export type VideoProgressWriteStatus =
+  | { kind: "unsaved"; retryable: boolean }
+  | { kind: "acknowledged" | "discarded" }
+
 export interface VideoProgressControllerOptions {
   session: SessionOpenResultDto
   save?: (request: ProgressSaveRequest) => Promise<ProgressSaveResult>
   onRevisionConflict?: () => void
   retry?: () => void
+  onWriteStatus?: (status: VideoProgressWriteStatus) => void
   throttleMs?: number
   /** Absolute progress belongs only to a currently verified VOD timeline. */
   canPersist?: () => boolean
@@ -46,6 +51,7 @@ export function createVideoProgressController(options: VideoProgressControllerOp
   let lastFailure: unknown
   let closed = false
   let conflictNotified = false
+  let reportedUnsaved = false
 
   const clear = () => { if (timer) clearTimeout(timer); timer = undefined }
   const canPersist = options.canPersist ?? (() => true)
@@ -55,6 +61,10 @@ export function createVideoProgressController(options: VideoProgressControllerOp
     latest = undefined
     lastFailure = undefined
     completed = persistedCompleted
+    if (reportedUnsaved) {
+      reportedUnsaved = false
+      options.onWriteStatus?.({ kind: "discarded" })
+    }
   }
   const isPersistable = () => {
     if (canPersist()) return true
@@ -97,7 +107,13 @@ export function createVideoProgressController(options: VideoProgressControllerOp
           revision = result.revision
           persistedCompleted = completion === "completed"
           completed ||= persistedCompleted
-          if (generation === writeGeneration) lastFailure = undefined
+          if (generation === writeGeneration) {
+            lastFailure = undefined
+            if (reportedUnsaved && latest === undefined) {
+              reportedUnsaved = false
+              options.onWriteStatus?.({ kind: "acknowledged" })
+            }
+          }
         } catch (error: unknown) {
           // An issued VOD write can settle after a live transition. Neither
           // retry its old position nor restart the now-live session on conflict.
@@ -105,7 +121,13 @@ export function createVideoProgressController(options: VideoProgressControllerOp
           lastFailure = error
           // Ordinary failures retain the latest position for a later flush but
           // must not spin a tight retry loop; conflicts stop saving entirely.
-          if (!conflict(error) && !stopped && !closed) latest = latest ?? position
+          const retryableQueue = !conflict(error) && !stopped && !closed
+          if (retryableQueue) latest = latest ?? position
+          reportedUnsaved = true
+          options.onWriteStatus?.({
+            kind: "unsaved",
+            retryable: retryableQueue && error instanceof HavenError && error.retryable,
+          })
           return true
         }
       }
