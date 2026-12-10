@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react"
-import { useNavigate, useParams, useSearchParams } from "react-router"
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
+import { useLocation, useNavigate, useParams, useSearchParams } from "react-router"
 import {
   ArrowLeft,
   ChevronDown,
@@ -201,8 +201,27 @@ function getCategoryKey(value?: string): BrowseCategory {
   return value && value in CATEGORY_CONFIG ? value as BrowseCategory : DEFAULT_CATEGORY
 }
 
+interface QueryComposition {
+  owner: string
+  original: string
+  prefix: string
+  suffix: string
+}
+
+/** Only the native confirmation plus a still-valid selection can form a fallback commit. */
+function confirmedCompositionText(composition: QueryComposition, data: string, value: string): string | null {
+  if (!data) return null
+  if (value === data) return data
+  const { prefix, suffix } = composition
+  if (value.length >= prefix.length + suffix.length && value.startsWith(prefix) && value.endsWith(suffix)) {
+    return prefix + data + suffix
+  }
+  return null
+}
+
 export function LibraryBrowsePage() {
   const navigate = useNavigate()
+  const location = useLocation()
   const { category } = useParams<{ category?: string }>()
   const [searchParams, setSearchParams] = useSearchParams()
   const categoryKey = getCategoryKey(category)
@@ -334,19 +353,29 @@ export function LibraryBrowsePage() {
   // URL 中的词是已提交值；输入框可以独立显示输入法的候选草稿。
   const query = listQuery.query
   const [queryDraft, setQueryDraft] = useState(query)
-  const composingQueryRef = useRef(false)
+  const queryOwner = `${categoryKey}\u0000${location.key}`
+  const ownerRef = useRef(queryOwner)
+  ownerRef.current = queryOwner
+  const composingQueryRef = useRef<QueryComposition | null>(null)
+  const endedCompositionRef = useRef<{ owner: string | null; data: string; text: string | null } | null>(null)
   const compositionCommitRef = useRef<number | null>(null)
   const lastSubmittedQueryRef = useRef(query)
-  const cancelQueryComposition = useCallback(() => {
-    composingQueryRef.current = false
+  const clearCompositionCommit = useCallback(() => {
     if (compositionCommitRef.current !== null) window.clearTimeout(compositionCommitRef.current)
     compositionCommitRef.current = null
   }, [])
-  useEffect(() => cancelQueryComposition, [cancelQueryComposition])
-  useEffect(() => {
+  const cancelQueryComposition = useCallback(() => {
+    clearCompositionCommit()
+    composingQueryRef.current = null
+    if (endedCompositionRef.current) endedCompositionRef.current.owner = null
+  }, [clearCompositionCommit])
+  useLayoutEffect(() => {
+    // 后退、链接导航或切换分类都优先于旧的候选词。
+    clearCompositionCommit()
     lastSubmittedQueryRef.current = query
-    if (!composingQueryRef.current && compositionCommitRef.current === null) setQueryDraft(query)
-  }, [query])
+    setQueryDraft(query)
+  }, [clearCompositionCommit, query, queryOwner])
+  useLayoutEffect(() => clearCompositionCommit, [clearCompositionCommit])
 
   const submitQuery = (value: string) => {
     setQueryDraft(value)
@@ -370,7 +399,7 @@ export function LibraryBrowsePage() {
     if (previousCategoryRef.current !== categoryKey) {
       previousCategoryRef.current = categoryKey
       setFilters({})
-      cancelQueryComposition()
+      clearCompositionCommit()
       lastSubmittedQueryRef.current = ""
       setQueryDraft("")
       setSortBy("最近添加")
@@ -382,7 +411,7 @@ export function LibraryBrowsePage() {
         return next
       }, { replace: true })
     }
-  }, [cancelQueryComposition, categoryKey, setSearchParams])
+  }, [clearCompositionCommit, categoryKey, setSearchParams])
 
   const syncParams = (nextFilters: Record<string, string>, nextQuery: string, nextSort: string) => {
     setSearchParams((prev) => {
@@ -581,28 +610,63 @@ export function LibraryBrowsePage() {
               <Search size={18} className="shrink-0 text-muted-foreground" />
               <input
                 value={queryDraft}
-                onCompositionStart={() => {
-                  cancelQueryComposition()
-                  composingQueryRef.current = true
+                onCompositionStart={(event) => {
+                  clearCompositionCommit()
+                  endedCompositionRef.current = null
+                  const { value, selectionStart, selectionEnd } = event.currentTarget
+                  composingQueryRef.current = {
+                    owner: queryOwner,
+                    original: value,
+                    prefix: value.slice(0, selectionStart ?? value.length),
+                    suffix: value.slice(selectionEnd ?? value.length),
+                  }
                 }}
                 onCompositionEnd={(event) => {
-                  if (!composingQueryRef.current) return
-                  composingQueryRef.current = false
-                  const input = event.currentTarget
-                  // 某些输入事件的最终值在 compositionend 后才到达。若没有后续 input，
-                  // 下一轮直接读取已提交的 DOM 值；有则由 onChange 提交，并取消此回调。
+                  const composition = composingQueryRef.current
+                  composingQueryRef.current = null
+                  if (!composition) return
+                  const { data } = event
+                  const text = confirmedCompositionText(composition, data, event.currentTarget.value)
+                  const ended = { owner: composition.owner, data, text }
+                  endedCompositionRef.current = ended
+                  if (composition.owner !== queryOwner) return
+                  if (!data) {
+                    setQueryDraft(composition.original)
+                    return
+                  }
+                  if (text === null) return
+                  // 给末次 input 或路由变更一次处理机会；异步回调不再读取草稿。
                   compositionCommitRef.current = window.setTimeout(() => {
                     compositionCommitRef.current = null
-                    if (input.isConnected) submitQueryRef.current(input.value)
+                    if (endedCompositionRef.current === ended && ended.owner === ownerRef.current) {
+                      submitQueryRef.current(text)
+                    }
                   }, 0)
                 }}
                 onChange={(event) => {
                   const nextQuery = event.currentTarget.value
-                  if (composingQueryRef.current || (event.nativeEvent as InputEvent).isComposing) {
-                    setQueryDraft(nextQuery)
+                  const nativeEvent = event.nativeEvent as InputEvent
+                  const composition = composingQueryRef.current
+                  const ended = endedCompositionRef.current
+                  if (composition?.owner === queryOwner || nativeEvent.isComposing) {
+                    const inputOwner = composition ? composition.owner : ended ? ended.owner : queryOwner
+                    setQueryDraft(inputOwner === queryOwner ? nextQuery : query)
                     return
                   }
-                  cancelQueryComposition()
+                  const isCompositionInput = nativeEvent.inputType === "insertCompositionText"
+                    || nativeEvent.inputType === "insertFromComposition"
+                    || nativeEvent.inputType === "deleteCompositionText"
+                  const isOldFinalInput = ended && ended.owner !== queryOwner
+                    && (isCompositionInput
+                      || (nativeEvent.inputType === "insertText" && nativeEvent.data === ended.data)
+                      || (!nativeEvent.inputType && (nextQuery === ended.text || nextQuery === ended.data)))
+                  endedCompositionRef.current = null
+                  composingQueryRef.current = null
+                  clearCompositionCommit()
+                  if (isOldFinalInput || (composition && isCompositionInput) || (ended?.data === "" && isCompositionInput)) {
+                    setQueryDraft(query)
+                    return
+                  }
                   submitQuery(nextQuery)
                 }}
                 placeholder={categoryConfig.searchPlaceholder}
