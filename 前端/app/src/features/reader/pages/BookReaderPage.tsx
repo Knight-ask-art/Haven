@@ -1328,7 +1328,7 @@ function BookReaderExperience({ clientMode }: { clientMode: ActiveBookReaderMode
           const percentage = locator.pageCount <= 1 ? 0 : Math.round((locator.pageIndex / (locator.pageCount - 1)) * 100)
           setReadingProgress(percentage)
           pdfProgressControllerRef.current?.locatorChange(locator)
-        }} className="h-full overflow-y-auto" />}
+        }} onLocatorInvalidated={() => pdfProgressControllerRef.current?.invalidateRetryView()} className="h-full overflow-y-auto" />}
         {contentReady && !pdfSource && <div ref={readerScrollRef} style={readerFrameStyle} className={cn("h-full overscroll-contain scroll-smooth [scrollbar-width:none] [&::-webkit-scrollbar]:hidden", isTextPagination ? "overflow-x-auto overflow-y-hidden" : "overflow-x-hidden overflow-y-auto")} aria-label={isTextPagination ? "图书分页阅读区" : "图书纵向阅读区"}>
           <article ref={articleRef} className={cn("mx-auto w-full select-text pb-[128px] pt-14 sm:pt-[80px]", isTextPagination ? "px-6" : "px-6 sm:px-10", FONT_CLASSES[fontFamily], isTextPagination && "break-inside-avoid")} style={articleFontStyle}>
             <header className="break-inside-avoid border-b border-current/15 pb-[48px]">

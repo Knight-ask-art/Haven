@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useLayoutEffect, useRef, useState } from "react"
 import { ChevronLeft, ChevronRight, Minus, Plus, Search, X } from "lucide-react"
 import { cn } from "@/lib/utils"
 import { PdfNavigation } from "./PdfNavigation"
@@ -50,6 +50,8 @@ interface PdfReaderProps {
   source?: PdfDocumentSource
   restoreLocator?: (pageCount: number) => PdfInitialLocator | null
   onLocatorChange?: (locator: PdfReaderLocator) => void
+  /** Cancel a failed write retry before a new page, zoom, or source is rendered. */
+  onLocatorInvalidated?: () => void
   className?: string
 }
 
@@ -162,7 +164,7 @@ function readablePdfError(error: unknown, fallback: string): HavenErrorType {
  * or raster memory. The text layer and per-page text cache are rebuilt per
  * document and bounded the same way.
  */
-export function PdfReader({ bytes, source, mediaItemId, restoreLocator, onLocatorChange, className }: PdfReaderProps) {
+export function PdfReader({ bytes, source, mediaItemId, restoreLocator, onLocatorChange, onLocatorInvalidated, className }: PdfReaderProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const stageRef = useRef<HTMLDivElement>(null)
   const pageScrollRef = useRef<HTMLDivElement>(null)
@@ -179,6 +181,8 @@ export function PdfReader({ bytes, source, mediaItemId, restoreLocator, onLocato
   const requestRef = useRef(0)
   const restoreLocatorRef = useRef(restoreLocator)
   const locatorChangeRef = useRef(onLocatorChange)
+  const locatorInvalidatedRef = useRef(onLocatorInvalidated)
+  const requestedViewRef = useRef<{ page: number; zoom: number } | null>(null)
   const pageTextCacheRef = useRef(new Map<number, string>())
   const searchAbortRef = useRef<AbortController | null>(null)
   const [zoom, setZoom] = useState(1)
@@ -194,9 +198,15 @@ export function PdfReader({ bytes, source, mediaItemId, restoreLocator, onLocato
     restoreLocatorRef.current = restoreLocator
   }, [restoreLocator])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     locatorChangeRef.current = onLocatorChange
-  }, [onLocatorChange])
+    locatorInvalidatedRef.current = onLocatorInvalidated
+  }, [onLocatorChange, onLocatorInvalidated])
+
+  useLayoutEffect(() => () => {
+    requestedViewRef.current = null
+    locatorInvalidatedRef.current?.()
+  }, [bytes, source, mediaItemId])
 
   useEffect(() => {
     if (state.status !== "ready") return
@@ -242,8 +252,10 @@ export function PdfReader({ bytes, source, mediaItemId, restoreLocator, onLocato
           document.numPages,
           restoreLocatorRef.current?.(document.numPages),
         )
-        setZoom(initialView?.zoom ?? 1)
-        setState({ status: "ready", document, page: initialView?.page ?? 1, numPages: document.numPages })
+        const view = { page: initialView?.page ?? 1, zoom: initialView?.zoom ?? 1 }
+        requestedViewRef.current = view
+        setZoom(view.zoom)
+        setState({ status: "ready", document, page: view.page, numPages: document.numPages })
       })
       .catch((error: unknown) => {
         if (!active || requestRef.current !== requestId) return
@@ -266,7 +278,7 @@ export function PdfReader({ bytes, source, mediaItemId, restoreLocator, onLocato
       abortController.abort()
       void destroyPdfDocument(document)
     }
-  }, [bytes, source])
+  }, [bytes, source, mediaItemId])
 
   useEffect(() => {
     if (state.status !== "ready") return
@@ -274,6 +286,7 @@ export function PdfReader({ bytes, source, mediaItemId, restoreLocator, onLocato
     const stage = stageRef.current
     if (!canvas || !stage) return
     const requestId = requestRef.current
+    const requestedView = requestedViewRef.current
     let cancelled = false
     let page: PDFPageProxy | null = null
     // 本轮渲染自己持有的 PDF.js 任务。共享 ref 只用于"取消**当前**这一轮"：
@@ -375,7 +388,8 @@ export function PdfReader({ bytes, source, mediaItemId, restoreLocator, onLocato
         if (pageText && pageText.length >= 12) {
           textAnchor = { exact: pageText.slice(0, 200), prefix: null, suffix: null }
         }
-        if (!cancelled && requestRef.current === requestId) {
+        if (!cancelled && requestRef.current === requestId && requestedViewRef.current === requestedView
+          && requestedView?.page === state.page && requestedView.zoom === zoom) {
           locatorChangeRef.current?.({
             pageIndex: state.page - 1,
             pageCount: state.numPages,
@@ -462,16 +476,36 @@ export function PdfReader({ bytes, source, mediaItemId, restoreLocator, onLocato
     return <div className={cn("flex min-h-[240px] items-center justify-center px-6 text-center text-sm", className)}>{state.error.message}</div>
   }
 
+  const requestLocatorView = (page: number, zoom: number) => {
+    const previous = requestedViewRef.current
+    if (previous?.page === page && previous.zoom === zoom) return
+    requestedViewRef.current = { page, zoom }
+    locatorInvalidatedRef.current?.()
+  }
+
+  const adjustZoom = (delta: number) => {
+    const current = requestedViewRef.current
+    if (!current) return
+    const nextZoom = clampPdfZoom(Number((current.zoom + delta).toFixed(2)))
+    requestLocatorView(current.page, nextZoom)
+    setZoom(nextZoom)
+  }
+
   const setPage = (page: number, targetZoom?: number | null) => {
-    if (targetZoom != null) setZoom(clampPdfZoom(targetZoom))
+    const current = requestedViewRef.current
+    if (!current || documentRef.current !== state.document) return
+    const requestedPage = clampPdfPage(page, state.numPages)
+    const requestedZoom = targetZoom != null ? clampPdfZoom(targetZoom) : current.zoom
+    requestLocatorView(requestedPage, requestedZoom)
+    if (targetZoom != null) setZoom(requestedZoom)
     const stage = stageRef.current
     if (stage) {
       pdfScrollContainer(stage).scrollTop = 0
       stage.scrollTop = 0
     }
     if (pageScrollRef.current) pageScrollRef.current.scrollLeft = 0
-    setState((current) => current.status === "ready"
-      ? clampPdfPage(page, current.numPages) === current.page ? current : { ...current, page: clampPdfPage(page, current.numPages) }
+    setState((current) => current.status === "ready" && current.document === state.document && requestedPage !== current.page
+      ? { ...current, page: requestedPage }
       : current)
   }
 
@@ -584,9 +618,9 @@ export function PdfReader({ bytes, source, mediaItemId, restoreLocator, onLocato
         <span className="opacity-60">/ {state.numPages} 页</span>
         <button type="button" onClick={() => setPage(Math.min(state.numPages, state.page + 1))} disabled={state.page >= state.numPages} aria-label="下一页" className="rounded-full p-1.5 transition-colors hover:bg-current/10 disabled:opacity-30"><ChevronRight className="h-4 w-4" /></button>
         <span className="mx-1 h-4 w-px bg-current/15" aria-hidden="true" />
-        <button type="button" onClick={() => setZoom((value) => clampPdfZoom(Number((value - PDF_ZOOM_STEP).toFixed(2))))} disabled={zoom <= MIN_PDF_ZOOM} aria-label="缩小 PDF" className="rounded-full p-1.5 transition-colors hover:bg-current/10 disabled:opacity-30"><Minus className="h-4 w-4" /></button>
+        <button type="button" onClick={() => adjustZoom(-PDF_ZOOM_STEP)} disabled={zoom <= MIN_PDF_ZOOM} aria-label="缩小 PDF" className="rounded-full p-1.5 transition-colors hover:bg-current/10 disabled:opacity-30"><Minus className="h-4 w-4" /></button>
         <span className="min-w-[42px] text-center tabular-nums">{Math.round(zoom * 100)}%</span>
-        <button type="button" onClick={() => setZoom((value) => clampPdfZoom(Number((value + PDF_ZOOM_STEP).toFixed(2))))} disabled={zoom >= MAX_PDF_ZOOM} aria-label="放大 PDF" className="rounded-full p-1.5 transition-colors hover:bg-current/10 disabled:opacity-30"><Plus className="h-4 w-4" /></button>
+        <button type="button" onClick={() => adjustZoom(PDF_ZOOM_STEP)} disabled={zoom >= MAX_PDF_ZOOM} aria-label="放大 PDF" className="rounded-full p-1.5 transition-colors hover:bg-current/10 disabled:opacity-30"><Plus className="h-4 w-4" /></button>
         <span className="mx-1 h-4 w-px bg-current/15" aria-hidden="true" />
         <button
           type="button"

@@ -1216,7 +1216,7 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
           const progression = locator.pageCount <= 1 ? 0 : locator.pageIndex / (locator.pageCount - 1)
           setProgress(progression * 100)
           pdfProgressControllerRef.current?.locatorChange(locator)
-        }} />}
+        }} onLocatorInvalidated={() => pdfProgressControllerRef.current?.invalidateRetryView()} />}
         {contentReady && articleDocument && (
           <article ref={articleRef} onMouseUp={handleSelection} onTouchEnd={handleSelection} className={cn("mx-auto w-full select-text", bodyFont)} style={bodyStyle}>
             <header className="border-b border-current/15 pb-[48px]">

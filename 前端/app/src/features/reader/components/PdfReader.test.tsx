@@ -3,6 +3,9 @@
 import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { PdfReader } from "./PdfReader"
+import { HavenError } from "@/lib/ipc/errors"
+import type { ProgressSaveRequest, ProgressSaveResult } from "@/lib/ipc/generated/wire"
+import { createPdfProgressController } from "../lib/pdf-progress-controller"
 import { firstOpenSnapshot, reportFirstContentRendered, watchFirstOpen } from "@/features/onboarding/content-opened"
 
 /**
@@ -133,6 +136,58 @@ describe("PdfReader canvas rendering", () => {
     await waitFor(() => expect(onLocatorChange).toHaveBeenCalledWith({
       pageIndex: 0, pageCount: 2, zoom: 1.4, textAnchor: null,
     }))
+  })
+
+  it.each([
+    { action: "下一页", expectedPage: 2, expectedZoom: 1 },
+    { action: "放大 PDF", expectedPage: 1, expectedZoom: 1.1 },
+  ])("never retries an old PDF position while $action is still rendering", async ({ action, expectedPage, expectedZoom }) => {
+    vi.useFakeTimers()
+    try {
+      let finishNewView!: () => void
+      const newViewRender = new Promise<void>((resolve) => { finishNewView = resolve })
+      const renderCalls: RenderParams[] = []
+      const first = createFakePage(renderCalls)
+      const second = createFakePage(renderCalls, newViewRender)
+      pdfDocument.loadPdfDocument.mockResolvedValue({
+        numPages: 2,
+        getPage: async () => renderCalls.length === 0 ? first : second,
+      })
+      const save = vi.fn<(request: ProgressSaveRequest) => Promise<ProgressSaveResult>>()
+        .mockRejectedValueOnce(new HavenError({ code: "DATABASE_ERROR", userMessage: "temporary write failure", retryable: true }))
+        .mockResolvedValueOnce({ revision: "page-two" })
+      const controller = createPdfProgressController({
+        session: {
+          schemaVersion: 1, sessionId: "test-session", mediaItemId: "test-item", editionId: "test-edition",
+          workId: "test-work", engine: "reader", contentUri: "haven-resource://test", progress: null,
+        },
+        save,
+        throttleMs: 100,
+      })
+      const view = render(<PdfReader bytes={new ArrayBuffer(8)}
+        onLocatorChange={controller.locatorChange} onLocatorInvalidated={controller.invalidateRetryView} />)
+      await act(async () => {})
+      await act(async () => { await vi.advanceTimersByTimeAsync(100) })
+      expect(save).toHaveBeenCalledTimes(1)
+
+      fireEvent.click(view.getByRole("button", { name: action }))
+      await act(async () => { await vi.advanceTimersByTimeAsync(1_500) })
+      expect(view.getByLabelText(`PDF 第 ${expectedPage} 页`)).toBeTruthy()
+      expect(save).toHaveBeenCalledTimes(1)
+
+      await act(async () => { finishNewView(); await newViewRender })
+      await act(async () => { await vi.advanceTimersByTimeAsync(100) })
+      expect(save).toHaveBeenCalledTimes(2)
+      expect(save.mock.calls.map(([request]) => request.locator)).toEqual([
+        expect.objectContaining({ data: expect.objectContaining({ pageIndex: 0, zoom: 1 }) }),
+        expect.objectContaining({ data: expect.objectContaining({ pageIndex: expectedPage - 1, zoom: expectedZoom }) }),
+      ])
+      view.unmount()
+      await controller.cleanup()
+      expect(save).toHaveBeenCalledTimes(2)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it("cancels a hidden PDF search before it can move the current reading page", async () => {
