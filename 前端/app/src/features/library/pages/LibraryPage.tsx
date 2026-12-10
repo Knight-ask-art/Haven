@@ -1,5 +1,6 @@
 import { useState, useMemo, useEffect, useRef, useCallback } from "react"
 import { useNavigate, useSearchParams } from "react-router"
+import { FirstContentEntry } from "@/features/onboarding/FirstContentEntry"
 import { LibraryTVExpandedSidebar } from "../components/LibraryTVExpandedSidebar"
 import { LibraryTVHeroInfo } from "../components/LibraryTVHeroInfo"
 import { LibraryTVRowShelf } from "../components/LibraryTVRowShelf"
@@ -343,6 +344,8 @@ export function LibraryPage() {
           <p className="px-[32px] pt-[32px] text-sm text-white/70">媒体库中还没有内容</p>
         )}
         
+
+        <div className="px-[32px]"><FirstContentEntry libraryEmpty={sliceState.kind === "empty"} /></div>
 
         {/* 顶部选中的媒体原信息展示 (Hero Info Section) */}
         {focusedItem && <LibraryTVHeroInfo item={focusedItem} />}

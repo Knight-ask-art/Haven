@@ -10,6 +10,7 @@ import { HavenMascot } from "../components/mascot"
 import { HOME_WALLPAPER_SURFACE_CLASS, useSystemPreference } from "@/features/settings/lib/appearance-runtime"
 import { getSettingsRuntimeSnapshot, publishSettingsRuntimeValue, subscribeSettingsRuntime } from "@/features/settings/lib/settings-runtime-state"
 import { settingsGateway } from "@/features/settings/ipc/gateway"
+import { FirstContentEntry } from "@/features/onboarding/FirstContentEntry"
 import "./home-page.css"
 
 const navLinks = [
@@ -202,6 +203,7 @@ export function HomePage() {
             >
               搜索一部作品
             </Link>
+            <FirstContentEntry />
           </div>
         </section>
 
