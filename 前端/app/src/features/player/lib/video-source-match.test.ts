@@ -18,6 +18,13 @@ describe("video source episode matching", () => {
     expect(matchVideoSourceItem(videoItem("current", 3, 1), [videoItem("other", 3, 2)])).toBeNull()
     expect(matchVideoSourceItem(videoItem("current"), [videoItem("a"), videoItem("b")])).toBeNull()
   })
+  it("handles canonical Episode items with the same typed identity as legacy Series items", () => {
+    const current = { ...videoItem("current", 1, 1), mediaType: "episode" as const }
+    const same = videoItem("same-episode", 1, 1)
+    const otherSeason = { ...videoItem("other-season", 1, 2), mediaType: "episode" as const }
+    expect(matchVideoSourceItem(current, [otherSeason, same])?.mediaItemId).toBe("same-episode")
+    expect(matchVideoSourceItem(current, [videoItem("unknown-season", 1, null)])).toBeNull()
+  })
   it("rejects unavailable/empty resources and selects only a unique playable movie", () => {
     expect(matchVideoSourceItem(videoItem("current"), [{ ...videoItem("other"), availableResourceCount: 0 }])).toBeNull()
     expect(matchVideoSourceItem(videoItem("current"), [{ ...videoItem("other"), status: "unavailable" }])).toBeNull()

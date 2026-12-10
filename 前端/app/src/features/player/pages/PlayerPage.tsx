@@ -1276,6 +1276,7 @@ export function PlayerPage() {
           sourceSwitchUnavailableReason={productionMode && !workIdForPoster ? "播放会话尚未建立，暂时无法核对换源目标" : null}
           sourceControls={productionMode ? {
             sources: videoSources.sources,
+            knownEditions: videoSources.knownEditions,
             currentEditionId: editionId,
             error: videoSources.error,
             switching: videoSources.switching,
