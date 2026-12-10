@@ -14,7 +14,7 @@ const ipc = vi.hoisted(() => ({
 }))
 vi.mock("../ipc/download-gateway", async (original) => ({
   ...await original<typeof import("../ipc/download-gateway")>(),
-  listDownloads: ipc.list,
+  readDownloadList: async () => ({ kind: "complete", tasks: await ipc.list() }),
   subscribeDownloadEvents: ipc.subscribe,
 }))
 vi.mock("@/lib/ipc/runtime", () => ({ getHavenClientMode: () => "tauri" }))

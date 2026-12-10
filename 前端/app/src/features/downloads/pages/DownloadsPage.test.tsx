@@ -24,7 +24,7 @@ vi.mock("../ipc/download-gateway", async (importOriginal) => {
   const original = await importOriginal<typeof import("../ipc/download-gateway")>()
   return {
     ...original,
-    listDownloads,
+    readDownloadList: async () => ({ kind: "complete", tasks: await listDownloads() }),
     subscribeDownloadEvents,
     removeDownloadRecord,
     deleteOfflineDownload,

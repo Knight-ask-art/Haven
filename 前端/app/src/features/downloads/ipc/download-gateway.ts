@@ -50,13 +50,58 @@ export interface MediaItemDownloadInfo {
 
 const DOWNLOAD_PAGE_SIZE = 200
 
-export async function listDownloads(client = getHavenClient()): Promise<DownloadTaskDto[]> {
-  const tasks: DownloadTaskDto[] = []
-  for (let offset = 0; ; offset += DOWNLOAD_PAGE_SIZE) {
-    const page = await client.downloadList({ limit: DOWNLOAD_PAGE_SIZE, offset })
-    tasks.push(...page)
-    if (page.length < DOWNLOAD_PAGE_SIZE) return tasks
+export type DownloadListRead =
+  | { kind: "complete"; tasks: DownloadTaskDto[] }
+  | { kind: "partial"; tasks: DownloadTaskDto[]; error: unknown }
+  | { kind: "cancelled" }
+
+const DOWNLOAD_LIST_STATES = new Set<DownloadTaskDto["state"]>([
+  "queued", "resolving", "downloading", "paused", "verifying", "completed", "failed", "cancelled", "interrupted",
+])
+
+function invalidDownloadPage() {
+  return new HavenError({ code: "INVALID_RESPONSE", userMessage: "下载列表返回了无效分页，已停止读取。", retryable: true })
+}
+
+export async function readDownloadList(
+  isCurrent = () => true,
+  client = getHavenClient(),
+): Promise<DownloadListRead> {
+  const tasks = new Map<string, DownloadTaskDto>()
+  try {
+    // Offsets don't hold a snapshot. Each explicit retry starts at zero and
+    // duplicates from a shifting offset never become duplicate actionable rows.
+    for (let offset = 0; isCurrent(); offset += DOWNLOAD_PAGE_SIZE) {
+      const page = await client.downloadList({ limit: DOWNLOAD_PAGE_SIZE, offset })
+      if (!isCurrent()) return { kind: "cancelled" }
+      if (!Array.isArray(page) || page.length > DOWNLOAD_PAGE_SIZE || page.some(task =>
+        !task || task.schemaVersion !== 1 || typeof task.taskId !== "string" || !task.taskId.trim()
+        || typeof task.title !== "string" || typeof task.createdAt !== "string" || typeof task.updatedAt !== "string"
+        || !DOWNLOAD_LIST_STATES.has(task.state)
+        || (task.offlineResourceId !== null && (typeof task.offlineResourceId !== "string" || !task.offlineResourceId.trim())))) {
+        throw invalidDownloadPage()
+      }
+      const previousSize = tasks.size
+      for (const task of page) {
+        if (!tasks.has(task.taskId)) tasks.set(task.taskId, task)
+      }
+      if (page.length < DOWNLOAD_PAGE_SIZE) return { kind: "complete", tasks: [...tasks.values()] }
+      if (previousSize === tasks.size) throw invalidDownloadPage()
+    }
+    return { kind: "cancelled" }
+  } catch (error) {
+    if (!isCurrent()) return { kind: "cancelled" }
+    if (tasks.size === 0) throw error
+    return { kind: "partial", tasks: [...tasks.values()], error }
   }
+}
+
+/** Existing work/action lookups still require a complete list. */
+export async function listDownloads(client = getHavenClient()): Promise<DownloadTaskDto[]> {
+  const read = await readDownloadList(() => true, client)
+  if (read.kind === "complete") return read.tasks
+  if (read.kind === "partial") throw read.error
+  return []
 }
 
 export async function pauseDownload(taskId: string): Promise<DownloadTaskDto> {
