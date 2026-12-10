@@ -684,25 +684,8 @@ mod tests {
         let media_item_id = MediaItemId::new();
         let now = haven_common::UtcMillis::now().0;
         let conn = db.lock();
-        let search_title = haven_common::tokenizer::tokenize(&work.canonical_title).join(" ");
-        conn.execute(
-            "INSERT INTO works (id, canonical_title, original_title, sort_title, work_type, status,
-             release_year, rating_value, rating_scale, created_at, updated_at,
-             search_title, search_original_title, search_body)
-             VALUES (?1, ?2, ?3, ?4, 'fiction', 'completed', ?5, ?6, ?7, ?8, ?8, ?9, '', ?9)",
-            rusqlite::params![
-                work.id.to_string(),
-                work.canonical_title,
-                work.original_title,
-                work.sort_title,
-                work.release_year,
-                work.rating_value,
-                work.rating_scale,
-                work.created_at.0,
-                search_title,
-            ],
-        )
-        .unwrap();
+        // Seed exactly the searchable columns the production repository maintains.
+        save_on_conn(&conn, work).unwrap();
         conn.execute(
             "INSERT INTO editions (id, work_id, title, edition_type, created_at, updated_at)
              VALUES (?1, ?2, '版本', ?3, ?4, ?4)",
