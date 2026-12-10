@@ -11,6 +11,35 @@
 
 公共 CI 会重复执行这些检查。产品单元/集成测试源码属于公开仓库的一部分；生成的 `dist/`、`target/`、日志、诊断导出、真机验收证据和本地测试资料不应提交。
 
+## 开发测试 CLI
+
+在可信的 Haven **源码 checkout** 使用 Python 3.11+。它是开发者测试入口，不是安装包自带的播放器或 MCP 服务。可从任意目录按脚本路径调用，不需全局安装，也不会自动安装工具或下载依赖。
+
+```powershell
+# 在仓库根目录；macOS/Linux 将 py -3 换成 python3
+py -3 tools/haven.py --version
+py -3 tools/haven.py list
+py -3 tools/haven.py test smoke
+py -3 tools/haven.py doctor --suite video
+py -3 tools/haven.py test video
+py -3 tools/haven.py test regression --plan
+py -3 tools/haven.py test regression --json
+$LASTEXITCODE
+```
+
+| 套件 | 实际范围 |
+| --- | --- |
+| `smoke`（默认） | 不要求 Node/Rust，核对版本、公开文档、影视验收矩阵与证据检查器合成用例。不是实播。 |
+| `video` | 前端播放器与搜索页 Vitest 用例，包括书签和失败反馈；不启动 WebView。 |
+| `frontend` | 已有 `npm run ci:check`，包括前端全量测试及生产构建。 |
+| `backend` | 已有 Rust 工作区全部非 ignored 测试，使用锁文件和离线 Cargo 缓存。 |
+| `mcp` | 独立 MCP 包的构建、Vitest 与 stdio 测试；不使用个人的 Haven 桥接环境变量。 |
+| `regression` | 顺序运行 smoke、frontend、backend、mcp。不是全部托管 CI；不含原生 Tauri、安装升级、CodeQL 或真实提供商。 |
+
+**第一次使用**：先跑 smoke；要跑哪种套件，就用 `doctor --suite 套件名` 检查其前置条件。Node 与 Rust 需匹配仓库文件；Windows 标准 Node 发行包可直接使用。按需在 `前端/app` 和/或 `mcp/haven-mcp` 手动执行 `npm ci`；Rust 须预先具备平台编译依赖与锁定 crate 缓存。前端完整检查调用的 `python` 也须在 PATH 中。doctor 不会验证依赖完整性、编译器 SDK 或工具缓存的所有内容；准备就绪不代表用例已通过。
+
+**脚本化**：`list`、`doctor`、`test` 均可加 `--json`。用 `--plan` 查看固定参数与相对目录，不运行测试。实际执行默认实时输出；JSON 模式将原生工具日志导向 stderr，stdout 只保留版本化 JSON（`schemaVersion: 1`）。测试结果的 `baseCommit` 是 Git HEAD（无 Git 时为 null），不保证工作树干净。首个失败即停止，报告已执行步骤、耗时、子进程退出码与 `notRun`；退出 0 为通过，参数错误为 2，工具/仓库缺失为 3，子进程失败透传其退出码（可能重叠，请结合 status），中断通常为 130。运行原工具会生成正常的依赖缓存、构建与测试输出；不连接个人库，不启用真实来源测试。原始测试日志可能包含本地路径，请勿直接公开。
+
 ## 代码与架构边界
 
 - 持久化业务事实由 Rust + SQLite 负责；前端通过 Typed HavenClient 使用受控 IPC。

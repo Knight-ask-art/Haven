@@ -208,6 +208,9 @@ jobs:
       - name: Check curated documentation
         run: python tools/docs/check.py
 
+      - name: Test source-checkout CLI on Windows
+        run: python tools/haven.test.py
+
       - name: Test curated documentation checker
         run: python tools/docs/check.test.py
 
