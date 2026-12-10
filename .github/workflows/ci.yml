@@ -211,6 +211,22 @@ jobs:
       - name: Test source-checkout CLI on Windows
         run: python tools/haven.test.py
 
+      - name: Verify PowerShell source CLI from outside the checkout
+        shell: pwsh
+        run: |
+          $entry = Join-Path $env:GITHUB_WORKSPACE 'tools/haven.ps1'
+          Push-Location -LiteralPath $env:RUNNER_TEMP
+          try {
+            $report = (& $entry test smoke --profile low --json) | ConvertFrom-Json
+            if ($LASTEXITCODE -ne 0 -or $report.schemaVersion -ne 2 -or $report.summary.passed -ne 4) {
+              throw 'PowerShell smoke result did not match the CLI v2 contract'
+            }
+            $bad = (& $entry test smoke --jobs 0 --json) | ConvertFrom-Json
+            if ($LASTEXITCODE -ne 2 -or $bad.error -ne 'invalid-arguments') {
+              throw 'PowerShell launcher did not preserve a nonzero child exit'
+            }
+          } finally { Pop-Location }
+
       - name: Test curated documentation checker
         run: python tools/docs/check.test.py
 

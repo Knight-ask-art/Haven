@@ -11,34 +11,36 @@
 
 公共 CI 会重复执行这些检查。产品单元/集成测试源码属于公开仓库的一部分；生成的 `dist/`、`target/`、日志、诊断导出、真机验收证据和本地测试资料不应提交。
 
-## 开发测试 CLI
+## 开发测试 CLI v2
 
-在可信的 Haven **源码 checkout** 使用 Python 3.11+。它是开发者测试入口，不是安装包自带的播放器或 MCP 服务。可从任意目录按脚本路径调用，不需全局安装，也不会自动安装工具或下载依赖。
+这是可信 **Haven 源码仓库**里的测试入口，不是安装版播放器、MCP 客户端，也不操作个人媒体库。只需已安装的 Python 3.11+ 就可以运行快检。CLI 不安装依赖、不探测真实在线来源。
 
 ```powershell
-# 在仓库根目录；macOS/Linux 将 py -3 换成 python3
-py -3 tools/haven.py --version
-py -3 tools/haven.py list
-py -3 tools/haven.py test smoke
-py -3 tools/haven.py doctor --suite video
-py -3 tools/haven.py test video
-py -3 tools/haven.py test regression --plan
-py -3 tools/haven.py test regression --json
+# 切到源码根目录；路径有空格/中文时，用 & 加引号调用脚本
+& '.\tools\haven.ps1' test smoke
+& '.\tools\haven.ps1' doctor --suite regression --profile low
+& '.\tools\haven.ps1' test rust-common --profile low --json
+& '.\tools\haven.ps1' test regression --profile low --jobs 2 --keep-going --json
 $LASTEXITCODE
 ```
 
+如果不允许执行 PowerShell 脚本，无需更改系统策略：用现有 Python 直接运行，例如 `py -3 tools/haven.py test smoke`。macOS/Linux 使用 `python3 tools/haven.py`。想先看会运行什么，用 `test regression --profile low --plan`（不会探测工具或执行）。v1 的 `--version`、`list`、`doctor --suite …`、`test [suite]` 和 `--plan` 保留；**JSON 消费端请迁移到 schemaVersion 2**。
+
 | 套件 | 实际范围 |
 | --- | --- |
-| `smoke`（默认） | 不要求 Node/Rust，核对版本、公开文档、影视验收矩阵与证据检查器合成用例。不是实播。 |
-| `video` | 前端播放器与搜索页 Vitest 用例，包括书签和失败反馈；不启动 WebView。 |
-| `frontend` | 已有 `npm run ci:check`，包括前端全量测试及生产构建。 |
-| `backend` | 已有 Rust 工作区全部非 ignored 测试，使用锁文件和离线 Cargo 缓存。 |
-| `mcp` | 独立 MCP 包的构建、Vitest 与 stdio 测试；不使用个人的 Haven 桥接环境变量。 |
-| `regression` | 顺序运行 smoke、frontend、backend、mcp。不是全部托管 CI；不含原生 Tauri、安装升级、CodeQL 或真实提供商。 |
+| `smoke`（默认） | 版本、公开文档、影视契约、证据检查器夹具，四步，不是实播。 |
+| `video` | 播放器与全局搜索的 Vitest 定向回归，不启动 WebView。 |
+| `rust-common` | 只跑后端共用库的 lib 测试；适合先验证本地 Rust，不等于后端全绿。 |
+| `frontend` / `backend` / `mcp` | 前端完整 ci:check；Rust 工作区全部非 ignored 用例；独立 MCP pretest 与测试。 |
+| `regression` | 依次运行 smoke、frontend、backend、mcp。不是全部托管 CI，也不是 Windows 安装/启动/解码验收。 |
 
-**第一次使用**：先跑 smoke；要跑哪种套件，就用 `doctor --suite 套件名` 检查其前置条件。Node 与 Rust 需匹配仓库文件；Windows 标准 Node 发行包可直接使用。按需在 `前端/app` 和/或 `mcp/haven-mcp` 手动执行 `npm ci`；Rust 须预先具备平台编译依赖与锁定 crate 缓存。前端完整检查调用的 `python` 也须在 PATH 中。doctor 不会验证依赖完整性、编译器 SDK 或工具缓存的所有内容；准备就绪不代表用例已通过。
+**低资源模式**：`--profile low` 不删用例；默认一个 Cargo 编译任务、一个 Rust 测试线程、一个 Vitest worker 和一个 Rayon 线程，关闭 Cargo 增量与 dev/test 调试符号。`--jobs 1..4` 可显式覆盖并发。不开 low 也可以单独给 `--jobs`。这是对支持这些设置的工具限并发，不是全进程内存硬上限；链接器、Vite 构建和单个测试仍可能需要较大内存。首次切换编译参数可能重编译。
 
-**脚本化**：`list`、`doctor`、`test` 均可加 `--json`。用 `--plan` 查看固定参数与相对目录，不运行测试。实际执行默认实时输出；JSON 模式将原生工具日志导向 stderr，stdout 只保留版本化 JSON（`schemaVersion: 1`）。测试结果的 `baseCommit` 是 Git HEAD（无 Git 时为 null），不保证工作树干净。首个失败即停止，报告已执行步骤、耗时、子进程退出码与 `notRun`；退出 0 为通过，参数错误为 2，工具/仓库缺失为 3，子进程失败透传其退出码（可能重叠，请结合 status），中断通常为 130。运行原工具会生成正常的依赖缓存、构建与测试输出；不连接个人库，不启用真实来源测试。原始测试日志可能包含本地路径，请勿直接公开。
+**诊断边界**：检查源码中的脚本/锁文件、关键依赖标记及工具实际版本，给出对应修复提示。Windows 启动器按 PATH 中真实的 Python 3.11+ 程序/已安装 launcher 选用，跳过 Store 占位路径；npm 顶层通过 node.exe 和 npm-cli.js 启动，不拼接 cmd 命令字符串。编译器/shell PATH 提示不等于验证了 Windows SDK、完整离线 crate 缓存或 WebView。建议先手动准备仓库锁定的 Node、Rust 和所需 npm 包；CLI 只读上述受控信息，不枚举个人文件、注册表或凭据。子进程只获准继承系统/工具链/缓存等必要环境和有效的资源设置，不传递个人 Haven 环境变量、令牌或任意 preload。底层构建仍会使用其配置和依赖缓存、产生正常的测试/构建输出；日志可能包含本机路径。
+
+**自动化与退出码**：`--json` 的 stdout 只是一份 JSON，底层测试输出在 stderr。`schemaVersion: 2` 与 `cliVersion: 2` 标识报告。`doctor` 的 `ready` 只表示必要前置检查通过；`plan` 的 `planned` 不表示测试通过。测试报告包含固定顺序的全部 `results`、只含未开始项的 `notRun`、按状态的 `summary`、`resources` 和执行时的 `baseCommit`（仅 HEAD，不保证工作树干净）。每一步区分 `passed`、`failed`、`blocked`、`interrupted`、`not-run`。没有启动的命令无原始退出码。
+
+默认先检查完整套件，缺必要条件不启动；测试遇错即停。`--keep-going` 遇到失败或缺条件仍运行其他独立步骤，但收到中断必停。总体结果优先级为中断、失败、阻塞、通过。成功 0，参数错误 2，依赖或启动阻塞 3，失败透传首个失败子进程的退出码（即使也是 3，状态仍为 failed）；Ctrl-C 通常 130、POSIX SIGTERM 143。不要仅从非零数字猜原因：同时看 `status`、`phase` 及 `results[].reason/rawExitCode/signal`。无法捕获的 OS 强杀、断电、Python 无法启动等情形不能承诺报告。
 
 ## 代码与架构边界
 

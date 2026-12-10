@@ -5,6 +5,9 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
+import time
+import textwrap
 import subprocess
 import sys
 import tempfile
@@ -140,6 +143,138 @@ class CliTests(unittest.TestCase):
         with patch.object(haven.shutil, "which", return_value="rustup"):
             self.assertEqual(haven.command("cargo", {"rust": "1.94.1"}),
                              ["rustup", "run", "1.94.1", "cargo"])
+
+
+class CliV2Tests(unittest.TestCase):
+    def fixture(self, scripts, args, facts=None):
+        """Private fixture only: no public CLI accepts arbitrary script names."""
+        with tempfile.TemporaryDirectory(prefix="Haven 栖阅 & suite ") as tmp:
+            root = Path(tmp)
+            steps = {}
+            for name, script in scripts.items():
+                path = name + ".py"
+                (root / path).write_text(script, encoding="utf-8")
+                steps[name] = (".", "python", path)
+            with patch.dict(haven.SUITES, {"fixture":("test",tuple(steps))}), patch.dict(haven.STEPS,steps), \
+                 patch.object(haven,"pins",return_value={"haven":"0.1.1"}), patch.object(haven,"preflight",return_value=facts or []), \
+                 redirect_stdout(io.StringIO()) as out, tempfile.TemporaryFile(mode="w+", encoding="utf-8") as logs, redirect_stderr(logs):
+                rc=haven.main(["test","fixture","--json",*args],root=root)
+                logs.seek(0)
+                raw=out.getvalue()
+                self.assertEqual(len(raw.splitlines()),1)
+                return rc,json.loads(raw),logs.read()
+
+    def test_low_plan_is_fixed_bounded_and_does_not_probe(self):
+        with patch.object(haven,"version_of",side_effect=AssertionError), patch.object(haven,"base_commit",side_effect=AssertionError), redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(haven.main(["test","regression","--profile","low","--jobs","2","--plan","--json"]),0)
+        report=json.loads(out.getvalue())
+        self.assertEqual((report["schemaVersion"],report["cliVersion"],report["status"]),(2,2,"planned"))
+        self.assertEqual(report["resources"]["overrides"]["RUST_TEST_THREADS"],"2")
+        self.assertEqual(report["resources"]["overrides"]["VITEST_MAX_WORKERS"],"2")
+        self.assertTrue(all(s["status"]=="not-run" for s in report["results"]))
+        self.assertEqual(len(report["steps"]),7)
+        for value in ("0","5","-1","2; never"):
+            p=invoke("test","rust-common","--jobs",value,"--json")
+            self.assertEqual((p.returncode,json.loads(p.stdout)["error"]),(2,"invalid-arguments"))
+            self.assertNotIn("never",p.stdout)
+
+    def test_resource_knobs_and_no_personal_token_reach_real_child(self):
+        expected={"CARGO_BUILD_JOBS":"1","RUST_TEST_THREADS":"1","VITEST_MAX_WORKERS":"1","CARGO_INCREMENTAL":"0",
+                  "CARGO_PROFILE_TEST_DEBUG":"0","CARGO_NET_OFFLINE":"true", "npm_config_offline":"true"}
+        code="import os; expected="+repr(expected)+"; assert all(os.environ[k]==v for k,v in expected.items()); assert 'CLI_FIXTURE_TOKEN' not in os.environ; print('verified fixed environment')"
+        with patch.dict(os.environ,{"CLI_FIXTURE_TOKEN":"dummy-only","HAVEN_MCP_ENDPOINT":"dummy-only"}):
+            rc,data,logs=self.fixture({"env":code},["--profile","low"])
+        self.assertEqual(rc,0)
+        self.assertEqual(data["summary"]["passed"],1)
+        self.assertIn("verified fixed environment",logs)
+        self.assertNotIn("dummy-only",str(data))
+
+    def test_keep_going_reports_failed_blocked_passed_without_masking_first_exit(self):
+        facts=[{"check":"dep:skip","ok":False,"required":True,"steps":["skip"],"detail":"fixture"}]
+        scripts={"bad":"raise SystemExit(19)","skip":"raise AssertionError('must not run')","ok":"print('ran ok')"}
+        rc,data,logs=self.fixture(scripts,["--keep-going"],facts)
+        self.assertEqual((rc,data["status"]),(19,"failed"))
+        self.assertEqual([r["status"] for r in data["results"]],["failed","blocked","passed"])
+        self.assertEqual(data["results"][0]["rawExitCode"],19)
+        self.assertIsNone(data["results"][1]["rawExitCode"])
+        self.assertIn("ran ok",logs)
+        rc,data,logs=self.fixture(scripts,[],facts)
+        self.assertEqual((rc,data["status"]),(3,"blocked"))
+        self.assertEqual(data["notRun"],["bad","ok"])
+        self.assertNotIn("ran ok",logs)
+
+    def test_real_failed_child_cause_and_remainder(self):
+        rc,data,_=self.fixture({"first":"raise SystemExit(3)","next":"raise SystemExit(0)"},[])
+        self.assertEqual((rc,data["status"],data["results"][0]["reason"]),(3,"failed","child-exit"))
+        self.assertEqual(data["results"][1]["status"],"not-run")
+
+    def test_preflight_keyboard_interrupt_produces_one_result_without_starting(self):
+        for exc,code in ((KeyboardInterrupt(),130),(haven.Terminated(signal.SIGTERM),143)):
+            with patch.object(haven,"preflight",side_effect=exc), patch.object(haven,"run_child",side_effect=AssertionError), redirect_stdout(io.StringIO()) as out:
+                rc=haven.main(["test","smoke","--json"])
+            self.assertEqual(rc,code)
+            report=json.loads(out.getvalue())
+            self.assertEqual((report["phase"],report["status"],report["summary"]["not-run"]),("preflight","interrupted",4))
+            self.assertEqual(len(out.getvalue().splitlines()),1)
+
+    @unittest.skipIf(os.name=="nt","POSIX signal semantics")
+    def test_child_sigterm_stops_keep_going_and_records_signal(self):
+        rc,data,_=self.fixture({"sig":"import os,signal;os.kill(os.getpid(),signal.SIGTERM)","later":"print('no')"},["--keep-going"])
+        self.assertEqual((rc,data["status"],data["results"][0]["signal"],data["results"][0]["rawExitCode"]),(143,"interrupted",signal.SIGTERM,-signal.SIGTERM))
+        self.assertEqual(data["notRun"],["later"])
+
+    @unittest.skipIf(os.name=="nt","POSIX parent signal; no Windows console claim")
+    def test_process_interrupted_during_preflight_has_json_and_shell_exit_130(self):
+        # Deterministic rendezvous with the running preflight, not a timing guess.
+        with tempfile.TemporaryDirectory() as tmp:
+            marker=Path(tmp)/"ready"
+            script=textwrap.dedent("""\
+                import sys,signal
+                from pathlib import Path
+                sys.path.insert(0,sys.argv[1])
+                import haven
+                def wait(*args):
+                    Path(sys.argv[2]).touch()
+                    signal.pause()
+                haven.preflight=wait
+                raise SystemExit(haven.main(["test","smoke","--json"]))
+            """)
+            with subprocess.Popen([sys.executable,"-c",script,str(SCRIPT.parent),str(marker)],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True) as proc:
+                try:
+                    deadline=time.monotonic()+8
+                    while not marker.exists() and proc.poll() is None and time.monotonic()<deadline: time.sleep(.02)
+                    self.assertTrue(marker.exists(),"preflight did not start")
+                    proc.send_signal(signal.SIGINT)
+                    stdout,_=proc.communicate(timeout=8)
+                finally:
+                    if proc.poll() is None: proc.kill();proc.wait()
+            data=json.loads(stdout)
+            self.assertEqual((proc.returncode,data["status"],data["phase"]),(130,"interrupted","preflight"))
+
+    def test_windows_alias_precedence_ctrl_c_and_safe_launcher_shape(self):
+        self.assertTrue(haven.windows_store_alias(r"C:\Users\example\AppData\Local\Microsoft\WindowsApps\python.exe"))
+        self.assertFalse(haven.windows_store_alias(r"C:\Python Tools\python.exe"))
+        for code in (0xc000013a,-1073741510):
+            self.assertEqual(haven.classify_return(code,windows=True),("interrupted",130,None))
+        wrapper=(haven.ROOT/"tools/haven.ps1").read_text("utf-8")
+        self.assertIn("$PSScriptRoot",wrapper);self.assertIn("@args",wrapper)
+        self.assertNotIn("Invoke-Expression",wrapper)
+        with tempfile.TemporaryDirectory() as tmp:
+            base=Path(tmp)
+            official,other=base/"Node & Tools",base/"Other Npm"
+            for d in (official,other):
+                f=d/"node_modules/npm/bin/npm-cli.js";f.parent.mkdir(parents=True);f.touch()
+            registry={"node.exe":str(official/"node.exe"),"npm.cmd":str(other/"npm.cmd")}
+            with patch.object(haven.shutil,"which",side_effect=registry.get):
+                self.assertEqual(haven.npm_command(windows=True),[registry["node.exe"],str(official/"node_modules/npm/bin/npm-cli.js")])
+
+    def test_windows_optional_msvc_diagnostic_does_not_inspect_user_files(self):
+        with patch.object(haven,"version_of",return_value="1.94.1"), patch.object(haven.shutil,"which",return_value=None), patch.object(haven.os,"name","nt"):
+            facts=haven.preflight(haven.ROOT,"backend",{"rust":"1.94.1"})
+        hint=next(f for f in facts if f["check"]=="windows-msvc-path")
+        self.assertFalse(hint["required"])
+        self.assertFalse(hint["ok"])
+        self.assertIn("PowerShell",hint["hint"])
 
 
 if __name__ == "__main__":

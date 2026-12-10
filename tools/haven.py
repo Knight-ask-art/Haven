@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -26,9 +27,11 @@ STEPS = {
     "backend": ("后端", "cargo", "test", "--workspace", "--locked", "--offline"),
     "mcp": (MCP, "npm", "test"),
 }
+STEPS["rust-common"] = ("后端", "cargo", "test", "-p", "haven-common", "--lib", "--locked", "--offline")
 SMOKE = ("versions", "docs", "film-contract", "film-fixture")
 SUITES = {
     "smoke": ("离线快检：版本一致性、文档、影视合约和证据夹具", SMOKE),
+    "rust-common": ("低成本真实 Rust 核查：仅 haven-common 的 lib 测试，不是后端全量", ("rust-common",)),
     "video": ("播放器与全局搜索的前端定向回归", ("video",)),
     "frontend": ("前端完整 ci:check，含生产构建", ("frontend",)),
     "backend": ("Rust 后端工作区测试，不执行 ignored 真实服务场景", ("backend",)),
@@ -48,14 +51,41 @@ def pins(root: Path) -> dict:
     return {"haven": version, "node": node, "rust": rust[1]}
 
 
-def child_env() -> dict:
-    # A developer's running/installed Haven is not a fixture. In particular,
-    # never hand its bridge endpoint, credentials or app-data overrides to tests.
-    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("HAVEN_")}
+SCHEMA = 2
+STATES = ("passed", "failed", "blocked", "interrupted", "not-run")
+def child_env(limits=None) -> dict:
+    # Only ordinary toolchain/cache and OS settings. Never copy the user's whole
+    # environment (tokens, provider keys, bridge URLs, npm credentials, preloads).
+    keys = set("PATH PATHEXT SYSTEMROOT WINDIR COMSPEC SYSTEMDRIVE TEMP TMP TMPDIR HOME USERPROFILE HOMEDRIVE HOMEPATH APPDATA LOCALAPPDATA LANG LC_ALL TZ CI TERM PROGRAMFILES PROGRAMFILES(X86) PROGRAMW6432 PROCESSOR_ARCHITECTURE NUMBER_OF_PROCESSORS CARGO_HOME CARGO_TARGET_DIR RUSTUP_HOME PKG_CONFIG_PATH PKG_CONFIG_LIBDIR PKG_CONFIG_SYSROOT_DIR LIBRARY_PATH LD_LIBRARY_PATH SDKROOT INCLUDE LIB LIBPATH VSINSTALLDIR VCTOOLSINSTALLDIR WINDOWSSDKDIR WINDOWSSDKVERSION".split())
+    env = {k:v for k,v in os.environ.items() if k.upper() in keys}
     env.update(RUSTUP_AUTO_INSTALL="0", CARGO_NET_OFFLINE="true", npm_config_offline="true",
                npm_config_userconfig=os.devnull, npm_config_update_notifier="false",
+               GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
                PYTHONDONTWRITEBYTECODE="1", PYTHONUTF8="1")
+    # Retain valid caller-set resource limits in the default profile, never an
+    # arbitrary command, compiler wrapper, preload, user credentials or flags.
+    for name in ("CARGO_BUILD_JOBS", "RUST_TEST_THREADS", "VITEST_MAX_WORKERS", "RAYON_NUM_THREADS"):
+        value = os.environ.get(name, "")
+        if re.fullmatch(r"[1-9][0-9]?", value):
+            env[name] = value
+    for name in ("CARGO_INCREMENTAL", "CARGO_PROFILE_TEST_DEBUG", "CARGO_PROFILE_DEV_DEBUG"):
+        value = os.environ.get(name, "")
+        if value in ("0", "1", "2"):
+            env[name] = value
+    env.update(limits or {})
     return env
+
+
+def policy(profile, jobs):
+    n = jobs if jobs is not None else (1 if profile == "low" else None)
+    env = {} if n is None else {k:str(n) for k in ("CARGO_BUILD_JOBS", "RUST_TEST_THREADS", "VITEST_MAX_WORKERS", "RAYON_NUM_THREADS")}
+    if profile == "low":
+        env.update(CARGO_INCREMENTAL="0", CARGO_PROFILE_TEST_DEBUG="0", CARGO_PROFILE_DEV_DEBUG="0")
+    return {"profile":profile, "jobs":n, "overrides":env}
+
+
+def windows_store_alias(path):
+    return bool(path and re.search(r"(?:^|[\\/])windowsapps[\\/](?:python(?:3(?:\.\d+)?)?|py)\.exe$", str(path), re.I))
 
 
 def npm_command(*, windows=(os.name == "nt")):
@@ -67,7 +97,7 @@ def npm_command(*, windows=(os.name == "nt")):
     if not node:
         return None
     # Standard Node for Windows or a separately installed npm alongside npm.cmd.
-    for sibling in (shutil.which("npm.cmd"), node):
+    for sibling in (node, shutil.which("npm.cmd")):
         if sibling:
             cli = Path(sibling).parent / "node_modules/npm/bin/npm-cli.js"
             if cli.is_file():
@@ -85,6 +115,8 @@ def command(tool, versions):
         # installs a missing toolchain. Always test with the same tool we probe.
         return [rustup, "run", versions["rust"], tool]
     p = shutil.which("python" if tool == "path-python" else tool)
+    if os.name == "nt" and tool == "path-python" and windows_store_alias(p):
+        return None
     return [p] if p else None
 
 
@@ -107,34 +139,52 @@ def preflight(root, suite, versions):
     ids = SUITES[suite][1]
     facts = []
 
-    def add(name, ok, detail):
-        facts.append({"check": name, "ok": bool(ok), "detail": detail})
+    def add(name, ok, detail, steps=None, *, required=True, hint=None):
+        facts.append({"check": name, "ok": bool(ok), "required": required, "steps": list(ids if steps is None else steps),
+                      "detail": detail, "hint": None if ok else hint})
 
-    add("python", sys.version_info >= (3, 11), f"{sys.version_info.major}.{sys.version_info.minor}；需 3.11+")
+    groups = {tool:[key for key in ids if STEPS[key][1] == tool] for tool in ("npm","cargo")}
+    add("python", sys.version_info >= (3, 11), f"{sys.version_info.major}.{sys.version_info.minor}；需 3.11+", hint="使用已安装的 Python 3.11 或更新版本。")
     for directory in dict.fromkeys(STEPS[k][0] for k in ids):
-        add("workspace:" + directory, (root / directory).is_dir(), "源码目录")
+        add("workspace:" + directory, (root / directory).is_dir(), "源码目录", [k for k in ids if STEPS[k][0]==directory], hint="请从完整的 Haven 源码 checkout 调用。")
     for k in ids:
         if STEPS[k][1] == "python":
             script = STEPS[k][2]
-            add("script:" + k, (root / script).is_file(), script)
-    if any(STEPS[k][1] == "npm" for k in ids):
+            add("script:" + k, (root / script).is_file(), script,[k],hint="请恢复仓库中的该检查脚本。")
+    npm_steps = groups["npm"]
+    if npm_steps:
         actual = version_of("node", root, versions)
-        add("node", actual == versions["node"], f"需 {versions['node']}，当前 {actual or '不可用'}")
+        add("node", actual == versions["node"], f"需 {versions['node']}，当前 {actual or '不可用'}", npm_steps, hint="切换到 .node-version 指定的已安装 Node。")
         npm = version_of("npm", root, versions)
-        add("npm", npm, npm or "未找到可调用的 npm；Windows 建议使用标准 Node 发行包")
-        for d in dict.fromkeys(STEPS[k][0] for k in ids if STEPS[k][1] == "npm"):
-            add("deps:" + d, (root / d / "node_modules/vitest/package.json").is_file(),
-                f"{d} 的锁定依赖；缺失时在该目录手动运行 npm ci")
+        add("npm", npm, npm or "未找到可调用的 npm", npm_steps,hint="Windows 使用 node.exe 配合 npm-cli.js；不执行 npm.cmd 或 npm.ps1。")
+        for d in dict.fromkeys(STEPS[k][0] for k in npm_steps):
+            targets = [k for k in npm_steps if STEPS[k][0]==d]
+            add("lock:"+d,(root/d/"package-lock.json").is_file(),"锁定依赖清单",targets,hint="恢复本仓库对应目录的 package-lock.json。")
+            try:
+                scripts=json.loads((root/d/"package.json").read_text("utf-8"))["scripts"]
+                valid=isinstance(scripts,dict) and all(isinstance(scripts.get((STEPS[k][3] if STEPS[k][2]=="run" else STEPS[k][2])),str) for k in targets)
+            except (OSError, KeyError, ValueError, TypeError): valid=False
+            add("scripts:"+d,valid,"仓库内声明的 npm 脚本",targets,hint="检查对应 package.json 是否来自完整 checkout。")
+            for k in targets:
+                required = ["vitest"]
+                if k in ("mcp","frontend"): required.append("typescript")
+                if k=="frontend": required.extend(["vite","oxlint"])
+                missing=[n for n in required if not (root/d/"node_modules"/n/"package.json").is_file()]
+                add("deps:"+d,not missing, "关键依赖标记齐备" if not missing else "缺少："+", ".join(missing),[k],hint=f"自行在 {d} 准备与锁文件匹配的依赖（npm ci）；CLI 不会安装。")
     if "frontend" in ids:
-        # ci:check runs 'python' by name via an npm script (not sys.executable).
         python = version_of("path-python", root, versions)
         add("python-on-path", python and tuple(map(int, python.split("."))) >= (3, 11),
-            f"前端脚本需要 PATH 中的 python 3.11+；当前 {python or '不可用'}")
-    if "backend" in ids:
-        add("backend-lock", (root / "后端/Cargo.lock").is_file(), "Rust 锁文件")
+            f"前端 npm 脚本需要 PATH 中的 python 3.11+；当前 {python or '不可用'}",["frontend"],hint="使用可运行的 python.exe，而不是 Microsoft Store 占位别名。")
+    if groups["cargo"]:
+        targets=groups["cargo"]
+        add("backend-lock", (root/"后端/Cargo.lock").is_file(),"Rust 锁文件",targets,hint="恢复后端 Cargo.lock。")
         for name in ("rustc", "cargo"):
             actual = version_of(name, root, versions)
-            add(name, actual == versions["rust"], f"需 {versions['rust']}，当前 {actual or '不可用'}")
+            add(name,actual==versions["rust"],f"需 {versions['rust']}，当前 {actual or '不可用'}",targets,hint="准备 rust-toolchain.toml 锁定的工具链；不会自动安装。")
+        if os.name=="nt":
+            add("windows-msvc-path",bool(shutil.which("cl.exe") and shutil.which("link.exe")),"仅检查 PATH 中的 MSVC 编译器与链接器；未检查 SDK 或注册表。",targets,required=False,hint="如果构建报链接器错误，请从已安装的 VS Developer PowerShell 重试。")
+        elif sys.platform.startswith("linux") and "backend" in ids:
+            add("linux-pkg-config",bool(shutil.which("pkg-config")),"仅检查 pkg-config 程序；不确认开发库完整。",["backend"],required=False,hint="后端完整构建可能需要 Wayland 等原生开发文件。")
     return facts
 
 
@@ -145,7 +195,7 @@ def base_commit(root):
         return None
     try:
         r = subprocess.run([git, "--no-optional-locks", "rev-parse", "--verify", "HEAD"],
-                           cwd=root, capture_output=True, timeout=5, check=False)
+                           cwd=root, env=child_env(), capture_output=True, timeout=5, check=False)
     except (OSError, subprocess.TimeoutExpired):
         return None
     value = r.stdout.strip()
@@ -157,92 +207,195 @@ def emit(data, as_json):
         print(json.dumps(data, ensure_ascii=True))
         return
     if data["command"] == "list":
-        for item in data["suites"]:
-            print(f"{item['name']:12} {item['description']}")
+        for item in data["suites"]: print(f"{item['name']:12} {item['description']}")
         return
     if data["command"] == "plan":
-        for step in data["steps"]:
-            print(f"[{step['cwd']}] {' '.join(step['argv'])}")
+        print(f"资源配置：{data['resources']}")
+        for step in data["steps"]: print(f"[{step['cwd']}] {' '.join(step['argv'])}")
         return
-    for fact in data.get("checks", []):
-        print(f"[{'OK' if fact['ok'] else '缺少'}] {fact['check']}: {fact['detail']}")
+    for f in data.get("checks", []):
+        label="OK" if f["ok"] else ("缺少" if f.get("required",True) else "提示")
+        print(f"[{label}] {f['check']}: {f['detail']}")
+        if f.get("hint"): print(f"  {f['hint']}")
     for step in data.get("results", []):
         print(f"[{step['status']}] {step['id']} ({step['durationMs']} ms)")
-    print(f"{data['suite']}: {data['status']} (exit {data['exitCode']})")
+    print(f"{data.get('suite') or 'Haven'}: {data['status']} (exit {data['exitCode']})")
+
+
+class Terminated(KeyboardInterrupt):
+    def __init__(self, signum): self.signum=signum
+
+
+def classify_return(rc, *, windows=False):
+    if windows and rc & 0xffffffff == 0xc000013a: return "interrupted", 130, None
+    if not windows and rc < 0:
+        n=-rc
+        return ("interrupted" if n in (signal.SIGINT,signal.SIGTERM,getattr(signal,"SIGHUP",1)) else "failed"), 128+n, n
+    if rc==130: return "interrupted",130,None
+    return ("passed" if rc==0 else "failed"),rc,None
+
+
+def run_child(argv, directory, env, as_json):
+    options = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name=="nt" else {"start_new_session": True})
+    proc=subprocess.Popen(argv, cwd=directory, env=env, stdin=subprocess.DEVNULL,
+                          stdout=sys.stderr if as_json else None, **options)
+    try:
+        return proc.wait()
+    except KeyboardInterrupt:
+        # Stop children we own, not unrelated processes. POSIX uses an isolated
+        # group; Windows console BREAK is best-effort for descendants.
+        try:
+            if os.name=="nt": proc.send_signal(signal.CTRL_BREAK_EVENT)
+            else: os.killpg(proc.pid,signal.SIGTERM)
+        except OSError: pass
+        try: proc.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            try:
+                if os.name=="nt": proc.kill()
+                else: os.killpg(proc.pid,signal.SIGKILL)
+            except OSError: pass
+            proc.wait()
+        raise
+
+
+def row(step):
+    return {"id":step,"status":"not-run","exitCode":None,"rawExitCode":None,"signal":None,
+            "durationMs":0,"reason":"not-started"}
+
+
+def finish(data, state, code):
+    data.update(status=state,exitCode=code)
+    data["notRun"]=[r["id"] for r in data["results"] if r["status"]=="not-run"]
+    data["summary"]={k:sum(r["status"]==k for r in data["results"]) for k in STATES}
+    return code
+
+
+def run(args, root, data):
+    suite=args.suite
+    try: versions=pins(root)
+    except (OSError,KeyError,TypeError,ValueError):
+        data.update(error="invalid-checkout",phase="checkout")
+        return finish(data,"blocked",3)
+    data["havenVersion"]=versions["haven"]
+    resources=data["resources"]
+    steps=[{"id":key,"cwd":STEPS[key][0],"argv":[versions["haven"] if a=="{version}" else a for a in STEPS[key][1:]]} for key in SUITES[suite][1]]
+    if getattr(args,"plan",False):
+        data.update(command="plan",phase="plan",steps=steps)
+        return finish(data,"planned",0)
+    data["phase"]="preflight"
+    facts=preflight(root,suite,versions)
+    data["checks"]=facts
+    missing={r["id"]:[f["check"] for f in facts if f.get("required",True) and not f["ok"] and r["id"] in f.get("steps",SUITES[suite][1])] for r in data["results"]}
+    if args.cmd=="doctor":
+        blocked=any(missing.values())
+        return finish(data,"blocked" if blocked else "ready",3 if blocked else 0)
+    for r in data["results"]:
+        if missing[r["id"]]: r.update(status="blocked",exitCode=3,reason="prerequisite",checks=missing[r["id"]])
+    if any(missing.values()) and not args.keep_going:
+        for r in data["results"]:
+            if r["status"]=="not-run": r["reason"]="preflight-blocked"
+        return finish(data,"blocked",3)
+    data["phase"]="provenance"
+    data["baseCommit"]=base_commit(root)
+    data["phase"]="execution"
+    for step,r in zip(steps,data["results"]):
+        if r["status"]=="blocked": continue
+        cmd,*tail=step["argv"]
+        start=time.monotonic()
+        print(f"> [{step['cwd']}] {' '.join(step['argv'])}",file=sys.stderr,flush=True)
+        try:
+            executable=command(cmd,versions)
+            if not executable: raise FileNotFoundError()
+            raw=run_child([*executable,*tail],root/step["cwd"],child_env(resources["overrides"]),args.json)
+            state,code,signum=classify_return(raw,windows=os.name=="nt")
+            r.update(status=state,exitCode=code,rawExitCode=raw,signal=signum,reason=None if state=="passed" else "child-exit")
+        except OSError:
+            r.update(status="blocked",exitCode=3,reason="launch-failed")
+        except KeyboardInterrupt as exc:
+            sig=getattr(exc,"signum",signal.SIGINT)
+            r.update(status="interrupted",exitCode=128+sig,signal=sig,reason="parent-interrupt")
+            raise
+        finally:
+            r["durationMs"]=round((time.monotonic()-start)*1000)
+        if r["status"]=="interrupted" or (r["status"]!="passed" and not args.keep_going):
+            for other in data["results"]:
+                if other["status"]=="not-run": other["reason"]="stopped"
+            break
+    for outcome in ("interrupted","failed","blocked"):
+        first=next((r for r in data["results"] if r["status"]==outcome),None)
+        if first: return finish(data,outcome,first["exitCode"])
+    return finish(data,"passed",0)
+
+
+class ParseFailure(ValueError):
+    pass
+
+
+class CliParser(argparse.ArgumentParser):
+    def error(self, message):
+        raise ParseFailure(message)
 
 
 def main(argv=None, *, root=ROOT):
-    parser = argparse.ArgumentParser(prog="haven", description=__doc__, allow_abbrev=False)
-    parser.add_argument("--version", action="store_true", help="当前源码中的 Haven 版本")
-    sub = parser.add_subparsers(dest="cmd")
-    for cmd, help_text in (("list", "列出套件"), ("doctor", "只检查所选套件的先决条件"),
-                           ("test", "运行所选套件（默认 smoke）")):
-        s = sub.add_parser(cmd, help=help_text, allow_abbrev=False)
-        s.add_argument("--json", action="store_true", help="仅在 stdout 输出结构化结果；子进程日志转 stderr")
-        if cmd == "doctor":
-            s.add_argument("--suite", choices=SUITES, default="regression")
-        if cmd == "test":
-            s.add_argument("suite", nargs="?", choices=SUITES, default="smoke")
-            s.add_argument("--plan", action="store_true", help="只列出命令，不探测工具或执行")
-    args = parser.parse_args(argv)
-    if args.cmd and args.version:
-        parser.error("--version 不能与子命令同时使用")
-    if not args.cmd and not args.version:
-        parser.print_help()
-        return 0
-    if args.cmd == "list":
-        emit({"schemaVersion": 1, "command": "list", "suites": [
-            {"name": s, "description": d} for s, (d, _) in SUITES.items()]}, args.json)
-        return 0
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    parser=CliParser(prog="haven",description=__doc__,allow_abbrev=False)
+    parser.add_argument("--version",action="store_true",help="测试 CLI 与源码中的 Haven 版本")
+    sub=parser.add_subparsers(dest="cmd")
+    for cmd,help_text in (("list","列出套件"),("doctor","检查所选套件的先决条件"),("test","运行所选套件（默认 smoke）")):
+        sp=sub.add_parser(cmd,help=help_text,allow_abbrev=False)
+        sp.add_argument("--json",action="store_true",help="stdout 仅输出一份 JSON；子进程日志在 stderr")
+        if cmd!="list":
+            sp.add_argument("--profile",choices=("default","low"),default="default",help="low：串行、低调试开销，不削减测试范围")
+            sp.add_argument("--jobs",type=int,choices=range(1,5),help="限 Cargo、Rust 测试、Vitest 等并发为 1 至 4")
+        if cmd=="doctor": sp.add_argument("--suite",choices=SUITES,default="regression")
+        if cmd=="test":
+            sp.add_argument("suite",nargs="?",choices=SUITES,default="smoke")
+            sp.add_argument("--plan",action="store_true",help="不运行命令，只显示固定步骤和资源设置")
+            sp.add_argument("--keep-going",action="store_true",help="继续独立步骤；中断总是停止")
     try:
-        versions = pins(root)
-    except (OSError, KeyError, TypeError, ValueError):
-        if getattr(args, "json", False):
-            print(json.dumps({"schemaVersion": 1, "command": args.cmd, "status": "blocked",
-                              "error": "invalid-checkout", "exitCode": 3}))
+        args=parser.parse_args(tokens)
+        if args.cmd and args.version:
+            raise ParseFailure("--version 不能与子命令同时使用")
+    except ParseFailure as error:
+        if "--json" in tokens:
+            print(json.dumps({"schemaVersion": SCHEMA, "cliVersion":2, "command":"usage", "status":"invalid",
+                              "phase":"arguments","error":"invalid-arguments","exitCode":2}))
         else:
-            print("无法读取 Haven 源码版本；请使用完整可信的项目 checkout。", file=sys.stderr)
-        return 3
-    if args.version:
-        print("Haven " + versions["haven"] + " (source CLI)")
+            parser.print_usage(file=sys.stderr)
+            print(f"haven: {error}",file=sys.stderr)
+        return 2
+    if args.cmd is None:
+        if args.version:
+            try: v=pins(root)["haven"]
+            except (OSError,KeyError,TypeError,ValueError):
+                print("无法读取源码版本。",file=sys.stderr);return 3
+            print(f"Haven {v} (source CLI v2)");return 0
+        parser.print_help();return 0
+    common={"schemaVersion":SCHEMA,"cliVersion":2,"command":args.cmd}
+    if args.cmd=="list":
+        emit({**common,"suites":[{"name":s,"description":d} for s,(d,_) in SUITES.items()]},args.json)
         return 0
-    data = {"schemaVersion": 1, "command": args.cmd, "suite": args.suite, "havenVersion": versions["haven"]}
-    steps = [{"id": key, "cwd": STEPS[key][0], "argv": [
-        versions["haven"] if a == "{version}" else a for a in STEPS[key][1:]]} for key in SUITES[args.suite][1]]
-    if getattr(args, "plan", False):
-        emit({**data, "command": "plan", "steps": steps}, args.json)
-        return 0
-    facts = preflight(root, args.suite, versions)
-    ok = all(f["ok"] for f in facts)
-    if args.cmd == "doctor" or not ok:
-        code = 0 if ok else 3
-        emit({**data, "checks": facts, "status": "ready" if ok else "blocked", "exitCode": code}, args.json)
-        return code
-    data["baseCommit"] = base_commit(root)
-    results = []
-    code = 0
-    for step in steps:
-        cmd, *tail = step["argv"]
-        start = time.monotonic()
-        print(f"> [{step['cwd']}] {' '.join(step['argv'])}", file=sys.stderr, flush=True)
-        try:
-            executable = command(cmd, versions)
-            if not executable:
-                raise FileNotFoundError()
-            r = subprocess.run([*executable, *tail], cwd=root / step["cwd"], env=child_env(),
-                               stdout=sys.stderr if args.json else None, check=False)
-            code = r.returncode if r.returncode >= 0 else 128 - r.returncode
-            state = "passed" if code == 0 else "failed"
-        except OSError:
-            code, state = 3, "blocked"
-        except KeyboardInterrupt:
-            code, state = 130, "interrupted"
-        results.append({"id": step["id"], "status": state, "exitCode": code,
-                        "durationMs": round((time.monotonic() - start) * 1000)})
-        if code:
-            break
-    emit({**data, "status": results[-1]["status"], "results": results, "exitCode": code,
-          "notRun": [s["id"] for s in steps[len(results):]]}, args.json)
+    data={**common,"suite":args.suite,"platform":sys.platform,"phase":"checkout","baseCommit":None,
+          "havenVersion":None,"resources":policy(args.profile,args.jobs),"checks":[],
+          "results":[row(k) for k in SUITES[args.suite][1]]}
+    # Own signals from checkout/doctor through dispatch. Embedding on a worker
+    # thread does not install process-wide handlers.
+    import threading
+    previous=None
+    if threading.current_thread() is threading.main_thread():
+        def terminate(sig, _frame): raise Terminated(sig)
+        previous=signal.signal(signal.SIGTERM,terminate)
+    try:
+        try: code=run(args,root,data)
+        except KeyboardInterrupt as exc:
+            sig=getattr(exc,"signum",signal.SIGINT)
+            for r in data["results"]:
+                if r["status"]=="not-run": r["reason"]="interrupted-before-start"
+            data["error"]="interrupted"
+            code=finish(data,"interrupted",128+sig)
+    finally:
+        if previous is not None: signal.signal(signal.SIGTERM,previous)
+    emit(data,args.json)
     return code
 
 
