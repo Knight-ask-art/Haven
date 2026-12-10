@@ -12,7 +12,7 @@ import type {
  *
  * - `queued`：任务仍在活动（queued / resolving / downloading / verifying），
  *   或刚由本页发起、尚未读到权威任务；按钮保持禁用。
- * - `paused` / `interrupted`：后端保留了同一任务（`.part` 可续传），但不会
+ * - `paused` / `interrupted`：后端保留了同一任务，具体获取方式决定恢复位置，但不会
  *   自动运行（Interrupted 受 `downloads.autoContinue` 控制）。这是可恢复的
  *   真实状态，不能折叠成 `queued`；对用户的动作是「继续下载」/「重试下载」。
  * - `downloaded`：离线资源已落地。
@@ -388,7 +388,6 @@ function selectDownloadSource(resources: ResourceListDto): ResourceSummaryDto | 
 
 const STREAM_RESOURCE_TYPES = new Set<ResourceSummaryDto["resourceType"]>([
   "video_stream",
-  "hls_stream",
   "dash_stream",
   "remote_stream",
 ])

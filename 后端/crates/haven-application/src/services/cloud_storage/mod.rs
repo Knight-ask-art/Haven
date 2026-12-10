@@ -1,6 +1,7 @@
 //! Cloud storage owns its ports and lifecycle; Local storage invariants are unchanged.
 
 pub mod browse;
+pub mod oauth_config;
 pub mod ports;
 pub(crate) mod selection_handles;
 pub mod service;

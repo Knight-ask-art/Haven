@@ -34,7 +34,8 @@ use crate::services::source_import::{
 use crate::wire::{ProgressSummaryDto, SessionEngineDto, SessionOpenRequest, SubtitleFormatDto};
 
 /// A prepared session is server-only state.  In particular, its paths and
-/// resource/storage IDs must never be serialized as IPC fields.
+/// storage IDs and paths must never be serialized as IPC fields. The selected
+/// opaque resource ID may be projected separately in the session response.
 #[derive(Debug, Clone)]
 pub struct PreparedSession {
     pub work_id: String,
@@ -75,6 +76,7 @@ pub struct PreparedSubtitleTrack {
 pub enum PreparedSessionSource {
     Local,
     Remote {
+        generation: Option<String>,
         source_id: SourceId,
         source_key: String,
         remote_id: String,
@@ -170,6 +172,7 @@ impl SessionService {
         range: Option<RemoteByteRange>,
     ) -> Result<RemoteSessionBody, AppError> {
         let PreparedSessionSource::Remote {
+            generation,
             source_key,
             remote_id,
             ..
@@ -181,7 +184,9 @@ impl SessionService {
             .remote
             .as_ref()
             .ok_or_else(remote_session_unavailable)?;
-        provider.read(source_key, remote_id, range).await
+        provider
+            .read_pinned(source_key, remote_id, generation.as_deref(), range)
+            .await
     }
 
     /// Fetch one bounded body for a prepared cloud-drive PDF session. The
@@ -214,6 +219,19 @@ impl SessionService {
     /// server-only facts for registry registration. Local resources are
     /// canonicalized here; remote resources retain only their source identity.
     pub async fn prepare(&self, request: SessionOpenRequest) -> Result<PreparedSession, AppError> {
+        let requested_resource_id = request
+            .resource_id
+            .as_deref()
+            .map(|value| {
+                value
+                    .parse::<ResourceId>()
+                    .ok()
+                    .filter(|id| id.to_string() == value)
+                    .ok_or_else(|| {
+                        AppError::new("INVALID_ID", ErrorKind::Validation, "无效的资源 ID", false)
+                    })
+            })
+            .transpose()?;
         let media_item_id: MediaItemId = request.media_item_id.parse().map_err(|_| {
             AppError::new(
                 "INVALID_ID",
@@ -246,10 +264,16 @@ impl SessionService {
         let mut candidates: Vec<Resource> = resources
             .into_iter()
             .filter(|resource| {
-                matches!(
-                    resource.availability,
-                    Availability::Available | Availability::OfflineAvailable
-                ) && resource_type_compatible(request.engine, resource)
+                // An explicit choice is scoped to this item's actual stored
+                // resources. Ineligible choices fail closed instead of falling
+                // through to a different resource (including offline mirrors).
+                resource.media_item_id == media_item_id
+                    && requested_resource_id.is_none_or(|id| resource.id == id)
+                    && matches!(
+                        resource.availability,
+                        Availability::Available | Availability::OfflineAvailable
+                    )
+                    && resource_type_compatible(request.engine, resource)
             })
             .collect();
         candidates.sort_by_key(|resource| {
@@ -376,6 +400,10 @@ impl SessionService {
                 None,
                 None,
                 PreparedSessionSource::Remote {
+                    generation: match &self.remote {
+                        Some(provider) => provider.pin_generation(&source_key, &remote_id).await?,
+                        None => None,
+                    },
                     source_id,
                     source_key,
                     remote_id,
@@ -991,23 +1019,30 @@ pub(crate) fn remote_session_compatible(
     source_key: &str,
 ) -> bool {
     match source_key {
-        "mangadex" => {
+        key if crate::services::source_import::is_public_comic_source_key(key) => {
             resource_type == ResourceType::ComicArchive && is_comic_archive_mime(mime_type)
         }
         // 自托管漫画库（Komga/Kavita）与 MangaDex 共用同一条受控漫画页会话：
         // 在线逐页读取由 `RemoteComicPageProvider` 提供，这里只投影「可以打开」。
         crate::services::source_import::KOMGA_SOURCE_KEY
-        | crate::services::source_import::KAVITA_SOURCE_KEY => {
+        | crate::services::source_import::KAVITA_SOURCE_KEY
+        | crate::services::source_import::HTML_COMIC_SOURCE_KEY => {
             resource_type == ResourceType::ComicArchive && is_comic_archive_mime(mime_type)
         }
-        "arxiv" => resource_type == ResourceType::PublicationFile && is_pdf_mime(mime_type),
+        "archive" | "arxiv" => {
+            resource_type == ResourceType::PublicationFile && is_pdf_mime(mime_type)
+        }
         // 用户登记的 RSS/Atom 订阅源与固定文章来源共用同一份受控 HTML 会话
         // （`FeedProvider` 实现 `RemoteSessionPort`）。这里的来源键必须与
         // provider 路由器保持一致，否则已落库的订阅文章永远拿不到在线会话 URI。
-        "europepmc" | "wikisource" | FEED_SOURCE_KEY => {
+        "guwendao"
+        | "europepmc"
+        | "wikisource"
+        | FEED_SOURCE_KEY
+        | crate::services::source_import::HTML_BOOK_SOURCE_KEY => {
             resource_type == ResourceType::ArticleSnapshot && is_html_mime(mime_type)
         }
-        "opds_gutenberg" => {
+        "opds_gutenberg" | crate::services::source_import::CUSTOM_OPDS_SOURCE_KEY => {
             resource_type == ResourceType::PublicationFile && is_epub_mime(mime_type)
         }
         _ => false,
@@ -1192,6 +1227,213 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn explicit_resource_overrides_default_without_fallback() {
+        let f = fixture(None).await;
+        let mut preferred = f
+            .repos
+            .resource
+            .list_by_media_item(f.item_id)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        preferred.availability = Availability::OfflineAvailable;
+        f.repos.resource.save(&preferred).await.unwrap();
+        let mut selected = preferred.clone();
+        selected.id = ResourceId::new();
+        selected.availability = Availability::Available;
+        selected.locator = ResourceLocator::LocalPath {
+            path: "mirror.mkv".into(),
+        };
+        std::fs::write(f._root.path().join("mirror.mkv"), b"mirror").unwrap();
+        f.repos.resource.save(&selected).await.unwrap();
+        let request = |resource_id| SessionOpenRequest {
+            resource_id,
+            media_item_id: f.item_id.to_string(),
+            engine: SessionEngineDto::Playback,
+        };
+        assert_eq!(
+            f.service.prepare(request(None)).await.unwrap().resource_id,
+            preferred.id
+        );
+        let prepared = f
+            .service
+            .prepare(request(Some(selected.id.to_string())))
+            .await
+            .unwrap();
+        assert_eq!(prepared.resource_id, selected.id);
+        assert_eq!(
+            prepared.canonical_file,
+            Some(std::fs::canonicalize(f._root.path().join("mirror.mkv")).unwrap())
+        );
+        // Keep the valid preferred resource available: an explicit broken
+        // mirror must fail rather than silently opening that other resource.
+        std::fs::remove_file(f._root.path().join("mirror.mkv")).unwrap();
+        assert_eq!(
+            f.service
+                .prepare(request(Some(selected.id.to_string())))
+                .await
+                .unwrap_err()
+                .code()
+                .as_str(),
+            "RESOURCE_UNAVAILABLE"
+        );
+    }
+
+    #[tokio::test]
+    async fn explicit_resource_rejects_invalid_foreign_unavailable_and_wrong_type() {
+        let f = fixture(None).await;
+        let base = f
+            .repos
+            .resource
+            .list_by_media_item(f.item_id)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        let request = |resource_id| SessionOpenRequest {
+            resource_id: Some(resource_id),
+            media_item_id: f.item_id.to_string(),
+            engine: SessionEngineDto::Playback,
+        };
+        for invalid in ["not-an-id".to_owned(), base.id.to_string().replace('-', "")] {
+            assert_eq!(
+                f.service
+                    .prepare(request(invalid))
+                    .await
+                    .unwrap_err()
+                    .code()
+                    .as_str(),
+                "INVALID_ID"
+            );
+        }
+        let mut foreign_item = f.repos.media_item.get(f.item_id).await.unwrap().unwrap();
+        foreign_item.id = MediaItemId::new();
+        f.repos.media_item.save(&foreign_item).await.unwrap();
+        let mut foreign = base.clone();
+        foreign.id = ResourceId::new();
+        foreign.media_item_id = foreign_item.id;
+        f.repos.resource.save(&foreign).await.unwrap();
+        let mut unavailable = base.clone();
+        unavailable.id = ResourceId::new();
+        unavailable.availability = Availability::Missing;
+        f.repos.resource.save(&unavailable).await.unwrap();
+        let mut wrong = base.clone();
+        wrong.id = ResourceId::new();
+        wrong.resource_type = ResourceType::ImageSequence;
+        f.repos.resource.save(&wrong).await.unwrap();
+        for id in [foreign.id, unavailable.id, wrong.id, ResourceId::new()] {
+            assert_eq!(
+                f.service
+                    .prepare(request(id.to_string()))
+                    .await
+                    .unwrap_err()
+                    .code()
+                    .as_str(),
+                "RESOURCE_NOT_FOUND"
+            );
+        }
+        assert_eq!(
+            f.service
+                .prepare(SessionOpenRequest {
+                    resource_id: None,
+                    media_item_id: f.item_id.to_string(),
+                    engine: SessionEngineDto::Playback
+                })
+                .await
+                .unwrap()
+                .resource_id,
+            base.id
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_explicit_resource_is_scoped_and_preserves_default_selection() {
+        let f = fixture(None).await;
+        let base = f
+            .repos
+            .resource
+            .list_by_media_item(f.item_id)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        let mut first = base.clone();
+        first.id = ResourceId::from_uuid(uuid::Uuid::from_u128(1));
+        first.resource_type = ResourceType::HlsStream;
+        first.storage_location_id = None;
+        first.locator = ResourceLocator::Http {
+            url: "https://example.invalid/first.m3u8".into(),
+        };
+        first.mime_type = Some("application/vnd.apple.mpegurl".into());
+        f.repos.resource.save(&first).await.unwrap();
+        let mut second = first.clone();
+        second.id = ResourceId::from_uuid(uuid::Uuid::from_u128(2));
+        second.locator = ResourceLocator::Http {
+            url: "https://example.invalid/second.m3u8".into(),
+        };
+        f.repos.resource.save(&second).await.unwrap();
+        let service = crate::services::stream::StreamService::new(f.repos.clone());
+        let request = |resource_id| SessionOpenRequest {
+            resource_id,
+            media_item_id: f.item_id.to_string(),
+            engine: SessionEngineDto::Playback,
+        };
+        assert_eq!(
+            service.prepare(request(None)).await.unwrap().resource_id,
+            first.id
+        );
+        let chosen = service
+            .prepare(request(Some(second.id.to_string())))
+            .await
+            .unwrap();
+        assert_eq!(chosen.resource_id, second.id);
+        assert_eq!(chosen.upstream_url, "https://example.invalid/second.m3u8");
+        assert_eq!(
+            service
+                .prepare(request(Some("invalid".into())))
+                .await
+                .unwrap_err()
+                .code()
+                .as_str(),
+            "INVALID_ID"
+        );
+        let mut foreign_item = f.repos.media_item.get(f.item_id).await.unwrap().unwrap();
+        foreign_item.id = MediaItemId::new();
+        f.repos.media_item.save(&foreign_item).await.unwrap();
+        let mut foreign = second.clone();
+        foreign.id = ResourceId::new();
+        foreign.media_item_id = foreign_item.id;
+        f.repos.resource.save(&foreign).await.unwrap();
+        for id in [foreign.id, base.id] {
+            assert_eq!(
+                service
+                    .prepare(request(Some(id.to_string())))
+                    .await
+                    .unwrap_err()
+                    .code()
+                    .as_str(),
+                "RESOURCE_NOT_FOUND"
+            );
+        }
+        second.availability = Availability::Missing;
+        f.repos.resource.save(&second).await.unwrap();
+        assert_eq!(
+            service
+                .prepare(request(Some(second.id.to_string())))
+                .await
+                .unwrap_err()
+                .code()
+                .as_str(),
+            "RESOURCE_NOT_FOUND"
+        );
+        assert_eq!(
+            service.prepare(request(None)).await.unwrap().resource_id,
+            first.id
+        );
+    }
+
+    #[tokio::test]
     async fn prepares_local_file_without_path_in_wire_json() {
         let f = fixture(None).await;
         std::fs::write(
@@ -1208,6 +1450,7 @@ mod tests {
         let prepared = f
             .service
             .prepare(SessionOpenRequest {
+                resource_id: None,
                 media_item_id: f.item_id.to_string(),
                 engine: SessionEngineDto::Playback,
             })
@@ -1227,6 +1470,7 @@ mod tests {
                 .starts_with(prepared.canonical_root.as_ref().unwrap())
         }));
         let json = serde_json::to_string(&crate::wire::SessionOpenResultDto {
+            resource_id: Some(prepared.resource_id.to_string()),
             schema_version: 1,
             session_id: "opaque".into(),
             content_uri: Some("haven-resource://session/opaque".into()),
@@ -1240,7 +1484,7 @@ mod tests {
         })
         .unwrap();
         assert!(!json.contains("movie.mkv"));
-        assert!(!json.contains("resourceId"));
+        assert!(json.contains(&prepared.resource_id.to_string()));
     }
 
     /// 回归（实战验收）：CMS10 导入的条目只有 Http 资源时，session.open 必须返回
@@ -1288,6 +1532,7 @@ mod tests {
         let err = f
             .service
             .prepare(SessionOpenRequest {
+                resource_id: None,
                 media_item_id: f.item_id.to_string(),
                 engine: SessionEngineDto::Playback,
             })
@@ -1320,6 +1565,7 @@ mod tests {
         let prepared = f
             .service
             .prepare(SessionOpenRequest {
+                resource_id: None,
                 media_item_id: f.item_id.to_string(),
                 engine: SessionEngineDto::Playback,
             })
@@ -1358,6 +1604,7 @@ mod tests {
         let err = f
             .service
             .prepare(SessionOpenRequest {
+                resource_id: None,
                 media_item_id: f.item_id.to_string(),
                 engine: SessionEngineDto::Playback,
             })
@@ -1397,6 +1644,7 @@ mod tests {
         let prepared = f
             .service
             .prepare(SessionOpenRequest {
+                resource_id: None,
                 media_item_id: f.item_id.to_string(),
                 engine: SessionEngineDto::Playback,
             })
@@ -1462,6 +1710,7 @@ mod tests {
         let prepared = f
             .service
             .prepare(SessionOpenRequest {
+                resource_id: None,
                 media_item_id: f.item_id.to_string(),
                 engine: SessionEngineDto::Article,
             })
@@ -1538,6 +1787,7 @@ mod tests {
         let prepared = f
             .service
             .prepare(SessionOpenRequest {
+                resource_id: None,
                 media_item_id: f.item_id.to_string(),
                 engine: SessionEngineDto::Article,
             })
@@ -1659,6 +1909,7 @@ mod tests {
         let prepared = f
             .service
             .prepare(SessionOpenRequest {
+                resource_id: None,
                 media_item_id: f.item_id.to_string(),
                 engine: SessionEngineDto::Comic,
             })
@@ -1749,6 +2000,7 @@ mod tests {
             ));
         let prepared = service
             .prepare(SessionOpenRequest {
+                resource_id: Some(resource.id.to_string()),
                 media_item_id: item.id.to_string(),
                 engine: SessionEngineDto::Comic,
             })
@@ -1773,6 +2025,7 @@ mod tests {
         let err = f
             .service
             .prepare(SessionOpenRequest {
+                resource_id: None,
                 media_item_id: f.item_id.to_string(),
                 engine: SessionEngineDto::Reader,
             })
@@ -1802,6 +2055,7 @@ mod tests {
         let err = f
             .service
             .prepare(SessionOpenRequest {
+                resource_id: None,
                 media_item_id: f.item_id.to_string(),
                 engine: SessionEngineDto::Playback,
             })
@@ -1816,6 +2070,7 @@ mod tests {
         let err = f
             .service
             .prepare(SessionOpenRequest {
+                resource_id: None,
                 media_item_id: MediaItemId::new().to_string(),
                 engine: SessionEngineDto::Playback,
             })

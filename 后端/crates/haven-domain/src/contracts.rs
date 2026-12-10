@@ -9,6 +9,7 @@ use async_trait::async_trait;
 use haven_common::{AppError, ErrorKind};
 
 use crate::agent::AgentActionBinding;
+use crate::agent_conversation::{AiConversation, AiConversationSummary};
 use crate::agent_skill::{AgentSkillEnablement, AgentSkillId};
 use crate::ai_provider::{AiProviderProfile, AiProviderProfileDeleteOutcome};
 use crate::appearance::{
@@ -109,6 +110,17 @@ pub trait WorkRepository {
         Ok(works.into_iter().map(|work| (0.0, work)).collect())
     }
     async fn delete(&self, id: WorkId) -> Result<bool, AppError>;
+    /// Explicit user removal of a complete library aggregate. Physical files are
+    /// retained. Implementations must remove dependent records atomically and
+    /// refuse while a download can still write to this aggregate.
+    async fn remove_from_library(&self, _id: WorkId) -> Result<bool, AppError> {
+        Err(AppError::new(
+            "LIBRARY_REMOVE_UNAVAILABLE",
+            ErrorKind::Unsupported,
+            "当前存储不支持移出媒体库",
+            false,
+        ))
+    }
     /// 来源引用去重查找（契约 §36.1 去重键的持久化侧）。
     async fn id_for_source_ref(
         &self,
@@ -147,6 +159,10 @@ pub trait WorkRelationRepository: Send + Sync {
 
 #[async_trait]
 pub trait EditionRepository: Send + Sync {
+    /// Authoritative import identity, when this edition has recorded provenance.
+    async fn source_reference(&self, _id: EditionId) -> Result<Option<(String, String)>, AppError> {
+        Ok(None)
+    }
     async fn get(&self, id: EditionId) -> Result<Option<Edition>, AppError>;
     async fn save(&self, edition: &Edition) -> Result<(), AppError>;
     async fn list_by_work(&self, work_id: WorkId) -> Result<Vec<Edition>, AppError>;
@@ -366,6 +382,10 @@ pub trait ComicProgressSubjectRepository: Send + Sync {
 
 #[async_trait]
 pub trait MediaItemRepository: Send + Sync {
+    /// True only where the catalog has a resource explicitly typed as PDF.
+    async fn has_pdf_resource(&self, _id: MediaItemId) -> Result<bool, AppError> {
+        Ok(false)
+    }
     async fn get(&self, id: MediaItemId) -> Result<Option<MediaItem>, AppError>;
     async fn save(&self, item: &MediaItem) -> Result<(), AppError>;
     async fn list_by_edition(&self, edition_id: EditionId) -> Result<Vec<MediaItem>, AppError>;
@@ -449,7 +469,7 @@ pub trait ProgressRepository {
 }
 
 #[async_trait]
-pub trait MarkerRepository {
+pub trait MarkerRepository: Send + Sync {
     async fn list_for_media_item(
         &self,
         media_item_id: MediaItemId,
@@ -457,6 +477,22 @@ pub trait MarkerRepository {
     /// 列出所有未软删除标记（足迹页聚合 Query，契约 §23.1）。
     /// 按 created_at 升序；limit 由调用方钳制。
     async fn list_all(&self, limit: u32) -> Result<Vec<Marker>, AppError>;
+    async fn list_all_page(
+        &self,
+        limit: u32,
+        offset: u32,
+        kind: Option<crate::enums::MarkerType>,
+    ) -> Result<Vec<Marker>, AppError> {
+        if offset == 0 && kind.is_none() {
+            return self.list_all(limit).await;
+        }
+        Err(AppError::new(
+            "MARKER_PAGE_UNAVAILABLE",
+            ErrorKind::Internal,
+            "标记分页不可用",
+            false,
+        ))
+    }
     async fn save(&self, marker: &Marker) -> Result<(), AppError>;
     /// 软删除（同步场景需要 tombstone，见 DOMAIN_MODEL §44）。
     async fn soft_delete(&self, id: MarkerId) -> Result<bool, AppError>;
@@ -493,7 +529,7 @@ pub trait FavoriteRepository {
 /// （Repository 校验 + 002 迁移触发器兜底，见 repos/hierarchy.rs）。
 /// 幂等：media_item_id 唯一（003 迁移唯一索引），save 为 upsert（并发 record 不重复）。
 #[async_trait]
-pub trait HistoryRepository {
+pub trait HistoryRepository: Send + Sync {
     async fn get(&self, id: HistoryEntryId) -> Result<Option<HistoryEntry>, AppError>;
     async fn save(&self, entry: &HistoryEntry) -> Result<(), AppError>;
     async fn list_for_media_item(
@@ -502,6 +538,17 @@ pub trait HistoryRepository {
     ) -> Result<Vec<HistoryEntry>, AppError>;
     /// 最近活跃历史（首页 Continue 的补充数据源）。
     async fn recent(&self, limit: u32) -> Result<Vec<HistoryEntry>, AppError>;
+    async fn recent_page(&self, limit: u32, offset: u32) -> Result<Vec<HistoryEntry>, AppError> {
+        if offset == 0 {
+            return self.recent(limit).await;
+        }
+        Err(AppError::new(
+            "HISTORY_PAGE_UNAVAILABLE",
+            ErrorKind::Internal,
+            "历史分页不可用",
+            false,
+        ))
+    }
     /// 清空全部历史（`history_clear`；单条 DELETE 语句原子，无 10k 上限问题）。
     async fn clear_all(&self) -> Result<(), AppError>;
     async fn delete(&self, id: HistoryEntryId) -> Result<bool, AppError>;
@@ -790,6 +837,46 @@ pub trait AgentSkillStateRepository: Send + Sync {
         enablement: &AgentSkillEnablement,
         updated_at_ms: i64,
     ) -> Result<(), AppError>;
+}
+
+/// AI 工作台会话历史的持久化契约（UX-03）。
+///
+/// 这是会话展示状态的**唯一**权威：不是 localStorage、不是隐藏 JSON 文件、
+/// 也不是 React 状态。契约刻意保持窄：
+///
+/// - 没有"按提案查会话"或"按 digest 查会话"的方法：快照不参与批准判定。
+/// - 没有"追加一条消息"的捷径：整条会话连同 `expected_revision` 一起条件写入，
+///   因此并发的两个保存方只有一个能成功，另一个拿到 `REVISION_CONFLICT`。
+/// - 没有"清空全部"以外的批量删除语义：删除是逐条的用户动作。
+///
+/// 读取端必须把不自洽的行报成 `AI_CONVERSATION_CORRUPT`，不得降级成默认值。
+#[async_trait]
+pub trait AiConversationRepository: Send + Sync {
+    /// 按最近更新时间倒序读取有界会话摘要。`limit` 由实现夹在
+    /// [`crate::agent_conversation::AI_CONVERSATION_LIST_LIMIT`] 以内。
+    async fn list(&self, limit: u32) -> Result<Vec<AiConversationSummary>, AppError>;
+
+    /// 读取一条完整会话；不存在返回 `None`。
+    async fn get(&self, id: AgentSessionId) -> Result<Option<AiConversation>, AppError>;
+
+    /// 条件写入整条会话。
+    ///
+    /// - `expected_revision = None` → 只在会话不存在时创建（新会话）；
+    /// - `expected_revision = Some(revision)` → 只在行存在且版本匹配时整条替换；
+    /// - 条件不命中返回 `None`，调用方必须据此报 `REVISION_CONFLICT`，不得重试覆盖。
+    ///
+    /// 成功时返回持久化后的会话（revision 已 +1）。
+    async fn cas_save(
+        &self,
+        conversation: &AiConversation,
+        expected_revision: Option<i64>,
+    ) -> Result<Option<AiConversation>, AppError>;
+
+    /// 删除一条会话及其消息。返回是否真的删掉了一行。
+    async fn delete(&self, id: AgentSessionId) -> Result<bool, AppError>;
+
+    /// 删除全部会话。返回删除的会话条数。
+    async fn clear(&self) -> Result<u64, AppError>;
 }
 
 /// Enrichment 流水线状态记录（契约 §36.8）。

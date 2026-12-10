@@ -116,3 +116,19 @@ describe("LibraryBrowsePage pagination races", () => {
     expect(getLibraryBrowsePage).toHaveBeenCalledTimes(3)
   })
 })
+
+it("exposes missing letters and years, and waits to report a zero during later-page lookup", async () => {
+  const page2 = deferred<LibraryBrowsePage>()
+  const page1 = {items:[item("2017","In the Sample",2017),item("2021","Under the Sea",2021),item("unknown","Unknown",0)], nextCursor:"page2",total:4}
+  getLibraryBrowsePage.mockImplementation(async cursor => cursor ? page2.promise : page1)
+  renderPage("/library/video")
+  await screen.findByText("In the Sample")
+  for (const label of ["2017", "2021", "I", "U", "V"]) expect(screen.getByRole("button",{name:label})).toBeTruthy()
+  fireEvent.change(screen.getByRole("textbox",{name:"自定义年份"}),{target:{value:"2027"}})
+  fireEvent.click(screen.getByRole("button",{name:"筛选年份"}))
+  await screen.findByText("正在查找剩余作品…")
+  expect(screen.queryByText(/没有找到匹配/)).toBeNull()
+  page2.resolve({items:[item("future","Voyage",2027)],nextCursor:null,total:4})
+  await screen.findByText("Voyage")
+  expect(screen.getByRole("button",{name:"2027"})).toBeTruthy()
+})

@@ -101,6 +101,7 @@ export type FeatureId =
   | "ai.providerCredential"
   | "ai.providerModel"
   | "ai.recommendation"
+  | "ai.conversationHistory"
   | "ai.agentBroker"
   | "ai.clientAutoConfig"
   | "skills.builtinRuntime"
@@ -296,9 +297,9 @@ export const FEATURE_REGISTRY: Readonly<Record<FeatureId, FeatureDescriptor>> = 
   "sources.registry": {
     label: "来源注册表",
     status: "implemented",
-    binding: "features/settings/ipc/sources-gateway.ts（source_registry_* / source_add / source_update / source_remove / source_set_credential）",
-    consumer: "features/settings/components/SourcesSettings.tsx SourcesSettings",
-    note: "自定义 OPDS 当前仅支持搜索；TVBox 配置可登记和删除，影视搜索与播放尚未接通。",
+    binding: "features/settings/ipc/sources-gateway.ts（source_registry_* / source_add / source_update / source_remove / source_set_credential / source_m3u_import / tvbox_config_save / source_rule_import）；features/settings/ipc/source-validation-gateway.ts（source_validate / source_validation_cancel）；features/comic/ipc/comic-rule-chapter-probe-gateway.ts（source_rule_chapter_probe）",
+    consumer: "features/settings/components/SourcesSettings.tsx SourcesSettings；features/settings/components/VideoSourceManager.tsx；features/settings/components/RuleSourceManager.tsx；features/settings/components/TvboxConfigImporter.tsx；features/settings/components/SourceValidationDialog.tsx；features/media/pages/MediaDetailPage.tsx；features/comic/pages/ComicReaderPage.tsx；CMS10/M3U、OPDS 与规则来源的搜索、导入及受控内容消费者",
+    note: "支持多个独立 CMS10/M3U 来源与有界本地 M3U 快照。TVBox 可将通过 CMS JSON 协议识别的 HTTP 子站点原子登记为独立来源，父配置负责刷新与删除；不执行 spider 或脚本，未识别条目逐项报告。规则文件仅支持明确的有界 CSS text/href/src 与搜索模板子集，图书以连续正文阅读，漫画未探测章节需先检查；不支持的运行规则明确拒绝。自定义 OPDS 支持同源 EPUB 导入、阅读与下载，暂不支持 PDF。来源验证分别返回配置、协议、目录、详情、样本、启用状态，取样不代表完整播放；未提供适配器的阶段明确不支持。原生文件选择、真实账号与 Windows 内容解码仍需桌面验收。",
   },
   "sources.feedSubscription": {
     label: "RSS/Atom 订阅源",
@@ -327,9 +328,9 @@ export const FEATURE_REGISTRY: Readonly<Record<FeatureId, FeatureDescriptor>> = 
   "storage.googleDrivePdf": {
     label: "Google Drive 只读 PDF",
     status: "implemented",
-    binding: "features/settings/ipc/cloud-storage-gateway.ts（账户授权、目录登记、PDF 导入与断开）",
-    consumer: "features/settings/components/StorageSettings.tsx / features/settings/components/CloudBrowsePanel.tsx / backend crates/haven-application/src/services/session.rs read_cloud",
-    note: "首期只读 PDF，未提供上传、同步、离线副本或其他云盘适配；授权需要应用配置 Google OAuth 客户端。",
+    binding: "features/settings/ipc/cloud-storage-gateway.ts（cloud_oauth_client_state/cloud_oauth_client_import、账户授权、目录登记、PDF 导入与断开）",
+    consumer: "features/settings/components/StorageSettings.tsx / features/settings/components/CloudConnectPanel.tsx / features/settings/components/CloudBrowsePanel.tsx / backend crates/haven-application/src/services/session.rs read_cloud",
+    note: "只读 PDF；可原生导入 Google 桌面 OAuth JSON 并存入系统凭据库，重启恢复后供同一授权客户端消费。未提供上传、同步、离线副本或其他云盘适配；真实 Google 账号授权、重启往返与 PDF 读取仍须独立验收。",
   },
   "downloads.concurrency": {
     label: "同时下载数量",
@@ -471,6 +472,15 @@ export const FEATURE_REGISTRY: Readonly<Record<FeatureId, FeatureDescriptor>> = 
     binding: "HavenClient.aiSettingsRecommendationGenerate + agentSettingsProposalList/Get/Approve/Reject",
     consumer: "features/settings/components/ai-assistant/AiAssistantDialog.tsx + features/settings/lib/useAiProposalHistory.ts + features/settings/ipc/agent-proposal-gateway.ts",
     note: "建议与持久化提案历史有契约和回归测试；历史覆盖全局阅读提案，含外部 Agent 创建的同作用域记录。真实 Provider 与 Windows/WebView2 联调尚未验收。",
+  },
+  "ai.conversationHistory": {
+    label: "工作台会话历史（本机持久化）",
+    status: "implemented",
+    binding:
+      "HavenClient.aiConversationList/aiConversationGet/aiConversationSave/aiConversationDelete/aiConversationClear + agentTraceGet(workbench)",
+    consumer:
+      "features/settings/components/ai-assistant/AiAssistantDialog.tsx + features/settings/components/ai-assistant/RecordedTrace.tsx + features/settings/lib/useAiConversations.ts + features/settings/ipc/conversation-gateway.ts",
+    note: "会话正文保存在本机 SQLite（迁移 055），保存是 revision CAS；安全轨迹随已保存会话持久化并级联删除（迁移 056，每会话最多 256 事件）。外部 MCP 轨迹独立保留在进程内。快照恢复不构成批准。重启后的真实桌面往返尚未验收。",
   },
   "ai.agentBroker": {
     label: "外部 Agent 接入（MCP Broker）",
@@ -617,6 +627,7 @@ export const SETTINGS_REGISTRY: readonly SettingsRegistryEntry[] = [
     status: "implemented",
     bindings: [
       "features/settings/ipc/sources-gateway.ts（source_registry_* / source_add / source_update / source_remove）",
+      "features/settings/ipc/source-validation-gateway.ts（source_validate / source_validation_cancel）",
     ],
     features: ["sources.registry", "sources.feedSubscription", "sources.comicLibrary"],
     hiddenFeatures: [],
@@ -705,12 +716,14 @@ export const SETTINGS_REGISTRY: readonly SettingsRegistryEntry[] = [
       "HavenClient.aiSettingsRecommendationGenerate",
       "HavenClient.agentBrokerStatus/agentBrokerEnable/agentBrokerDisable",
       "HavenClient.mcpClientConfigStatus/mcpClientConfigApply",
+      "HavenClient.aiConversationList/aiConversationGet/aiConversationSave/aiConversationDelete/aiConversationClear",
     ],
     features: [
       "ai.providerProfile",
       "ai.providerCredential",
       "ai.providerModel",
       "ai.recommendation",
+      "ai.conversationHistory",
       "ai.agentBroker",
       "ai.clientAutoConfig",
       "skills.builtinRuntime",

@@ -18,6 +18,7 @@ export interface BookProgressController {
   scroll(progression: number): void
   /** 暂停/隐藏时立即刷盘。 */
   flush(): Promise<void>
+  flushStrict(): Promise<void>
   cleanup(): Promise<void>
 }
 
@@ -51,6 +52,7 @@ export function createBookProgressController(options: BookProgressControllerOpti
   let timer: ReturnType<typeof setTimeout> | undefined
   let drainPromise: Promise<boolean> | undefined
   let stopped = false
+  let lastFailure: unknown
   let closed = false
   let conflictNotified = false
 
@@ -77,7 +79,9 @@ export function createBookProgressController(options: BookProgressControllerOpti
         try {
           const result = await save(request)
           revision = result.revision
+          lastFailure = undefined
         } catch (error: unknown) {
+          lastFailure = error
           // Ordinary failures retain the latest position for a later flush but
           // must not spin a tight retry loop; conflicts stop saving entirely.
           if (!conflict(error) && !stopped && !closed) latest = latest ?? progression
@@ -107,6 +111,10 @@ export function createBookProgressController(options: BookProgressControllerOpti
     identity,
     scroll: update,
     flush,
+    flushStrict: async () => {
+      await flush()
+      if (stopped || lastFailure !== undefined) throw lastFailure ?? new Error("进度保存已停止")
+    },
     cleanup: async () => {
       try {
         await flush()

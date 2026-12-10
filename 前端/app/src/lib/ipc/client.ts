@@ -6,6 +6,7 @@ import type {
   FavoriteSetRequest,
   FavoriteSetResult,
   HomeDto,
+  ContinueItemDto,
   LibraryListRequest,
   LibraryScanEvent,
   LibraryScanStartRequest,
@@ -77,6 +78,8 @@ import type {
   SearchSourceEvent,
   SearchSourceCancelRequest,
   SearchSourceCancelResultDto,
+  SourceCandidateAssessRequest,
+  SourceCandidateAssessmentDto,
   SourceWorkImportRequest,
   SourceWorkImportResult,
   CredentialStatusRequest,
@@ -128,6 +131,13 @@ import type {
   AgentSettingsProposalRejectResultDto,
   AgentTraceGetRequest,
   AgentTraceGetResultDto,
+  AiConversationDeleteRequest,
+  AiConversationDto,
+  AiConversationGetRequest,
+  AiConversationListResultDto,
+  AiConversationMutationResultDto,
+  AiConversationSaveRequest,
+  AiConversationSaveResultDto,
   AiProviderModelsCatalogDto,
   AiProviderModelsListRequest,
   AiSettingsRecommendationDto,
@@ -215,6 +225,7 @@ export interface UpdaterProgress {
  */
 export interface HavenClient extends CloudStorageClient {
   libraryList(request: LibraryListRequest): Promise<PageDto<WorkCardDto>>;
+  libraryRemove(request: WorkGetRequest): Promise<boolean>;
   favoriteSet(request: FavoriteSetRequest): Promise<FavoriteSetResult>;
   /** onEvent：扫描 Channel 回调（Tauri 环境逐事件推送；Mock 环境不触发）。 */
   libraryScanStart(
@@ -264,6 +275,7 @@ export interface HavenClient extends CloudStorageClient {
   progressReset(request: ProgressResetRequest): Promise<void>;
   historyList(request: HistoryListRequest): Promise<HistoryEntryDto[]>;
   historyClear(): Promise<void>;
+  historyDelete(historyEntryId: string): Promise<boolean>;
   searchHistoryList(request: SearchHistoryListRequest): Promise<SearchHistoryEntryDto[]>;
   searchHistoryRecord(request: SearchHistoryRecordRequest): Promise<SearchHistoryEntryDto>;
   searchHistoryRemove(request: SearchHistoryRemoveRequest): Promise<boolean>;
@@ -273,6 +285,7 @@ export interface HavenClient extends CloudStorageClient {
   markerListAll(request: MarkerListAllRequest): Promise<MarkerDto[]>;
   markerDelete(request: MarkerDeleteRequest): Promise<boolean>;
   homeGet(): Promise<HomeDto>;
+  homeContinue(): Promise<ContinueItemDto[]>;
   settingsGet(section: SettingsSectionWire): Promise<SettingsSnapshot>;
   settingsUpdate(request: SettingsUpdateRequest): Promise<SettingsUpdateResult>;
   // ---- 界面自定义字体（BE-INTERFACE-FONT-001）----
@@ -312,10 +325,16 @@ export interface HavenClient extends CloudStorageClient {
   sourceRegistrySet(request: SourceRegistrySetRequest): Promise<SourceRegistrySetResult>;
   /** 端点只写后端持久化；响应不含端点地址（契约 §36.2 演进，V2-B）。 */
   sourceRegistrySetEndpoint(request: SourceEndpointSetRequest): Promise<SourceEndpointSetResult>;
+  sourceRegistryApplyVideoPreset(): Promise<SourceRegistrySetResult>;
   /** V2-H 收尾批次：自定义 OPDS 书源生命周期与凭据。 */
   sourceAdd(
     request: import("./generated/wire").SourceAddRequest,
   ): Promise<import("./generated/wire").SourceAddResult>;
+  sourceM3uImport(request: import("./generated/wire").SourceM3uImportRequest): Promise<import("./generated/wire").SourceM3uImportResult>;
+  sourceRuleImport(request: import("./generated/wire").SourceRuleImportRequest): Promise<import("./generated/wire").SourceRuleImportResult>;
+  sourceRuleChapterProbe(request: import("./generated/wire").SourceRuleChapterProbeRequest): Promise<import("./generated/wire").SourceRuleChapterProbeResult>;
+  sourceValidate(request: import("./generated/wire").SourceValidationRequest): Promise<import("./generated/wire").SourceValidationResultDto>;
+  sourceValidationCancel(request: import("./generated/wire").SourceValidationCancelRequest): Promise<import("./generated/wire").SourceValidationCancelResult>;
   sourceUpdate(
     request: import("./generated/wire").SourceUpdateRequest,
   ): Promise<import("./generated/wire").SourceUpdateResult>;
@@ -330,6 +349,7 @@ export interface HavenClient extends CloudStorageClient {
   searchSourceCancel(request: SearchSourceCancelRequest): Promise<SearchSourceCancelResultDto>;
   /** 导入搜索候选（幂等）；返回真实 Work/MediaItem 身份。 */
   sourceWorkImport(request: SourceWorkImportRequest): Promise<SourceWorkImportResult>;
+  sourceCandidateAssess(request: SourceCandidateAssessRequest): Promise<SourceCandidateAssessmentDto>;
   credentialStatus(request: CredentialStatusRequest): Promise<CredentialStatusDto>;
   credentialSet(request: CredentialSetRequest): Promise<void>;
   credentialDelete(request: CredentialDeleteRequest): Promise<void>;
@@ -457,6 +477,26 @@ export interface HavenClient extends CloudStorageClient {
   ): Promise<AgentResourcePreferenceProposalApproveResultDto>;
   /** 读取指定 Agent 会话的有界轨迹（当前仅 typed backend，尚无 UI）。 */
   agentTraceGet(request: AgentTraceGetRequest): Promise<AgentTraceGetResultDto>;
+  // ---- AI 工作台会话历史（UX-03）----
+  //
+  // 这一组只承载**展示状态**：标题、正文、轮次、时间与提案 id。它们没有 digest、
+  // 审批令牌、设置值或 endpoint，因此「从历史恢复」永远不可能成为批准权威——批准
+  // 仍然只能走 `agentSettingsProposalApprove`。读取也不会重放任何请求。
+  /** 有界读取会话摘要列表（按最近更新时间倒序）。 */
+  aiConversationList(): Promise<AiConversationListResultDto>;
+  /** 读取一条完整会话；不存在返回 `null`（不伪造空会话）。 */
+  aiConversationGet(request: AiConversationGetRequest): Promise<AiConversationDto | null>;
+  /**
+   * 条件保存整条会话。`expectedRevision` 为 null 表示新建；版本对不上时后端零写入
+   * 并返回 `REVISION_CONFLICT`，不会覆盖别处更新的编辑。
+   */
+  aiConversationSave(request: AiConversationSaveRequest): Promise<AiConversationSaveResultDto>;
+  /** 删除一条会话（幂等：未知 id 与重复删除都返回 `removed=0`）。 */
+  aiConversationDelete(
+    request: AiConversationDeleteRequest,
+  ): Promise<AiConversationMutationResultDto>;
+  /** 清空全部会话（隐私清理入口）。 */
+  aiConversationClear(): Promise<AiConversationMutationResultDto>;
   // ---- A2 AI Provider 基础切片（docs/architecture/AI_SYSTEM.md） ----
   /**
    * 列出全部 AI Provider Profile 与其凭据配置状态。

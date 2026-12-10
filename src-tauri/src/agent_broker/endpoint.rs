@@ -63,8 +63,10 @@ impl BrokerEndpoint {
 /// 由用户 SID 派生 8 位十六进制后缀（纯函数）。
 pub fn sid_suffix(sid: &str) -> String {
     let digest = Sha256::digest(sid.as_bytes());
-    let hex = format!("{digest:x}");
-    hex[..8].to_owned()
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}",
+        digest[0], digest[1], digest[2], digest[3]
+    )
 }
 
 /// 由 SID 构造完整 pipe 名（纯函数）。
@@ -359,6 +361,8 @@ mod tests {
         let first = sid_suffix(sid);
         assert_eq!(first, sid_suffix(sid), "同一 SID 必须派生同一后缀");
         assert_eq!(first.len(), 8);
+        // Preserve previously published endpoint identities across sha2 versions.
+        assert_eq!(sid_suffix("S-1-5-21-1-2-3-1001"), "c169ebe5");
         assert!(
             first
                 .bytes()

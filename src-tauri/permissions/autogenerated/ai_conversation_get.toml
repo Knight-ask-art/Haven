@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-ai-conversation-get"
+description = "Enables the ai_conversation_get command without any pre-configured scope."
+commands.allow = ["ai_conversation_get"]
+
+[[permission]]
+identifier = "deny-ai-conversation-get"
+description = "Denies the ai_conversation_get command without any pre-configured scope."
+commands.deny = ["ai_conversation_get"]

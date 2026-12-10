@@ -5,6 +5,7 @@ import { closeSession, openSession } from "../ipc/session-gateway.js"
 export interface SessionLeaseRequest {
   mediaItemId: string
   engine: SessionEngineDto
+  resourceId?: string
 }
 export interface SessionLease {
   readonly promise: Promise<SessionOpenResultDto>

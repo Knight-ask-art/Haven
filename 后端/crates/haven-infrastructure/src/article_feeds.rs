@@ -510,6 +510,15 @@ pub fn parse_feed(xml: &str) -> Result<Vec<FeedEntry>, AppError> {
                 }
             }
             Ok(Event::Empty(event)) => {
+                // A self-closing Atom feed (or RSS root) is a valid empty
+                // catalog, rather than an unrecognized protocol response.
+                if open_depth == 0 && format == FeedFormat::Unknown {
+                    format = match element_name(&event).as_str() {
+                        "feed" => FeedFormat::Atom,
+                        "rss" => FeedFormat::Rss,
+                        _ => FeedFormat::Unknown,
+                    };
+                }
                 if let Some(entry) = builder.as_mut() {
                     if entry.field.is_some() && entry.field_mode == FieldMode::Xhtml {
                         entry.append_xhtml_empty(&element_name(&event));
@@ -769,7 +778,7 @@ fn entry_paragraphs(entry: &FeedEntry) -> Vec<String> {
 /// 判定的唯一口径是渲染生产者本身：能渲染出不超过上限的清洗后 HTML 才算可读。
 /// 搜索与详情都用它把「有标题但读不到内容」以及「清洗后超过大小上限」的条目
 /// 挡在可导入作品之外，避免先给出候选/远端身份、到导入或阅读时才失败。
-fn entry_has_readable_body(entry: &FeedEntry) -> bool {
+pub(crate) fn entry_has_readable_body(entry: &FeedEntry) -> bool {
     render_entry_html(entry).is_ok()
 }
 
@@ -1055,9 +1064,12 @@ fn entry_matches(entry: &FeedEntry, needle: &str) -> bool {
 /// 条目 link、query token 与正文都不进 Wire。
 fn card(source_id: &str, entry: &FeedEntry) -> WorkCardDto {
     WorkCardDto {
+        authors: None,
+        source_importable: Some(true),
         work_id: feed_candidate_handle(source_id, &feed_entry_digest(&entry.key)),
         title: entry.title.clone(),
         original_title: None,
+        alternate_titles: None,
         description: entry.summary.clone(),
         categories: vec![ContentCategory::Periodical],
         available_media_types: vec![MediaTypeDto::Article],
@@ -1069,6 +1081,7 @@ fn card(source_id: &str, entry: &FeedEntry) -> WorkCardDto {
         favorite: false,
         progress: None,
         primary_action: None,
+        source_reference: None,
         external_ids: Vec::new(),
     }
 }

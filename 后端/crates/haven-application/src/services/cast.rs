@@ -211,6 +211,7 @@ impl CastService {
         let facts = self
             .stream
             .prepare(crate::wire::SessionOpenRequest {
+                resource_id: None,
                 media_item_id: req.media_item_id.clone(),
                 engine: req.engine,
             })
@@ -724,10 +725,10 @@ pub mod test_doubles {
             if id != self.media_item_id {
                 return Ok(None);
             }
-            // prepare 真正进入后在此处等待，测试据此确定性地制造慢速解析。
-            self.started.notify_one();
-            let hold = self.take();
-            if let Some(rx) = hold {
+            // Claim this call's gate before waking the second caller. Otherwise
+            // the second prepare can race ahead and take the first caller's gate.
+            if let Some(rx) = self.take() {
+                self.started.notify_one();
                 let _ = rx.await;
             }
             Ok(Some(self.media_item(EditionId::new())))

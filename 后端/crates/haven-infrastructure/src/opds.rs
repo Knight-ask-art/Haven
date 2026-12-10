@@ -35,7 +35,9 @@ use haven_application::services::ports::{
 };
 use haven_application::services::search_source::SearchSourceParticipant;
 use haven_application::services::source_import::{
-    RemoteContentRef, SourceCatalogEntry, SourceCatalogProvider,
+    CUSTOM_OPDS_SOURCE_KEY, OPDS_CACHED_ENTRY_PREFIX, RemoteContentRef, SourceCatalogEntry,
+    SourceCatalogProvider, opds_feed_remote_id, opds_remote_id, split_opds_feed_remote_id,
+    split_opds_remote_id,
 };
 use haven_application::services::source_registry::{
     CustomSourceKind, OpdsCredentialRead, read_opds_credential,
@@ -44,8 +46,6 @@ use haven_common::network::parse_http_url;
 use haven_common::{AppError, ErrorKind};
 use haven_domain::comic_catalog::ComicChapterCatalog;
 use haven_domain::contracts::ImageProxyRepository;
-
-use tokio::io::AsyncWriteExt;
 
 use zip::ZipArchive;
 
@@ -56,9 +56,12 @@ use crate::http_security::{ResolvedHttpTarget, pin_client_builder, resolve_publi
 /// 目录级测试只在 `cfg(test)` 下存在。
 mod request;
 mod url;
+pub(crate) mod validation;
 
 #[cfg(test)]
 mod catalog_tests;
+#[cfg(test)]
+mod consumption_tests;
 #[cfg(test)]
 pub(crate) mod fixture;
 #[cfg(test)]
@@ -195,6 +198,7 @@ fn parse_atom(xml: &str, base: &str) -> (Vec<OpdsEntry>, Vec<(String, String)>) 
     // 有效 XML Base（父作用域 + 自身 `xml:base`）。空元素不入栈。
     let mut base_stack: Vec<String> = vec![base.to_owned()];
     let mut text_target: Option<TextCapture> = None;
+    let mut author_depth: Option<usize> = None;
 
     loop {
         match reader.read_event() {
@@ -214,6 +218,7 @@ fn parse_atom(xml: &str, base: &str) -> (Vec<OpdsEntry>, Vec<(String, String)>) 
                         builder = EntryBuilder::default();
                         // 条目边界是硬边界：上一条目的字段状态不得流入下一条。
                         text_target = None;
+                        author_depth = None;
                     }
                     // 字段只在当前没有捕获时开始：字段内部嵌套的元素（包括同名字段）
                     // 属于内联内容，不能把文本改投到另一个 builder 字段。
@@ -235,7 +240,15 @@ fn parse_atom(xml: &str, base: &str) -> (Vec<OpdsEntry>, Vec<(String, String)>) 
                             depth: base_stack.len(),
                         });
                     }
-                    "name" if depth_entry > 0 && text_target.is_none() => {
+                    "author" if depth_entry > 0 && text_target.is_none() => {
+                        author_depth = Some(base_stack.len());
+                    }
+                    "name"
+                        if depth_entry > 0
+                            && text_target.is_none()
+                            && author_depth == Some(base_stack.len() - 1)
+                            && builder.author.is_none() =>
+                    {
                         text_target = Some(TextCapture {
                             field: "author",
                             depth: base_stack.len(),
@@ -293,7 +306,11 @@ fn parse_atom(xml: &str, base: &str) -> (Vec<OpdsEntry>, Vec<(String, String)>) 
                         entries.push(OpdsEntry {
                             entry_id: std::mem::take(&mut builder.id).trim().to_owned(),
                             title: clean_text(&builder.title),
-                            author: builder.author.take().map(|value| clean_text(&value)),
+                            author: builder
+                                .author
+                                .take()
+                                .map(|value| clean_text(&value))
+                                .filter(|value| !value.is_empty()),
                             summary: take_summary(&mut builder.summary),
                             pic: builder.pic.take(),
                             epub_href: builder.epub_href.take(),
@@ -306,6 +323,9 @@ fn parse_atom(xml: &str, base: &str) -> (Vec<OpdsEntry>, Vec<(String, String)>) 
                 } else if text_target.is_some_and(|capture| capture.depth == base_stack.len()) {
                     // 只有字段元素自己的结束标签才收尾；嵌套内联元素的 End 保留捕获。
                     text_target = None;
+                }
+                if author_depth == Some(base_stack.len()) {
+                    author_depth = None;
                 }
                 if base_stack.len() > 1 {
                     base_stack.pop();
@@ -553,7 +573,16 @@ pub type CredentialResolver = dyn Fn(&str) -> std::pin::Pin<Box<dyn std::future:
     + Sync;
 
 #[derive(Clone)]
+struct CachedOpdsEntry {
+    context: OpdsRequestContext,
+    feed: String,
+    entry: OpdsEntry,
+    created: std::time::Instant,
+}
+
+#[derive(Clone)]
 pub struct OpdsClient {
+    cached_entries: Arc<Mutex<HashMap<String, CachedOpdsEntry>>>,
     /// 每个端点的 OpenSearch atom 模板（含 `{searchTerms}` 与 Url 级 `indexOffset`/
     /// `pageOffset`）及**发现它的描述文件地址**。模板可能是相对 `results.opds?...`：
     /// 二次搜索必须仍以描述文件为解析基准，不能改用登记端点（否则会落到端点所在的目录下）。
@@ -575,6 +604,7 @@ impl OpdsClient {
     pub fn new() -> Result<Self, AppError> {
         Ok(Self {
             search_templates: Arc::new(Mutex::new(HashMap::new())),
+            cached_entries: Arc::new(Mutex::new(HashMap::new())),
             credential_resolver: None,
             source_registry: None,
             #[cfg(test)]
@@ -633,7 +663,7 @@ impl OpdsClient {
             return Err(opds_source_denied());
         };
         // 记录里的种类必须与来源身份形状一致；被伪造/手工改写的记录 fail closed。
-        if snapshot.kind() != CustomSourceKind::Opds {
+        if snapshot.kind() != CustomSourceKind::Opds || !snapshot.enabled() {
             return Err(opds_source_denied());
         }
         Ok(OpdsRequestContext::registered_custom_opds(
@@ -701,6 +731,16 @@ impl OpdsClient {
         Ok(secret)
     }
 
+    async fn ensure_current_context(&self, context: &OpdsRequestContext) -> Result<(), AppError> {
+        if context.is_registered_custom_opds() {
+            let current = self.request_context(context.source_id()).await?;
+            if !context.is_current_with(&current) {
+                return Err(opds_request_context_changed());
+            }
+        }
+        Ok(())
+    }
+
     async fn get_limited(
         &self,
         context: &OpdsRequestContext,
@@ -745,6 +785,7 @@ impl OpdsClient {
         let origin = self.validate_request_url(url, context)?;
         let mut current = origin.clone();
         for _ in 0..=MAX_REDIRECTS {
+            self.ensure_current_context(context).await?;
             // 凭据判定（含「已配置凭据的来源不得走明文 HTTP」）在任何 DNS 或网络动作
             // 之前完成：fail closed 不依赖解析是否成功。
             let credential = hop_credential(context, &current)?;
@@ -774,6 +815,9 @@ impl OpdsClient {
                     builder = apply_opds_auth(builder, &secret)?;
                 }
             }
+            // DNS and credential resolution both await external owners.  Even
+            // anonymous custom libraries must retain the same authority before send.
+            self.ensure_current_context(context).await?;
             let resp = tokio::time::timeout(NETWORK_WAIT_TIMEOUT, builder.send())
                 .await
                 .map_err(|_| invalid_feed("目录服务不可达"))?
@@ -830,6 +874,7 @@ impl OpdsClient {
                     }
                 }
             }
+            self.ensure_current_context(context).await?;
             return Ok((current.to_string(), out));
         }
         Err(invalid_feed("目录重定向次数过多"))
@@ -1074,6 +1119,80 @@ impl OpdsClient {
                             .collect();
                     // 空结果同样是**成功读到的**事实：截断后返回，不再继续试下一个候选。
                     entries.truncate(limit as usize);
+                    if context.is_registered_custom_opds() {
+                        let mut cache = self
+                            .cached_entries
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        let now = std::time::Instant::now();
+                        cache.retain(|_, value| {
+                            now.duration_since(value.created) < std::time::Duration::from_secs(600)
+                        });
+                        let original = entries.clone();
+                        for entry in &mut entries {
+                            if entry.epub_href.is_none() {
+                                continue;
+                            }
+                            if entry.title.len() > 4096
+                                || entry
+                                    .author
+                                    .as_ref()
+                                    .is_some_and(|value| value.len() > 2048)
+                                || entry.pic.as_ref().is_some_and(|value| value.len() > 4096)
+                            {
+                                continue;
+                            }
+                            // Atom identities may not select conflicting acquisitions.
+                            if original.iter().any(|other| {
+                                other.entry_id == entry.entry_id
+                                    && other.epub_href != entry.epub_href
+                            }) {
+                                continue;
+                            }
+                            if opds_feed_remote_id(
+                                context.source_id().unwrap_or_default(),
+                                &resolved_url,
+                                &entry.entry_id,
+                            )
+                            .is_err()
+                            {
+                                continue;
+                            }
+                            let key = cache
+                                .iter()
+                                .find(|(_, value)| {
+                                    value.context == *context
+                                        && value.entry.entry_id == entry.entry_id
+                                })
+                                .map(|(key, _)| key.clone())
+                                .unwrap_or_else(|| {
+                                    format!("{OPDS_CACHED_ENTRY_PREFIX}{}", uuid::Uuid::new_v4())
+                                });
+                            if cache.len() >= 1024 && !cache.contains_key(&key) {
+                                if let Some(oldest) = cache
+                                    .iter()
+                                    .min_by_key(|(_, value)| value.created)
+                                    .map(|(key, _)| key.clone())
+                                {
+                                    cache.remove(&oldest);
+                                }
+                            }
+                            cache.insert(
+                                key.clone(),
+                                CachedOpdsEntry {
+                                    context: context.clone(),
+                                    feed: resolved_url.clone(),
+                                    entry: entry.clone(),
+                                    created: now,
+                                },
+                            );
+                            entry.entry_id = key;
+                        }
+                        entries.retain(|entry| {
+                            !entry.entry_id.starts_with(OPDS_CACHED_ENTRY_PREFIX)
+                                || cache.contains_key(&entry.entry_id)
+                        });
+                    }
                     return Some(entries);
                 }
                 Err(err) => *last_err = Some(err),
@@ -1086,9 +1205,9 @@ impl OpdsClient {
     ///
     /// 判定对象是条目上**真正会被请求的地址**（获取链接、封面），而不是 Atom 身份：
     /// `urn:uuid:...` 与 `tag:...` 是完全合法的 OPDS 身份，对它们套 URL 策略只能得到
-    /// 「不是 http(s)」这一与安全无关的结论。反过来，一个**看起来像 URL** 的身份必须
-    /// 接受同样的权威校验——它是 `detail` 路径会去抓的条目页，不能借身份字段把请求引到
-    /// 别的 origin。
+    /// 「不是 http(s)」这一与安全无关的结论。自定义目录存在 acquisition 时，HTTP
+    /// 身份也只用于 feed 内匹配；没有 acquisition 的旧条目页路径及 Gutenberg 仍会
+    /// 把 HTTP 身份作为抓取目标，因此这些路径必须继续接受权威校验。
     fn candidate_stays_on_source(
         &self,
         context: &OpdsRequestContext,
@@ -1100,11 +1219,15 @@ impl OpdsClient {
                 return false;
             }
         }
-        if entry.identity_is_http_url() {
+        // An Atom ID is an identifier, even when it uses HTTP. Custom feeds
+        // with an acquisition link request the feed and acquisition, not ID.
+        if entry.identity_is_http_url()
+            && !(context.is_registered_custom_opds() && entry.epub_href.is_some())
+        {
             return self.is_source_url_allowed(context, source_endpoint, &entry.entry_id);
         }
-        // Gutenberg 的导入链路必须重新抓取 HTTP 条目页。仅搜索的自定义
-        // 目录可以保留 URN/tag 身份，不能把它们暴露为可导入候选。
+        // Gutenberg keeps its HTTP entry route; custom URNs may use a
+        // backend-owned cached candidate and persisted feed lookup identity.
         context.identity() != OpdsSourceIdentity::BuiltinGutenberg
     }
 
@@ -1518,6 +1641,74 @@ impl OpdsCatalogProvider {
     pub fn new(client: Arc<OpdsClient>) -> Self {
         Self { client }
     }
+
+    async fn remote_context(
+        &self,
+        source_key: &str,
+        remote_id: &str,
+    ) -> Result<(OpdsRequestContext, reqwest::Url, Option<String>), AppError> {
+        if source_key == OPDS_SOURCE_GUTENBERG {
+            return Ok((
+                OpdsRequestContext::builtin_gutenberg(source_key),
+                validate_builtin_gutenberg_url(remote_id)?,
+                None,
+            ));
+        }
+        if source_key != CUSTOM_OPDS_SOURCE_KEY {
+            return Err(opds_source_denied());
+        }
+        let (source_id, entry, feed_entry) =
+            if let Ok((source, feed, entry)) = split_opds_feed_remote_id(remote_id) {
+                (source, feed, Some(entry))
+            } else {
+                let (source, entry) = split_opds_remote_id(remote_id)?;
+                (source, entry, None)
+            };
+        let context = self.client.request_context(Some(&source_id)).await?;
+        let url = validate_opds_url(&entry, &context)?;
+        if !context.authorizes_url(&url) {
+            return Err(opds_source_denied());
+        }
+        Ok((context, url, feed_entry))
+    }
+
+    async fn resolve_remote_entry(
+        &self,
+        context: &OpdsRequestContext,
+        url: &reqwest::Url,
+        entry_id: Option<&str>,
+        transfer: Option<&RemoteTransferContext<'_>>,
+    ) -> Result<OpdsEntry, AppError> {
+        let Some(entry_id) = entry_id else {
+            return self
+                .client
+                .fetch_entry_metadata_with(context, url.as_str(), transfer)
+                .await;
+        };
+        let (resolved, body) = self
+            .client
+            .get_feed_with(context, url.as_str(), transfer)
+            .await?;
+        let xml = String::from_utf8_lossy(&body);
+        if !valid_search_feed(&xml) {
+            return Err(invalid_feed("目录返回了无效的 Atom 搜索结果"));
+        }
+        let mut entries = parse_atom(&xml, &resolved)
+            .0
+            .into_iter()
+            .filter(|entry| entry.entry_id == entry_id);
+        let entry = entries
+            .next()
+            .ok_or_else(|| invalid_feed("目录条目已不存在"))?;
+        if entries.any(|other| other.epub_href != entry.epub_href)
+            || !self
+                .client
+                .candidate_stays_on_source(context, url.as_str(), &entry)
+        {
+            return Err(invalid_feed("目录条目标识不唯一或获取链接越界"));
+        }
+        Ok(entry)
+    }
 }
 
 #[async_trait]
@@ -1549,17 +1740,54 @@ impl SourceCatalogProvider for OpdsCatalogProvider {
         // to the registered endpoint origin inside the client, not to whatever
         // endpoint the caller passed here.
         let source_endpoint = validate_opds_url(endpoint, &context)?;
-        let entry_url = validate_opds_url(external_id, &context)?;
-        if !same_opds_authority(&source_endpoint, &entry_url, &context) {
-            return Err(invalid_feed("目录条目不属于已配置来源"));
+        let (entry, remote_id) = if external_id.starts_with(OPDS_CACHED_ENTRY_PREFIX) {
+            let cached = self
+                .client
+                .cached_entries
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .get(external_id)
+                .cloned()
+                .ok_or_else(|| invalid_feed("搜索候选已过期，请重新搜索"))?;
+            if !context.is_registered_custom_opds()
+                || cached.context != context
+                || cached.created.elapsed() >= std::time::Duration::from_secs(600)
+            {
+                return Err(invalid_feed("搜索候选已失效，请重新搜索"));
+            }
+            let identity = opds_feed_remote_id(source_id, &cached.feed, &cached.entry.entry_id)?;
+            (cached.entry, identity)
+        } else {
+            let entry_url = validate_opds_url(external_id, &context)?;
+            if !same_opds_authority(&source_endpoint, &entry_url, &context) {
+                return Err(invalid_feed("目录条目不属于已配置来源"));
+            }
+            let entry = self
+                .client
+                .fetch_entry_metadata_with(&context, entry_url.as_str(), None)
+                .await?;
+            let identity = if context.is_registered_custom_opds() {
+                opds_remote_id(source_id, external_id)?
+            } else {
+                external_id.to_owned()
+            };
+            (entry, identity)
+        };
+        let epub = entry
+            .epub_href
+            .as_deref()
+            .ok_or_else(|| invalid_feed("该条目没有 EPUB 获取链接"))?;
+        let epub = validate_opds_url(epub, &context)?;
+        if !context.authorizes_url(&epub) {
+            return Err(opds_source_denied());
         }
-        let entry = self
-            .client
-            .fetch_entry_metadata_with(&context, entry_url.as_str(), None)
-            .await?;
 
         Ok(SourceCatalogEntry {
-            external_id: external_id.to_owned(),
+            external_id: if external_id.starts_with(OPDS_CACHED_ENTRY_PREFIX) {
+                entry.entry_id.clone()
+            } else {
+                external_id.to_owned()
+            },
             title: entry.title,
             year: None,
             type_name: Some("图书".to_owned()),
@@ -1571,8 +1799,13 @@ impl SourceCatalogProvider for OpdsCatalogProvider {
             local_file: None,
             media_type: Some(haven_domain::enums::MediaType::Book),
             remote: Some(RemoteContentRef {
-                source_key: source_id.to_owned(),
-                remote_id: external_id.to_owned(),
+                source_key: if context.is_registered_custom_opds() {
+                    CUSTOM_OPDS_SOURCE_KEY
+                } else {
+                    source_id
+                }
+                .to_owned(),
+                remote_id,
                 media_type: haven_domain::enums::MediaType::Book,
                 mime_type: Some(EPUB_MIME.to_owned()),
             }),
@@ -1617,30 +1850,20 @@ impl OpdsCatalogProvider {
         destination: &Path,
         transfer: Option<&RemoteTransferContext<'_>>,
     ) -> Result<RemoteAcquiredFile, AppError> {
-        if source_key != OPDS_SOURCE_GUTENBERG {
-            return Err(AppError::new(
-                "INVALID_ARGUMENT",
-                ErrorKind::Validation,
-                "未知远端书籍来源",
-                false,
-            ));
-        }
         if destination.as_os_str().is_empty() {
             return Err(storage_failure("书籍临时文件路径无效"));
         }
-        let remote_url = validate_builtin_gutenberg_url(remote_id)?;
-        let context = OpdsRequestContext::builtin_gutenberg(source_key);
+        let (context, remote_url, feed_entry) = self.remote_context(source_key, remote_id).await?;
         // 条目页与 EPUB 属于**同一次**受控获取：元数据正文只计网络字节与限速，
         // 随后 EPUB 的产物进度从 0 开始，二者绝不能相加成完成度。
         let entry = self
-            .client
-            .fetch_entry_metadata_with(&context, remote_url.as_str(), transfer)
+            .resolve_remote_entry(&context, &remote_url, feed_entry.as_deref(), transfer)
             .await?;
         let href = entry
             .epub_href
             .as_deref()
             .ok_or_else(|| invalid_feed("该条目没有 EPUB 获取链接"))?;
-        let href = validate_builtin_gutenberg_url(href)?;
+        let href = validate_opds_url(href, &context)?;
         let bytes = self
             .client
             .get_limited_with_host_fallback_with(
@@ -1652,7 +1875,7 @@ impl OpdsCatalogProvider {
             )
             .await?;
         validate_epub_payload(&bytes)?;
-        let size_bytes = write_epub_atomic(destination, &bytes).await?;
+        let size_bytes = write_epub_atomic(destination, bytes).await?;
         Ok(RemoteAcquiredFile {
             size_bytes,
             mime: EPUB_MIME.to_owned(),
@@ -1674,29 +1897,18 @@ impl RemoteSessionPort for OpdsCatalogProvider {
         remote_id: &str,
         range: Option<RemoteByteRange>,
     ) -> Result<RemoteSessionBody, AppError> {
-        if source_key != OPDS_SOURCE_GUTENBERG {
-            return Err(AppError::new(
-                "INVALID_ARGUMENT",
-                ErrorKind::Validation,
-                "未知远端书籍来源",
-                false,
-            ));
-        }
-
         // The persisted remote identity is the Gutenberg OPDS entry page, not
         // a caller-supplied download URL.  Re-validate it before every read,
         // then resolve the EPUB link from the current entry metadata.
-        let entry_url = validate_builtin_gutenberg_url(remote_id)?;
-        let context = OpdsRequestContext::builtin_gutenberg(source_key);
+        let (context, entry_url, feed_entry) = self.remote_context(source_key, remote_id).await?;
         let entry = self
-            .client
-            .fetch_entry_metadata_with(&context, entry_url.as_str(), None)
+            .resolve_remote_entry(&context, &entry_url, feed_entry.as_deref(), None)
             .await?;
         let epub_href = entry
             .epub_href
             .as_deref()
             .ok_or_else(|| invalid_feed("该条目没有 EPUB 在线阅读链接"))?;
-        let epub_url = validate_builtin_gutenberg_url(epub_href)?;
+        let epub_url = validate_opds_url(epub_href, &context)?;
         let bytes = self
             .client
             .get_limited_with_host_fallback(&context, epub_url.as_str(), ONLINE_EPUB_CAP_BYTES)
@@ -1710,6 +1922,7 @@ impl RemoteSessionPort for OpdsCatalogProvider {
 /// Europe PMC/Wikisource Provider 都实现同一个 Application Port；组合根只需
 /// 注入此路由器即可，Worker 不需要知道具体 Infrastructure 类型。
 pub struct RoutingRemoteAcquisitionPort {
+    html_rules: Option<Arc<dyn RemoteAcquisitionPort>>,
     opds: Arc<OpdsCatalogProvider>,
     online: Arc<dyn RemoteAcquisitionPort>,
     /// 用户登记的自托管漫画库（Komga/Kavita）获取端口。未注入时漫画库下载
@@ -1720,6 +1933,7 @@ pub struct RoutingRemoteAcquisitionPort {
 impl RoutingRemoteAcquisitionPort {
     pub fn new(opds: Arc<OpdsCatalogProvider>, online: Arc<dyn RemoteAcquisitionPort>) -> Self {
         Self {
+            html_rules: None,
             opds,
             online,
             comic_library: None,
@@ -1732,6 +1946,10 @@ impl RoutingRemoteAcquisitionPort {
         self.comic_library = Some(provider);
         self
     }
+    pub fn with_html_rules(mut self, provider: Arc<dyn RemoteAcquisitionPort>) -> Self {
+        self.html_rules = Some(provider);
+        self
+    }
 }
 
 #[async_trait]
@@ -1742,7 +1960,19 @@ impl RemoteAcquisitionPort for RoutingRemoteAcquisitionPort {
         remote_id: &str,
         destination: &Path,
     ) -> Result<RemoteAcquiredFile, AppError> {
-        if source_key == OPDS_SOURCE_GUTENBERG {
+        if matches!(
+            source_key,
+            haven_application::services::source_import::HTML_BOOK_SOURCE_KEY
+                | haven_application::services::source_import::HTML_COMIC_SOURCE_KEY
+        ) {
+            return self
+                .html_rules
+                .as_ref()
+                .ok_or_else(opds_source_denied)?
+                .acquire(source_key, remote_id, destination)
+                .await;
+        }
+        if matches!(source_key, OPDS_SOURCE_GUTENBERG | CUSTOM_OPDS_SOURCE_KEY) {
             self.opds.acquire(source_key, remote_id, destination).await
         } else if matches!(
             source_key,
@@ -1773,7 +2003,19 @@ impl RemoteAcquisitionPort for RoutingRemoteAcquisitionPort {
         destination: &Path,
         transfer: &RemoteTransferContext<'_>,
     ) -> Result<RemoteAcquiredFile, AppError> {
-        if source_key == OPDS_SOURCE_GUTENBERG {
+        if matches!(
+            source_key,
+            haven_application::services::source_import::HTML_BOOK_SOURCE_KEY
+                | haven_application::services::source_import::HTML_COMIC_SOURCE_KEY
+        ) {
+            return self
+                .html_rules
+                .as_ref()
+                .ok_or_else(opds_source_denied)?
+                .acquire_controlled(source_key, remote_id, destination, transfer)
+                .await;
+        }
+        if matches!(source_key, OPDS_SOURCE_GUTENBERG | CUSTOM_OPDS_SOURCE_KEY) {
             self.opds
                 .acquire_controlled(source_key, remote_id, destination, transfer)
                 .await
@@ -1805,25 +2047,90 @@ impl RemoteAcquisitionPort for RoutingRemoteAcquisitionPort {
 /// Keeping this router in infrastructure means `SessionService` and the Tauri
 /// protocol only depend on the narrow `RemoteSessionPort` contract.
 pub struct RoutingRemoteSessionPort {
+    html_rules: Option<Arc<dyn RemoteSessionPort>>,
     opds: Arc<OpdsCatalogProvider>,
     online: Arc<dyn RemoteSessionPort>,
 }
 
 impl RoutingRemoteSessionPort {
     pub fn new(opds: Arc<OpdsCatalogProvider>, online: Arc<dyn RemoteSessionPort>) -> Self {
-        Self { opds, online }
+        Self {
+            opds,
+            online,
+            html_rules: None,
+        }
+    }
+    pub fn with_html_rules(mut self, provider: Arc<dyn RemoteSessionPort>) -> Self {
+        self.html_rules = Some(provider);
+        self
     }
 }
 
 #[async_trait]
 impl RemoteSessionPort for RoutingRemoteSessionPort {
+    async fn pin_generation(
+        &self,
+        source_key: &str,
+        remote_id: &str,
+    ) -> Result<Option<String>, AppError> {
+        if matches!(
+            source_key,
+            haven_application::services::source_import::HTML_BOOK_SOURCE_KEY
+                | haven_application::services::source_import::HTML_COMIC_SOURCE_KEY
+        ) {
+            return self
+                .html_rules
+                .as_ref()
+                .ok_or_else(opds_source_denied)?
+                .pin_generation(source_key, remote_id)
+                .await;
+        }
+        if matches!(source_key, OPDS_SOURCE_GUTENBERG | CUSTOM_OPDS_SOURCE_KEY) {
+            self.opds.pin_generation(source_key, remote_id).await
+        } else {
+            self.online.pin_generation(source_key, remote_id).await
+        }
+    }
+    async fn read_pinned(
+        &self,
+        source_key: &str,
+        remote_id: &str,
+        generation: Option<&str>,
+        range: Option<RemoteByteRange>,
+    ) -> Result<RemoteSessionBody, AppError> {
+        if source_key == haven_application::services::source_import::HTML_BOOK_SOURCE_KEY {
+            return self
+                .html_rules
+                .as_ref()
+                .ok_or_else(opds_source_denied)?
+                .read_pinned(source_key, remote_id, generation, range)
+                .await;
+        }
+        if matches!(source_key, OPDS_SOURCE_GUTENBERG | CUSTOM_OPDS_SOURCE_KEY) {
+            self.opds
+                .read_pinned(source_key, remote_id, generation, range)
+                .await
+        } else {
+            self.online
+                .read_pinned(source_key, remote_id, generation, range)
+                .await
+        }
+    }
     async fn read(
         &self,
         source_key: &str,
         remote_id: &str,
         range: Option<RemoteByteRange>,
     ) -> Result<RemoteSessionBody, AppError> {
-        if source_key == OPDS_SOURCE_GUTENBERG {
+        if source_key == haven_application::services::source_import::HTML_BOOK_SOURCE_KEY {
+            return self
+                .html_rules
+                .as_ref()
+                .ok_or_else(opds_source_denied)?
+                .read(source_key, remote_id, range)
+                .await;
+        }
+        if matches!(source_key, OPDS_SOURCE_GUTENBERG | CUSTOM_OPDS_SOURCE_KEY) {
             self.opds.read(source_key, remote_id, range).await
         } else {
             self.online.read(source_key, remote_id, range).await
@@ -1834,6 +2141,7 @@ impl RemoteSessionPort for RoutingRemoteSessionPort {
 /// 路由远端漫画页 Provider：固定来源（MangaDex）与用户登记的漫画库各自处理
 /// 自己的 source_key，`ComicPageService` 只依赖一个窄端口。
 pub struct RoutingRemoteComicPageProvider {
+    html_rules: Option<Arc<dyn haven_application::services::comic::RemoteComicPageProvider>>,
     online: Arc<dyn haven_application::services::comic::RemoteComicPageProvider>,
     comic_library: Arc<dyn haven_application::services::comic::RemoteComicPageProvider>,
 }
@@ -1846,14 +2154,31 @@ impl RoutingRemoteComicPageProvider {
         Self {
             online,
             comic_library,
+            html_rules: None,
         }
+    }
+    pub fn with_html_rules(
+        mut self,
+        provider: Arc<dyn haven_application::services::comic::RemoteComicPageProvider>,
+    ) -> Self {
+        self.html_rules = Some(provider);
+        self
     }
 
     fn owner(
         &self,
         session: &haven_application::services::session::PreparedSession,
-    ) -> &Arc<dyn haven_application::services::comic::RemoteComicPageProvider> {
+    ) -> Result<&Arc<dyn haven_application::services::comic::RemoteComicPageProvider>, AppError>
+    {
         match &session.source {
+            haven_application::services::session::PreparedSessionSource::Remote {
+                source_key,
+                ..
+            } if source_key
+                == haven_application::services::source_import::HTML_COMIC_SOURCE_KEY =>
+            {
+                self.html_rules.as_ref().ok_or_else(opds_source_denied)
+            }
             haven_application::services::session::PreparedSessionSource::Remote {
                 source_key,
                 ..
@@ -1863,9 +2188,9 @@ impl RoutingRemoteComicPageProvider {
                     | haven_application::services::source_import::KAVITA_SOURCE_KEY
             ) =>
             {
-                &self.comic_library
+                Ok(&self.comic_library)
             }
-            _ => &self.online,
+            _ => Ok(&self.online),
         }
     }
 }
@@ -1878,7 +2203,7 @@ impl haven_application::services::comic::RemoteComicPageProvider
         &self,
         session: &haven_application::services::session::PreparedSession,
     ) -> Result<Vec<haven_application::services::comic::PreparedComicPage>, AppError> {
-        self.owner(session).inspect(session).await
+        self.owner(session)?.inspect(session).await
     }
 
     async fn read_page(
@@ -1886,45 +2211,96 @@ impl haven_application::services::comic::RemoteComicPageProvider
         session: &haven_application::services::session::PreparedSession,
         page: &haven_application::services::comic::PreparedComicPage,
     ) -> Result<haven_application::services::comic::ComicPageBody, AppError> {
-        self.owner(session).read_page(session, page).await
+        self.owner(session)?.read_page(session, page).await
     }
 }
 
-async fn write_epub_atomic(destination: &Path, bytes: &[u8]) -> Result<u64, AppError> {
+struct PreparedEpub {
+    temporary: std::path::PathBuf,
+    size: u64,
+    #[cfg(test)]
+    cleaned: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl Drop for PreparedEpub {
+    fn drop(&mut self) {
+        // The synchronous preparation closes its file before this owner can
+        // leave the blocking task, including when its awaiting future is gone.
+        let _ = std::fs::remove_file(&self.temporary);
+        #[cfg(test)]
+        if let Some(cleaned) = self.cleaned.take() {
+            let _ = cleaned.send(());
+        }
+    }
+}
+
+#[cfg(test)]
+struct EpubPreparationBarrier {
+    entered: tokio::sync::oneshot::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+    cleaned: tokio::sync::oneshot::Sender<()>,
+}
+
+async fn write_epub_atomic(destination: &Path, bytes: Vec<u8>) -> Result<u64, AppError> {
+    write_epub_atomic_inner(
+        destination,
+        bytes,
+        #[cfg(test)]
+        None,
+    )
+    .await
+}
+
+async fn write_epub_atomic_inner(
+    destination: &Path,
+    bytes: Vec<u8>,
+    #[cfg(test)] barrier: Option<EpubPreparationBarrier>,
+) -> Result<u64, AppError> {
     let parent = destination
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
         .ok_or_else(|| storage_failure("书籍临时文件路径无效"))?;
-    tokio::fs::create_dir_all(parent)
-        .await
-        .map_err(|_| storage_failure("书籍目录创建失败"))?;
-    let temporary = destination.with_extension("provider-part");
-    // Provider 获取不支持从旧 `.part` 续传；覆盖前一次未完成尝试，避免
-    // Windows rename 因为目标已存在而失败。
-    let _ = tokio::fs::remove_file(&temporary).await;
-    let _ = tokio::fs::remove_file(destination).await;
-    let result = async {
-        let mut file = tokio::fs::File::create(&temporary)
-            .await
+    let parent = parent.to_owned();
+    let prepared = tokio::task::spawn_blocking(move || {
+        use std::io::Write;
+        std::fs::create_dir_all(&parent).map_err(|_| storage_failure("书籍目录创建失败"))?;
+        let temporary = parent.join(format!("{}.provider-part", uuid::Uuid::new_v4()));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
             .map_err(|_| storage_failure("书籍临时文件创建失败"))?;
-        file.write_all(bytes)
-            .await
-            .map_err(|_| storage_failure("书籍写入失败"))?;
-        file.sync_all()
-            .await
-            .map_err(|_| storage_failure("书籍写入失败"))?;
+        let prepared = PreparedEpub {
+            temporary,
+            size: bytes.len() as u64,
+            #[cfg(test)]
+            cleaned: None,
+        };
+        let written = file.write_all(&bytes).and_then(|_| file.sync_all());
         drop(file);
-        tokio::fs::rename(&temporary, destination)
-            .await
-            .map_err(|_| storage_failure("书籍保存失败"))?;
-        Ok(bytes.len() as u64)
+        written.map_err(|_| storage_failure("书籍写入失败"))?;
+        #[cfg(test)]
+        let prepared = if let Some(barrier) = barrier {
+            let mut prepared = prepared;
+            prepared.cleaned = Some(barrier.cleaned);
+            let _ = barrier.entered.send(());
+            let _ = barrier.release.recv();
+            prepared
+        } else {
+            prepared
+        };
+        Ok::<_, AppError>(prepared)
+    })
+    .await
+    .map_err(|_| storage_failure("书籍写入中断"))??;
+    // No await may separate preparation from publication: cancellation can
+    // either discard the prepared owner or observe the completed rename.
+    if destination.exists() {
+        std::fs::remove_file(destination).map_err(|_| storage_failure("书籍保存失败"))?;
     }
-    .await;
-    if result.is_err() {
-        let _ = tokio::fs::remove_file(&temporary).await;
-        let _ = tokio::fs::remove_file(destination).await;
-    }
-    result
+    std::fs::rename(&prepared.temporary, destination)
+        .map_err(|_| storage_failure("书籍保存失败"))?;
+    Ok(prepared.size)
 }
 
 // ---------- 搜索参与者 ----------
@@ -2109,6 +2485,14 @@ fn opds_card(
     poster_uri: Option<String>,
 ) -> haven_application::wire::WorkCardDto {
     haven_application::wire::WorkCardDto {
+        authors: entry.author.as_ref().map(|author| vec![author.clone()]),
+        source_importable: Some(
+            (dispatched_id == OPDS_SOURCE_GUTENBERG
+                || SourceRegistryService::custom_kind_from_source_id(dispatched_id)
+                    == Some(CustomSourceKind::Opds))
+                && (entry.identity_is_http_url()
+                    || entry.entry_id.starts_with(OPDS_CACHED_ENTRY_PREFIX)),
+        ),
         work_id: format!(
             "{}{}\u{1}{}",
             haven_application::services::OPDS_CANDIDATE_PREFIX,
@@ -2117,6 +2501,7 @@ fn opds_card(
         ),
         title: entry.title,
         original_title: entry.author,
+        alternate_titles: None,
         description: None,
         categories: vec![haven_application::wire::ContentCategory::Book],
         available_media_types: vec![haven_application::wire::MediaTypeDto::Book],
@@ -2128,6 +2513,7 @@ fn opds_card(
         favorite: false,
         progress: None,
         primary_action: None,
+        source_reference: None,
         external_ids: Vec::new(),
     }
 }
@@ -2135,6 +2521,7 @@ fn opds_card(
 /// 多来源目录路由器：按 sourceId 把 detail/search 分派给对应 Provider，
 /// 让既有 SourceImportService 保持单一 catalog 注入不变。
 pub struct RoutingSourceCatalogProvider {
+    cms_fallback: Arc<dyn SourceCatalogProvider>,
     routes: std::collections::HashMap<String, Arc<dyn SourceCatalogProvider>>,
     /// 自定义源 detail 兜底（与内置 OPDS 同一 provider）。
     opds_fallback: Option<Arc<dyn SourceCatalogProvider>>,
@@ -2148,14 +2535,22 @@ impl RoutingSourceCatalogProvider {
     ) -> Self {
         let mut routes: std::collections::HashMap<String, Arc<dyn SourceCatalogProvider>> =
             std::collections::HashMap::new();
-        routes.insert(CMS10_SOURCE_ID.to_owned(), cms10);
+        routes.insert(CMS10_SOURCE_ID.to_owned(), cms10.clone());
+        for (source_id, _) in haven_application::services::source_registry::BUILTIN_VIDEO_ENDPOINTS
+        {
+            routes.insert(source_id.to_owned(), cms10.clone());
+        }
         for id in OPDS_SOURCE_IDS {
             routes.insert(id.to_owned(), opds.clone());
         }
-        for id in ["mangadex", "arxiv", "europepmc", "wikisource"] {
+        for id in ["guwendao", "archive", "arxiv", "europepmc", "wikisource"]
+            .into_iter()
+            .chain(haven_application::services::source_import::PUBLIC_COMIC_SOURCE_KEYS)
+        {
             routes.insert(id.to_owned(), online.clone());
         }
         Self {
+            cms_fallback: cms10,
             routes,
             opds_fallback: Some(opds),
         }
@@ -2167,6 +2562,16 @@ impl RoutingSourceCatalogProvider {
     }
 
     fn route(&self, source_id: &str) -> Result<Arc<dyn SourceCatalogProvider>, AppError> {
+        if source_id
+            .starts_with(haven_application::services::source_registry::CUSTOM_CMS10_SOURCE_PREFIX)
+        {
+            return Ok(self.cms_fallback.clone());
+        }
+        if source_id
+            .starts_with(haven_application::services::source_registry::CUSTOM_M3U_SOURCE_PREFIX)
+        {
+            return Err(invalid_feed("播放列表不使用目录路由"));
+        }
         if let Some(provider) = self.routes.get(source_id) {
             return Ok(provider.clone());
         }
@@ -2229,6 +2634,17 @@ impl RoutingSourceCatalogProvider {
 
 #[async_trait]
 impl SourceCatalogProvider for RoutingSourceCatalogProvider {
+    async fn assess(
+        &self,
+        source_id: &str,
+        endpoint: &str,
+        external_id: &str,
+    ) -> Result<haven_application::services::source_assessment::SourceContentAssessment, AppError>
+    {
+        self.route(source_id)?
+            .assess(source_id, endpoint, external_id)
+            .await
+    }
     async fn detail(
         &self,
         source_id: &str,
@@ -2266,6 +2682,20 @@ impl SourceCatalogProvider for RoutingSourceCatalogProvider {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn search_card_projects_only_declared_atom_author() {
+        let (entries, _) = super::parse_atom(
+            r#"<feed xmlns="http://www.w3.org/2005/Atom"><entry><id>urn:book:1</id><title>Book</title><author><name>Actual Author</name></author></entry><entry><id>urn:book:2</id><title>Anonymous Book</title><contributor><name>Editor Only</name></contributor></entry></feed>"#,
+            "https://catalog.example.invalid/",
+        );
+        let mut entries = entries.into_iter();
+        let card = super::opds_card(super::OPDS_SOURCE_GUTENBERG, entries.next().unwrap(), None);
+        assert_eq!(card.authors, Some(vec!["Actual Author".to_owned()]));
+        let anonymous =
+            super::opds_card(super::OPDS_SOURCE_GUTENBERG, entries.next().unwrap(), None);
+        assert_eq!(anonymous.authors, None);
+    }
+
     use super::fixture::{
         ArtworkOutcome, FixtureResponse, FixtureServer, RecordingImageProxy,
         closed_loopback_origin, counting_resolver, opds_entry_with_poster, provider_endpoint,
@@ -2638,9 +3068,44 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let destination = directory.path().join("task.part");
         let bytes = b"PK\x03\x04test";
-        write_epub_atomic(&destination, bytes).await.unwrap();
+        write_epub_atomic(&destination, bytes.to_vec())
+            .await
+            .unwrap();
         assert_eq!(tokio::fs::read(&destination).await.unwrap(), bytes);
-        assert!(!destination.with_extension("provider-part").exists());
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn cancelled_epub_preparation_cleans_closed_file_without_publishing() {
+        let directory = tempfile::tempdir().unwrap();
+        let destination = directory.path().join("cancelled.part");
+        let (entered, entered_rx) = tokio::sync::oneshot::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        let (cleaned, cleaned_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn({
+            let destination = destination.clone();
+            async move {
+                write_epub_atomic_inner(
+                    &destination,
+                    b"PK\x03\x04test".to_vec(),
+                    Some(EpubPreparationBarrier {
+                        entered,
+                        release: release_rx,
+                        cleaned,
+                    }),
+                )
+                .await
+            }
+        });
+        entered_rx.await.unwrap();
+        assert!(!destination.exists());
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        release.send(()).unwrap();
+        cleaned_rx.await.unwrap();
+        assert!(!destination.exists());
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
     }
 
     #[test]
@@ -2984,6 +3449,13 @@ mod tests {
             opds_entry_with_poster("https://catalog.example.invalid/books/9.opds", Some(pic)),
             poster,
         );
+        assert_eq!(card.source_importable, Some(true));
+        let builtin = opds_card(
+            haven_application::services::source_import::OPDS_GUTENBERG_SOURCE_ID,
+            opds_entry_with_poster("https://catalog.example.invalid/books/9.opds", None),
+            None,
+        );
+        assert_eq!(builtin.source_importable, Some(true));
         assert_eq!(
             card.poster_uri.as_deref(),
             Some("haven://artwork/artwork-1")

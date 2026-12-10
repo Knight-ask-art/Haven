@@ -102,9 +102,25 @@ pub struct PrimaryActionDto {
 #[serde(rename_all = "camelCase")]
 #[ts(export, rename_all = "camelCase")]
 pub struct WorkCardDto {
+    /// Explicit provider authors; absent when unknown, never inferred from title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub authors: Option<Vec<String>>,
+    /// Search adapter has a real import path. This is not a playback/readability
+    /// guarantee; detail validation still runs at import. Absent outside source search.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub source_importable: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub source_reference: Option<SourceReferenceDto>,
     pub work_id: String,
     pub title: String,
     pub original_title: Option<String>,
+    /// 来源明确提供的其他标题；仅用于标题检索，不从简介推断别名。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub alternate_titles: Option<Vec<String>>,
     pub description: Option<String>,
     pub categories: Vec<ContentCategory>,
     pub available_media_types: Vec<MediaTypeDto>,
@@ -784,6 +800,11 @@ pub enum SessionEngineDto {
 #[serde(rename_all = "camelCase")]
 #[ts(export, rename_all = "camelCase")]
 pub struct SessionOpenRequest {
+    /// Explicit choice from this MediaItem's server-projected resource pool.
+    /// Omitted clients retain the existing default selection policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub resource_id: Option<String>,
     pub media_item_id: String,
     pub engine: SessionEngineDto,
 }
@@ -822,6 +843,10 @@ pub struct SubtitleTrackDto {
 #[serde(rename_all = "camelCase")]
 #[ts(export, rename_all = "camelCase")]
 pub struct SessionOpenResultDto {
+    /// Actual resource selected by the server, never inferred by the UI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub resource_id: Option<String>,
     #[ts(type = "1")]
     pub schema_version: u32,
     pub session_id: String,
@@ -1110,6 +1135,8 @@ pub struct HistoryEntryDto {
 #[ts(export, rename_all = "camelCase")]
 pub struct HistoryListRequest {
     pub limit: Option<u32>,
+    #[ts(optional)]
+    pub offset: Option<u32>,
 }
 
 /// 搜索历史条目（V02-SETTINGS-PRIVACY-DATA-007）。
@@ -1176,6 +1203,10 @@ pub struct MarkerListRequest {
 #[ts(export, rename_all = "camelCase")]
 pub struct MarkerListAllRequest {
     pub limit: Option<u32>,
+    #[ts(optional)]
+    pub offset: Option<u32>,
+    #[ts(optional)]
+    pub marker_type: Option<MarkerTypeDto>,
 }
 
 /// `marker_delete` 请求（契约 §23.2）：软删除（墓碑语义）。
@@ -1427,9 +1458,12 @@ mod tests {
     #[test]
     fn wire_fields_serialize_camel_case() {
         let card = WorkCardDto {
+            authors: None,
+            source_importable: None,
             work_id: "w-1".into(),
             title: "三体".into(),
             original_title: None,
+            alternate_titles: None,
             description: None,
             categories: vec![ContentCategory::Book],
             available_media_types: vec![MediaTypeDto::Book],
@@ -1441,6 +1475,7 @@ mod tests {
             favorite: false,
             progress: None,
             primary_action: None,
+            source_reference: None,
             external_ids: Vec::new(),
         };
         let json = serde_json::to_string(&card).unwrap();
@@ -1540,6 +1575,7 @@ mod tests {
                 chapter_count: 1,
             }],
             chapters: vec![ComicWorkChapterDto {
+                probe_action: None,
                 media_item_id: "media-1".into(),
                 edition_id: "edition-1".into(),
                 subject_id: None,
@@ -2100,6 +2136,9 @@ pub struct ComicChapterSourceSummaryDto {
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 #[ts(export, rename_all = "camelCase")]
 pub struct ComicWorkChapterDto {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub probe_action: Option<super::source_rule::ComicChapterProbeActionDto>,
     pub media_item_id: String,
     pub edition_id: String,
     pub subject_id: Option<String>,
@@ -2445,6 +2484,9 @@ pub struct EditionAvailabilityDto {
 #[serde(rename_all = "camelCase")]
 #[ts(export, rename_all = "camelCase")]
 pub struct EditionSummaryDto {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub source_reference: Option<SourceReferenceDto>,
     pub edition_id: String,
     pub work_id: String,
     pub title: String,
@@ -2458,6 +2500,15 @@ pub struct EditionSummaryDto {
     pub progress: Option<ProgressSummaryDto>,
     pub primary_action: Option<PrimaryActionDto>,
     pub download: Option<String>,
+}
+
+/// Registered source identity only; no endpoint, resource path or credential.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct SourceReferenceDto {
+    pub source_id: String,
+    pub external_id: String,
 }
 
 /// Edition 详情页的真实消费单元投影。内部路径、Resource 和数据库 Row 不进入 Wire。
@@ -2619,6 +2670,9 @@ pub struct DownloadTaskDto {
     pub source_resource_id: String,
     pub target_storage_id: String,
     pub offline_resource_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = r#""available" | "missing" | "unavailable""#)]
+    pub offline_file_state: Option<String>,
     pub title: String,
     pub media_type: MediaTypeDto,
     pub category: ContentCategory,
@@ -2843,6 +2897,10 @@ pub enum SourceHealthDto {
 #[serde(rename_all = "camelCase")]
 #[ts(export, rename_all = "camelCase")]
 pub struct SourceDescriptorDto {
+    /// Backend-owned custom protocol/input state; no endpoint or credential material.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub configuration: Option<SourceConfigurationDto>,
     /// 稳定来源 ID（内置静态目录定义，前端不得自造）。
     pub source_id: String,
     /// 安全显示名。
@@ -2928,6 +2986,8 @@ pub struct SourceEndpointSetResult {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub enum SourceAddKindDto {
+    Cms10,
+    M3u,
     /// 自定义 OPDS 书库（图书；搜索 + 受控 EPUB 正文）。
     #[default]
     Opds,
@@ -2954,7 +3014,10 @@ pub struct SourceAddRequest {
     pub endpoint: String,
     /// 来源种类；缺省为 `opds`，与新增该字段之前的请求保持向后兼容。
     #[serde(default)]
-    #[ts(optional, type = "\"opds\" | \"feed\" | \"komga\" | \"kavita\"")]
+    #[ts(
+        optional,
+        type = "\"opds\" | \"feed\" | \"komga\" | \"kavita\" | \"cms10\" | \"m3u\""
+    )]
     pub kind: SourceAddKindDto,
 }
 
@@ -2978,6 +3041,38 @@ pub struct SourceAddResult {
     #[ts(type = "1")]
     pub schema_version: u32,
     pub source_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct SourceConfigurationDto {
+    #[ts(
+        type = "\"opds\" | \"feed\" | \"komga\" | \"kavita\" | \"tvbox\" | \"cms10\" | \"m3u\" | \"ruleBook\" | \"ruleComic\""
+    )]
+    pub protocol: String,
+    #[ts(type = "\"url\" | \"localFile\" | \"tvboxSite\" | \"ruleFile\"")]
+    pub input_kind: String,
+    pub config_ready: bool,
+    pub credential_supported: bool,
+    pub revision: Option<String>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct SourceM3uImportRequest {
+    pub display_name: String,
+    pub source_id: Option<String>,
+    pub expected_revision: Option<String>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct SourceM3uImportResult {
+    #[ts(type = "1")]
+    pub schema_version: u32,
+    pub source_id: String,
+    pub channel_count: u32,
 }
 
 /// `source_update`：修改自定义源显示名与/或端点。null = 不变。
@@ -3077,6 +3172,66 @@ pub struct SourceWorkImportRequest {
     #[serde(default)]
     #[ts(optional)]
     pub target_work_id: Option<String>,
+}
+
+/// Read-only inspection addresses the authoritative search-operation cache.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export, rename_all = "camelCase")]
+pub struct SourceCandidateAssessRequest {
+    pub operation_id: String,
+    pub index: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, rename_all = "snake_case")]
+pub enum SourceCandidateStageDto {
+    DetailReady,
+    CatalogReady,
+    SampleFetched,
+    Unavailable,
+    Unsupported,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct SourceStageHealthDto {
+    pub health: SourceHealthDto,
+    #[ts(type = "number")]
+    pub checked_at_ms: i64,
+    #[ts(type = "number")]
+    pub latency_ms: u64,
+    pub success_rate: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct SourceContentQualityDto {
+    pub detail: Option<SourceStageHealthDto>,
+    pub sample: Option<SourceStageHealthDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export, rename_all = "camelCase")]
+pub struct SourceCandidateAssessmentDto {
+    #[ts(type = "1")]
+    pub schema_version: u32,
+    pub operation_id: String,
+    pub index: u32,
+    pub source_id: String,
+    pub stage: SourceCandidateStageDto,
+    pub item_count: Option<u32>,
+    #[ts(type = "number")]
+    pub checked_at_ms: i64,
+    #[ts(type = "number")]
+    pub latency_ms: u64,
+    pub reason_code: Option<String>,
+    pub retryable: bool,
+    pub quality: SourceContentQualityDto,
 }
 
 /// `source_work_import` 结果：入库后的真实身份（可路由播放）。
@@ -3380,12 +3535,18 @@ pub struct TrendingItemDto {
     pub status_badge: Option<String>,
 }
 
-/// 热榜看板投影（4 榜：动漫/国产剧/综艺/英美剧）。
+fn default_trending_category() -> ContentCategory {
+    ContentCategory::Video
+}
+
+/// 热榜看板投影；旧缓存未登记分类时仅兼容既有影视榜。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, rename_all = "camelCase")]
 pub struct TrendingBoardDto {
     pub board_id: String,
+    #[serde(default = "default_trending_category")]
+    pub category: ContentCategory,
     pub title: String,
     pub subtitle: String,
     pub items: Vec<TrendingItemDto>,
@@ -5436,6 +5597,18 @@ pub enum AgentTraceEventKindDto {
 #[ts(export, rename_all = "camelCase")]
 pub struct AgentTraceGetRequest {
     pub session_id: String,
+    /// Absent preserves legacy auto lookup; workbench never falls back to external.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub scope: Option<AgentTraceScopeDto>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum AgentTraceScopeDto {
+    Workbench,
+    External,
 }
 
 /// 脱敏轨迹事件。context 只保留可重新核对的 id/hash。
@@ -5464,6 +5637,171 @@ pub struct AgentTraceGetResultDto {
     pub schema_version: u32,
     pub session_id: String,
     pub events: Vec<AgentTraceEventDto>,
+}
+
+// ---------- AI 工作台会话历史（UX-03） ----------
+//
+// 这一组类型只承载**展示状态**：标题、正文、轮次归属、时间与提案关联 id。
+// 它们没有 digest、审批令牌、设置值、endpoint 或凭据字段，因此从快照恢复
+// 永远不可能成为批准权威；批准一律回读 setting_proposals。
+
+/// 会话消息角色（闭合两态）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, rename_all = "snake_case")]
+pub enum AiConversationRoleDto {
+    User,
+    Assistant,
+}
+
+/// 会话消息状态（闭合两态）。
+///
+/// 生成中的轮次**不**作为一条 `running` 消息出现：它由
+/// `AiConversationDto.pendingRequestId` 表达，读取端投影成「已中断，可重试」。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, rename_all = "snake_case")]
+pub enum AiConversationMessageStatusDto {
+    /// 正常定稿的消息。
+    Complete,
+    /// 失败反馈（例如提案生成失败）；重试会另起一轮，不改写这条历史。
+    Failed,
+}
+
+/// 一条已定稿的会话消息。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct AiConversationMessageDto {
+    pub message_id: String,
+    pub request_id: String,
+    #[ts(type = "number")]
+    pub turn: u32,
+    #[ts(type = "number")]
+    pub sequence: u32,
+    pub role: AiConversationRoleDto,
+    pub text: String,
+    pub status: AiConversationMessageStatusDto,
+    /// 这条消息引用过的提案 id（只用于展示关联卡片）。
+    /// 它不是批准依据：批准必须回读该提案的 canonical digest。
+    pub proposal_id: Option<String>,
+    /// 正文是否在落库前被脱敏（命中凭据赋值 / bearer / endpoint / 绝对路径）。
+    pub redacted: bool,
+    pub created_at: String,
+}
+
+/// 一条完整会话。`revision` 是 CAS 版本，保存时必须原样回传。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct AiConversationDto {
+    #[ts(type = "1")]
+    pub schema_version: u32,
+    pub conversation_id: String,
+    pub title: String,
+    #[ts(type = "number")]
+    pub revision: i64,
+    /// 尚未落库助手回复的那一轮；非 null 表示该轮在进程退出后应显示为已中断。
+    pub pending_request_id: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub messages: Vec<AiConversationMessageDto>,
+}
+
+/// 会话列表条目：只有摘要，不含正文。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct AiConversationSummaryDto {
+    pub conversation_id: String,
+    pub title: String,
+    #[ts(type = "number")]
+    pub revision: i64,
+    #[ts(type = "number")]
+    pub message_count: u32,
+    /// 最后一条消息的截断预览；空会话为 null。
+    pub last_message_preview: Option<String>,
+    pub updated_at: String,
+}
+
+/// `ai_conversation_list` 响应。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct AiConversationListResultDto {
+    #[ts(type = "1")]
+    pub schema_version: u32,
+    pub conversations: Vec<AiConversationSummaryDto>,
+}
+
+/// `ai_conversation_get` 请求。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct AiConversationGetRequest {
+    pub conversation_id: String,
+}
+
+/// 写入侧的一条消息。
+///
+/// 只有用户原话与已经定稿的助手回复会走这里；`status` 决定它是正常消息还是
+/// 失败反馈。它没有 digest、令牌或设置值字段。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct AiConversationMessageInputDto {
+    pub request_id: String,
+    pub role: AiConversationRoleDto,
+    pub text: String,
+    pub status: AiConversationMessageStatusDto,
+    pub proposal_id: Option<String>,
+}
+
+/// `ai_conversation_save` 请求：整条会话 + CAS 期望版本。
+///
+/// `expectedRevision` 为 null 表示"这是新会话，只在 id 不存在时创建"。
+/// 版本对不上时后端零写入并返回 `REVISION_CONFLICT`，不会覆盖更新的编辑。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct AiConversationSaveRequest {
+    pub conversation_id: String,
+    pub title: String,
+    #[ts(type = "number | null")]
+    pub expected_revision: Option<i64>,
+    /// 尚未落库助手回复的那一轮；null 表示没有在途轮次。
+    pub pending_request_id: Option<String>,
+    pub messages: Vec<AiConversationMessageInputDto>,
+}
+
+/// `ai_conversation_save` 响应：持久化后的整条会话（revision 已 +1）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct AiConversationSaveResultDto {
+    #[ts(type = "1")]
+    pub schema_version: u32,
+    pub conversation: AiConversationDto,
+}
+
+/// `ai_conversation_delete` 请求。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct AiConversationDeleteRequest {
+    pub conversation_id: String,
+}
+
+/// `ai_conversation_delete` / `ai_conversation_clear` 结果。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct AiConversationMutationResultDto {
+    #[ts(type = "1")]
+    pub schema_version: u32,
+    /// 真正被删除的会话条数（未知 id 与重复删除都是 0，幂等）。
+    #[ts(type = "number")]
+    pub removed: u64,
 }
 
 impl AiProviderModelDto {
@@ -5576,6 +5914,13 @@ pub struct TvboxConfigPreviewDto {
 pub struct TvboxConfigSaveRequest {
     pub display_name: String,
     pub url: String,
+    /// Refresh uses the existing backend-owned URL, with a generation guard.
+    #[serde(default)]
+    #[ts(optional)]
+    pub source_id: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub expected_revision: Option<String>,
 }
 
 impl std::fmt::Debug for TvboxConfigSaveRequest {
@@ -5598,4 +5943,32 @@ pub struct TvboxConfigSaveResult {
     /// 由来源注册表生成的稳定 `custom_tvbox_` 前缀 sourceId。
     pub source_id: String,
     pub preview: TvboxConfigPreviewDto,
+    pub child_source_ids: Vec<String>,
+    pub sites: Vec<TvboxSiteImportRowDto>,
+    /// A diagnostic cache failure never rolls back an already published group.
+    pub cache_saved: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct TvboxSiteImportRowDto {
+    pub row: u32,
+    pub source_id: Option<String>,
+    pub status: TvboxSiteImportStatusDto,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, rename_all = "snake_case")]
+pub enum TvboxSiteImportStatusDto {
+    Identified,
+    ExecutableUnsupported,
+    UnknownProtocol,
+    RequestOptionsUnsupported,
+    SearchDisabled,
+    InvalidEndpoint,
+    InvalidIdentity,
+    ProtocolUnavailable,
+    BudgetExhausted,
 }

@@ -19,6 +19,8 @@ const gateway = vi.hoisted(() => ({
   folderBinding: vi.fn(),
   removeFolder: vi.fn(),
   disconnect: vi.fn(),
+  oauthClientState: vi.fn(),
+  importOAuthClient: vi.fn(),
 }))
 
 // 本页的云盘数据只从 Gateway 进来；本地位置 Hook 与本次回归无关，
@@ -73,6 +75,7 @@ function deferred<T>() {
 
 beforeEach(() => {
   for (const method of Object.values(gateway)) method.mockReset()
+  gateway.oauthClientState.mockResolvedValue({ configured: false, source: "none", clientId: null, changeAllowed: true, blockedReason: null, errorCode: null })
   local.value.locations = []
   local.value.reload.mockClear()
   local.value.addDirectory.mockClear()

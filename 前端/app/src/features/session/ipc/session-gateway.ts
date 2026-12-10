@@ -103,6 +103,8 @@ function isSessionResult(value: unknown, request: SessionOpenRequest): value is 
     typeof result.workId === "string" && result.workId.length > 0 &&
     typeof result.editionId === "string" && result.editionId.length > 0 &&
     result.mediaItemId === request.mediaItemId &&
+    (result.resourceId === undefined || (typeof result.resourceId === "string" && result.resourceId.length > 0)) &&
+    (request.resourceId === undefined || result.resourceId === request.resourceId) &&
     result.engine === request.engine &&
     streamKindIsValid &&
     subtitleTracksIsValid &&
@@ -116,6 +118,7 @@ function isRequest(value: unknown): value is SessionOpenRequest {
   return (
     typeof request.mediaItemId === "string" &&
     request.mediaItemId.trim().length > 0 &&
+    (request.resourceId === undefined || (typeof request.resourceId === "string" && request.resourceId.trim().length > 0)) &&
     typeof request.engine === "string" &&
     SESSION_ENGINES.includes(request.engine as SessionEngineDto)
   )

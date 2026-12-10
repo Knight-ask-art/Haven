@@ -382,126 +382,143 @@ impl AiProviderProfileService {
             AgentEventKind::RequestStarted,
         )
         .await;
-        let profile = self.load(&request.profile_id).await?;
-        if !profile.enabled() {
-            return Err(recommendation_disabled());
-        }
-        // 与 `models_catalog` 同一条机密性前置检查：这一次出站的不只是 API Key，
-        // 还有用户的建议原文与启用技能的原生投影，远程明文连接一律不允许。
-        profile.require_secure_endpoint()?;
-        let target = credential_target(profile.profile_id())?;
-        let Some(secret) = self.credentials.get(&target).await? else {
-            return Err(recommendation_no_credential());
-        };
-        let Some(selected_model_id) = profile.selected_model_id() else {
-            return Err(recommendation_no_selected_model());
-        };
-        let models = self
-            .catalog
-            .list_models(profile.kind(), profile.endpoint(), &secret)
-            .await?;
-        let Some(model) = models.iter().find(|model| {
-            // Standard OpenAI catalogs often omit capability declarations. An
-            // explicit selection may attempt the bounded request without changing
-            // Unknown into Supported. An explicit denial still fails closed.
-            model.model_id == selected_model_id && model.chat != AiModelCapability::Unsupported
-        }) else {
-            return Err(recommendation_model_unavailable());
-        };
+        let trace_context_id = request.context_id.clone();
+        let trace_context_hash = request.context_hash.clone();
+        let result = async {
+            let profile = self.load(&request.profile_id).await?;
+            if !profile.enabled() {
+                return Err(recommendation_disabled());
+            }
+            // 与 `models_catalog` 同一条机密性前置检查：这一次出站的不只是 API Key，
+            // 还有用户的建议原文与启用技能的原生投影，远程明文连接一律不允许。
+            profile.require_secure_endpoint()?;
+            let target = credential_target(profile.profile_id())?;
+            let Some(secret) = self.credentials.get(&target).await? else {
+                return Err(recommendation_no_credential());
+            };
+            let Some(selected_model_id) = profile.selected_model_id() else {
+                return Err(recommendation_no_selected_model());
+            };
+            let models = self
+                .catalog
+                .list_models(profile.kind(), profile.endpoint(), &secret)
+                .await?;
+            let Some(model) = models.iter().find(|model| {
+                // Standard OpenAI catalogs often omit capability declarations. An
+                // explicit selection may attempt the bounded request without changing
+                // Unknown into Supported. An explicit denial still fails closed.
+                model.model_id == selected_model_id && model.chat != AiModelCapability::Unsupported
+            }) else {
+                return Err(recommendation_model_unavailable());
+            };
 
-        let agent_settings = self
-            .agent_settings
-            .clone()
-            .ok_or_else(recommendation_unavailable)?;
-        let context = agent_settings.context().await?;
-        if context.context_id().to_string() != request.context_id
-            || context.context_hash() != request.context_hash
-            || context.revision() != request.base_revision.as_deref()
-        {
-            return Err(recommendation_context_stale());
-        }
-        record_best_effort(
-            self.trace.as_ref(),
-            session_id,
-            request_id,
-            &request.context_id,
-            &request.context_hash,
-            AgentEventKind::ContextLoaded,
-        )
-        .await;
-
-        // 技能上下文在**调用前**解析：读取权威启用状态，丢弃未启用 / 已 stale 的记录。
-        // 解析失败即整次请求失败——悄悄降级成"这次不带技能"会让用户以为启用的技能
-        // 生效了，而实际没有。
-        let skills = match self.agent_skills.as_ref() {
-            Some(agent_skills) => agent_skills.active_skills().await?,
-            None => Vec::new(),
-        };
-        record_best_effort(
-            self.trace.as_ref(),
-            session_id,
-            request_id,
-            &request.context_id,
-            &request.context_hash,
-            AgentEventKind::ProviderRequest,
-        )
-        .await;
-        let recommendation = self
-            .recommender
-            .recommend_settings(
-                profile.kind(),
-                profile.endpoint(),
-                &secret,
-                &AiSettingsRecommendationInput {
-                    model_id: model.model_id.clone(),
-                    user_intent,
-                    reading: context.snapshot().reading().clone(),
-                    skills,
-                },
-            )
-            .await?;
-        record_best_effort(
-            self.trace.as_ref(),
-            session_id,
-            request_id,
-            &request.context_id,
-            &request.context_hash,
-            AgentEventKind::ProviderResponse,
-        )
-        .await;
-        let patch: PreferenceReadingPatchDto = recommendation.patch().clone().into();
-        record_best_effort(
-            self.trace.as_ref(),
-            session_id,
-            request_id,
-            &request.context_id,
-            &request.context_hash,
-            AgentEventKind::StructuredOutputValidated,
-        )
-        .await;
-        let proposal = agent_settings
-            .create_proposal(
+            let agent_settings = self
+                .agent_settings
+                .clone()
+                .ok_or_else(recommendation_unavailable)?;
+            let context = agent_settings.context().await?;
+            if context.context_id().to_string() != request.context_id
+                || context.context_hash() != request.context_hash
+                || context.revision() != request.base_revision.as_deref()
+            {
+                return Err(recommendation_context_stale());
+            }
+            record_best_effort(
+                self.trace.as_ref(),
                 session_id,
                 request_id,
-                &AgentSettingsProposalCreateRequest {
-                    session_id: request.session_id,
-                    request_id: request.request_id,
-                    context_id: request.context_id,
-                    context_hash: request.context_hash,
-                    base_revision: request.base_revision,
-                    patch: patch.clone(),
-                },
+                &request.context_id,
+                &request.context_hash,
+                AgentEventKind::ContextLoaded,
             )
-            .await?;
+            .await;
 
-        Ok(AiSettingsRecommendationResult {
-            schema_version: 1,
-            profile_id: profile.profile_id().to_owned(),
-            model_id: model.model_id.clone(),
-            explanation: recommendation.explanation().map(str::to_owned),
-            recommended_patch: patch,
-            proposal,
-        })
+            // 技能上下文在**调用前**解析：读取权威启用状态，丢弃未启用 / 已 stale 的记录。
+            // 解析失败即整次请求失败——悄悄降级成"这次不带技能"会让用户以为启用的技能
+            // 生效了，而实际没有。
+            let skills = match self.agent_skills.as_ref() {
+                Some(agent_skills) => agent_skills.active_skills().await?,
+                None => Vec::new(),
+            };
+            record_best_effort(
+                self.trace.as_ref(),
+                session_id,
+                request_id,
+                &request.context_id,
+                &request.context_hash,
+                AgentEventKind::ProviderRequest,
+            )
+            .await;
+            let recommendation = self
+                .recommender
+                .recommend_settings(
+                    profile.kind(),
+                    profile.endpoint(),
+                    &secret,
+                    &AiSettingsRecommendationInput {
+                        model_id: model.model_id.clone(),
+                        user_intent,
+                        reading: context.snapshot().reading().clone(),
+                        skills,
+                    },
+                )
+                .await?;
+            record_best_effort(
+                self.trace.as_ref(),
+                session_id,
+                request_id,
+                &request.context_id,
+                &request.context_hash,
+                AgentEventKind::ProviderResponse,
+            )
+            .await;
+            let patch: PreferenceReadingPatchDto = recommendation.patch().clone().into();
+            record_best_effort(
+                self.trace.as_ref(),
+                session_id,
+                request_id,
+                &request.context_id,
+                &request.context_hash,
+                AgentEventKind::StructuredOutputValidated,
+            )
+            .await;
+            let proposal = agent_settings
+                .create_proposal(
+                    session_id,
+                    request_id,
+                    &AgentSettingsProposalCreateRequest {
+                        session_id: request.session_id,
+                        request_id: request.request_id,
+                        context_id: request.context_id,
+                        context_hash: request.context_hash,
+                        base_revision: request.base_revision,
+                        patch: patch.clone(),
+                    },
+                )
+                .await?;
+
+            Ok(AiSettingsRecommendationResult {
+                schema_version: 1,
+                profile_id: profile.profile_id().to_owned(),
+                model_id: model.model_id.clone(),
+                explanation: recommendation.explanation().map(str::to_owned),
+                recommended_patch: patch,
+                proposal,
+            })
+        }
+        .await;
+        if result.is_err() {
+            record_best_effort(
+                self.trace.as_ref(),
+                session_id,
+                request_id,
+                &trace_context_id,
+                &trace_context_hash,
+                AgentEventKind::Failed,
+            )
+            .await;
+        }
+        result
     }
 
     async fn load(&self, profile_id: &str) -> Result<AiProviderProfile, AppError> {
@@ -1981,6 +1998,8 @@ mod tests {
         ];
 
         for (profile_id, enabled, selected_model_id, expected_code) in cases {
+            let trace = Arc::new(crate::services::agent_trace::InMemoryAgentTraceCollector::new());
+            let trace_session = AgentSessionId::new();
             let fixture = fixture();
             fixture
                 .service
@@ -2014,12 +2033,13 @@ mod tests {
                 fixture.catalog.clone(),
             )
             .with_settings_recommendation(recommender.clone())
-            .with_agent_settings(agent_settings);
+            .with_agent_settings(agent_settings)
+            .with_trace(trace.clone());
 
             let error = service
                 .generate_settings_recommendation(AiSettingsRecommendationRequest {
                     profile_id: profile_id.into(),
-                    session_id: AgentSessionId::new().to_string(),
+                    session_id: trace_session.to_string(),
                     request_id: AgentRequestId::new().to_string(),
                     user_intent: "优化阅读".into(),
                     context_id: context.context_id().to_string(),
@@ -2029,6 +2049,12 @@ mod tests {
                 .await
                 .unwrap_err();
             assert_eq!(error.code().as_str(), expected_code);
+            let events = trace.snapshot(trace_session);
+            assert_eq!(
+                events.first().map(|e| e.kind),
+                Some(AgentEventKind::RequestStarted)
+            );
+            assert_eq!(events.last().map(|e| e.kind), Some(AgentEventKind::Failed));
             assert!(fixture.catalog.calls.lock().unwrap().is_empty());
             assert!(recommender.calls.lock().unwrap().is_empty());
             assert_eq!(agent_store.target_writes(), 0);

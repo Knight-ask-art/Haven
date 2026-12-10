@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use haven_common::{AppError, ErrorKind, UtcMillis};
 use tokio::sync::watch;
 
-use crate::wire::{TrendingBoardDto, TrendingBoardsDto, TrendingItemDto};
+use crate::wire::{ContentCategory, TrendingBoardDto, TrendingBoardsDto, TrendingItemDto};
 
 pub const TRENDING_SOURCE_ID: &str = "douban";
 pub const TRENDING_FRESH_TTL_MS: i64 = 6 * 60 * 60 * 1_000;
@@ -19,7 +19,43 @@ pub const TRENDING_STALE_WINDOW_MS: i64 = 7 * 24 * 60 * 60 * 1_000;
 pub const TRENDING_REFRESH_BUDGET: Duration = Duration::from_secs(5);
 pub const TRENDING_REFRESH_COOLDOWN: Duration = Duration::from_secs(60);
 
-pub const CANONICAL_BOARD_IDS: [&str; 4] = ["anime", "cn_drama", "variety", "us_drama"];
+pub const CANONICAL_BOARD_IDS: [&str; 6] = [
+    "anime",
+    "cn_drama",
+    "variety",
+    "us_drama",
+    "book_hot_monthly",
+    "comic_popularity",
+];
+
+pub fn board_category(id: &str) -> Option<ContentCategory> {
+    board_identity(id).map(|(category, _)| category)
+}
+
+fn board_identity(id: &str) -> Option<(ContentCategory, &'static str)> {
+    match id {
+        "anime" | "cn_drama" | "variety" | "us_drama" => Some((ContentCategory::Video, "douban")),
+        "book_hot_monthly" => Some((ContentCategory::Book, "douban")),
+        "comic_popularity" => Some((ContentCategory::Comic, "kuaikan")),
+        _ => None,
+    }
+}
+
+fn valid_board_identity(id: &str, category: ContentCategory, source_id: &str) -> bool {
+    board_identity(id) == Some((category, source_id))
+}
+
+fn valid_cached_board(entry: &TrendingBoardCacheEntry) -> bool {
+    valid_board_identity(
+        &entry.board.board_id,
+        entry.board.category,
+        &entry.source_id,
+    ) && entry.board.items.iter().all(|item| {
+        item.poster_uri
+            .as_deref()
+            .is_none_or(is_controlled_artwork_uri)
+    })
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteArtworkCandidate {
@@ -39,6 +75,8 @@ pub struct TrendingItemCandidate {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrendingBoardCandidate {
     pub board_id: String,
+    pub category: ContentCategory,
+    pub source_id: String,
     pub title: String,
     pub subtitle: String,
     pub items: Vec<TrendingItemCandidate>,
@@ -199,6 +237,7 @@ impl TrendingService {
         let by_id: BTreeMap<String, TrendingBoardCacheEntry> = entries
             .into_iter()
             .filter(|entry| entry.refreshed_at >= now - TRENDING_STALE_WINDOW_MS)
+            .filter(valid_cached_board)
             .map(|entry| (entry.board.board_id.clone(), entry))
             .collect();
         let missing_or_expired = CANONICAL_BOARD_IDS
@@ -255,6 +294,7 @@ impl TrendingService {
             }
             let mut prepared_any = false;
             for candidate in candidates {
+                let source_id = candidate.source_id.clone();
                 let Some(board) = self.prepare_board(candidate).await else {
                     continue;
                 };
@@ -270,7 +310,7 @@ impl TrendingService {
                 })?;
                 let entry = TrendingBoardCacheEntry {
                     board,
-                    source_id: TRENDING_SOURCE_ID.to_owned(),
+                    source_id,
                     revision: format!("{}-{}", now, uuid::Uuid::new_v4()),
                     refreshed_at: now,
                     expires_at: now + TRENDING_FRESH_TTL_MS,
@@ -312,7 +352,11 @@ impl TrendingService {
     }
 
     async fn prepare_board(&self, candidate: TrendingBoardCandidate) -> Option<TrendingBoardDto> {
-        if !CANONICAL_BOARD_IDS.contains(&candidate.board_id.as_str()) {
+        if !valid_board_identity(
+            &candidate.board_id,
+            candidate.category,
+            &candidate.source_id,
+        ) {
             return None;
         }
         let title = bounded_text(&candidate.title, 80)?;
@@ -349,6 +393,7 @@ impl TrendingService {
         }
         Some(TrendingBoardDto {
             board_id: candidate.board_id,
+            category: candidate.category,
             title,
             subtitle,
             items,
@@ -366,13 +411,7 @@ impl TrendingService {
                 continue;
             }
             let board_id = entry.board.board_id.clone();
-            if CANONICAL_BOARD_IDS.contains(&board_id.as_str())
-                && entry.board.items.iter().all(|item| {
-                    item.poster_uri
-                        .as_deref()
-                        .is_none_or(is_controlled_artwork_uri)
-                })
-            {
+            if valid_cached_board(&entry) {
                 by_id.insert(board_id, entry.board);
             }
         }
@@ -444,6 +483,102 @@ mod tests {
 
     struct FakeArtwork;
 
+    #[test]
+    fn legacy_cache_is_video_and_board_categories_are_explicit() {
+        let legacy: TrendingBoardDto = serde_json::from_value(
+            serde_json::json!({"boardId":"anime","title":"动漫","subtitle":"","items":[]}),
+        )
+        .unwrap();
+        assert_eq!(legacy.category, ContentCategory::Video);
+        assert_eq!(
+            board_category("book_hot_monthly"),
+            Some(ContentCategory::Book)
+        );
+        assert_eq!(
+            board_category("comic_popularity"),
+            Some(ContentCategory::Comic)
+        );
+        assert_eq!(board_category("book_guess"), None);
+    }
+
+    #[tokio::test]
+    async fn mismatched_cached_board_category_is_not_published() {
+        let cache = Arc::new(FakeCache::default());
+        let now = UtcMillis::now().0;
+        cache.entries.lock().unwrap().push(TrendingBoardCacheEntry {
+            board: TrendingBoardDto {
+                board_id: "book_hot_monthly".into(),
+                category: ContentCategory::Video,
+                title: "错误分类".into(),
+                subtitle: "".into(),
+                items: vec![],
+            },
+            source_id: "douban".into(),
+            revision: "old".into(),
+            refreshed_at: now,
+            expires_at: now + 1000,
+        });
+        let p = Arc::new(FakeProvider {
+            calls: AtomicUsize::new(0),
+            delay: Duration::ZERO,
+        });
+        assert!(
+            TrendingService::new(p, cache, Arc::new(FakeArtwork))
+                .boards()
+                .await
+                .unwrap()
+                .boards
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn fresh_cache_with_wrong_source_or_category_is_rejected_and_refetched() {
+        for corrupt_source in [true, false] {
+            let cache = Arc::new(FakeCache::default());
+            let provider = Arc::new(FakeProvider {
+                calls: AtomicUsize::new(0),
+                delay: Duration::ZERO,
+            });
+            let service =
+                TrendingService::new(provider.clone(), cache.clone(), Arc::new(FakeArtwork));
+            assert_eq!(service.refresh().await.unwrap().boards.len(), 6);
+            {
+                let mut entries = cache.entries.lock().unwrap();
+                let entry = entries
+                    .iter_mut()
+                    .find(|e| e.board.board_id == "comic_popularity")
+                    .unwrap();
+                if corrupt_source {
+                    entry.source_id = "douban".into();
+                } else {
+                    entry.board.category = ContentCategory::Book;
+                }
+                // Still fresh: only identity validation can cause a provider request.
+                assert!(entry.expires_at > UtcMillis::now().0);
+            }
+            assert!(
+                !service
+                    .boards()
+                    .await
+                    .unwrap()
+                    .boards
+                    .iter()
+                    .any(|b| b.board_id == "comic_popularity")
+            );
+            let refreshed = service.refresh().await.unwrap();
+            assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+            assert_eq!(refreshed.boards.len(), 6);
+            let entries = cache.entries.lock().unwrap();
+            let fixed = entries
+                .iter()
+                .find(|e| e.board.board_id == "comic_popularity")
+                .unwrap();
+            assert_eq!(fixed.source_id, "kuaikan");
+            assert_eq!(fixed.board.category, ContentCategory::Comic);
+        }
+    }
+
     #[async_trait]
     impl ArtworkCachePort for FakeArtwork {
         async fn register(&self, _source_id: &str, _target_url: &str) -> Result<String, AppError> {
@@ -468,6 +603,13 @@ mod tests {
                 .iter()
                 .map(|board_id| TrendingBoardCandidate {
                     board_id: board_id.clone(),
+                    category: board_category(board_id).unwrap(),
+                    source_id: if board_id == "comic_popularity" {
+                        "kuaikan"
+                    } else {
+                        "douban"
+                    }
+                    .into(),
                     title: board_id.clone(),
                     subtitle: "TOP 10".into(),
                     items: vec![TrendingItemCandidate {
@@ -492,10 +634,10 @@ mod tests {
         let service = TrendingService::new(provider.clone(), cache, Arc::new(FakeArtwork));
         assert!(service.boards().await.unwrap().boards.is_empty());
         let (a, b) = tokio::join!(service.refresh(), service.refresh());
-        assert_eq!(a.unwrap().boards.len(), 4);
-        assert_eq!(b.unwrap().boards.len(), 4);
+        assert_eq!(a.unwrap().boards.len(), 6);
+        assert_eq!(b.unwrap().boards.len(), 6);
         assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
-        assert_eq!(service.boards().await.unwrap().boards.len(), 4);
+        assert_eq!(service.boards().await.unwrap().boards.len(), 6);
     }
 
     #[tokio::test]
@@ -525,6 +667,8 @@ mod tests {
             ) -> Result<Vec<TrendingBoardCandidate>, AppError> {
                 Ok(vec![TrendingBoardCandidate {
                     board_id: "anime".into(),
+                    category: ContentCategory::Video,
+                    source_id: "douban".into(),
                     title: "动漫".into(),
                     subtitle: "TOP".into(),
                     items: vec![TrendingItemCandidate {
@@ -576,6 +720,7 @@ mod tests {
         cache.entries.lock().unwrap().push(TrendingBoardCacheEntry {
             board: TrendingBoardDto {
                 board_id: "anime".into(),
+                category: ContentCategory::Video,
                 title: "动漫热门".into(),
                 subtitle: "TOP 10".into(),
                 items: vec![TrendingItemDto {
@@ -625,6 +770,7 @@ mod tests {
         cache.entries.lock().unwrap().push(TrendingBoardCacheEntry {
             board: TrendingBoardDto {
                 board_id: "anime".into(),
+                category: ContentCategory::Video,
                 title: "动漫热门".into(),
                 subtitle: "TOP 10".into(),
                 items: vec![TrendingItemDto {

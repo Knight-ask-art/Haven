@@ -32,6 +32,21 @@ const comicResult: SessionOpenResultDto = {
 
 const originalWindow = globalThis.window
 
+it("keeps the explicit resource when falling back to stream open", async () => {
+  const { HavenError } = await import("@/lib/ipc/errors")
+  const selected = { ...request, resourceId: "resource-picked" }
+  const streamOpen = vi.fn().mockResolvedValue({ ...browserResult, resourceId: selected.resourceId })
+  const client = { sessionOpen: vi.fn().mockRejectedValue(new HavenError({ code: "RESOURCE_NOT_FOUND", userMessage: "missing", retryable: false })), streamOpen } as unknown as HavenClient
+  useBrowserRuntime()
+  await expect(openSession(selected, client)).resolves.toMatchObject({ resourceId: selected.resourceId })
+  expect(streamOpen).toHaveBeenCalledWith(selected)
+})
+
+it("rejects an implicit resource replacement for an explicit request", async () => {
+  useBrowserRuntime()
+  await expect(openSession({ ...request, resourceId: "wanted" }, clientWithSession(async () => ({ ...browserResult, resourceId: "other" })))).rejects.toMatchObject({ code: "SESSION_INVALID_RESPONSE" })
+})
+
 function clientWithSession(sessionOpen: HavenClient["sessionOpen"]): HavenClient {
   return { sessionOpen } as unknown as HavenClient
 }

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-source-validation-cancel"
+description = "Enables the source_validation_cancel command without any pre-configured scope."
+commands.allow = ["source_validation_cancel"]
+
+[[permission]]
+identifier = "deny-source-validation-cancel"
+description = "Denies the source_validation_cancel command without any pre-configured scope."
+commands.deny = ["source_validation_cancel"]

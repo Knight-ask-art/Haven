@@ -22,6 +22,7 @@ vi.mock("../ipc/source-search-gateway", () => ({
 
 function card(posterUri: string | null): WorkCardDto {
   return {
+    sourceImportable: true,
     workId: "content-candidate-mangadex-demo",
     title: "有真实封面的漫画",
     originalTitle: null,
@@ -57,7 +58,7 @@ async function renderCandidate(work: WorkCardDto) {
     return { operationId: "artwork-search", taskId: "artwork-task", alreadyRunning: false }
   })
   await act(async () => {
-    render(<MemoryRouter><SourceCandidates query="漫画" category="comic" /></MemoryRouter>)
+    render(<MemoryRouter><SourceCandidates query="有真实封面的漫画" category="comic" /></MemoryRouter>)
   })
   return screen.getByRole("img", { name: work.title })
 }

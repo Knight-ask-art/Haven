@@ -5,11 +5,11 @@
 //! 显式下载和 Remote Session 才分别调用 `RemoteAcquisitionPort` 与
 //! `RemoteSessionPort`，后者由 `haven-resource` 协议按需消费。
 
-use std::collections::HashSet;
-use std::fs::{self, File};
+use std::collections::{HashMap, HashSet};
+use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -22,6 +22,9 @@ use haven_application::services::ports::{
     RemoteSessionBody, RemoteSessionPort, RemoteTransferContext,
 };
 use haven_application::services::session::{PreparedSession, PreparedSessionSource};
+use haven_application::services::source_assessment::{
+    ContentSampleEvidence, SourceContentAssessment,
+};
 use haven_application::services::source_import::{
     RemoteContentRef, SourceCatalogEntry, SourceCatalogProvider,
 };
@@ -76,16 +79,37 @@ pub(crate) enum HostPolicy {
     Arxiv,
     EuropePmc,
     Wikisource,
+    Guwendao,
+    Archive,
+    KuaikanWeb,
+    KuaikanApi,
+    KuaikanImage,
+    Webtoon,
+    WebtoonImage,
+    Xkcd,
+    XkcdImage,
 }
 
 /// Fixed-host HTTP client for import operations. Redirects are disabled in the
 /// reqwest client and followed manually so every target is revalidated.
 #[derive(Clone)]
-pub struct OnlineContentClient;
+pub struct OnlineContentClient {
+    validation: Option<haven_application::services::source_validation::SourceValidationPermit>,
+}
 
 impl OnlineContentClient {
     pub fn new() -> Result<Self, AppError> {
-        Ok(Self)
+        Ok(Self { validation: None })
+    }
+
+    /// Per-validation instance only. Ordinary sessions/downloads never inherit
+    /// diagnostics authority or its remaining network budget.
+    pub(crate) fn for_validation(
+        permit: haven_application::services::source_validation::SourceValidationPermit,
+    ) -> Self {
+        Self {
+            validation: Some(permit),
+        }
     }
 
     pub(crate) async fn json(&self, url: &str, policy: HostPolicy) -> Result<Value, AppError> {
@@ -160,7 +184,7 @@ impl OnlineContentClient {
 
     /// 受控字节读取。`total_from_response` 只在「响应体就是最终产物」时置真，
     /// 转换类响应（JSON/XML 摘要页）保持未知总大小；分页下载由调用方保持 `None`。
-    async fn bytes_with(
+    pub(crate) async fn bytes_with(
         &self,
         url: &str,
         policy: HostPolicy,
@@ -208,8 +232,16 @@ impl OnlineContentClient {
         transfer: Option<&RemoteTransferContext<'_>>,
         total_from_response: bool,
     ) -> Result<Option<RemoteHttpResponse>, AppError> {
+        let max_bytes = if self.validation.is_some() {
+            max_bytes.min(validation_response_limit(policy))
+        } else {
+            max_bytes
+        };
         let mut current = validate_url(url, policy)?;
         for _ in 0..=MAX_REDIRECTS {
+            if let Some(permit) = &self.validation {
+                permit.check_current().await?;
+            }
             let target =
                 resolve_public_http_target(current.as_str(), HttpUrlPolicy::SourceEndpoint)
                     .await
@@ -231,6 +263,9 @@ impl OnlineContentClient {
                     reqwest::header::ACCEPT,
                     "application/json,text/plain,application/pdf,image/*,*/*;q=0.1",
                 );
+                if matches!(policy, HostPolicy::WebtoonImage) {
+                    request = request.header(reqwest::header::REFERER, "https://www.webtoons.com/");
+                }
                 if let Some(range) = range {
                     let value = match range.end {
                         Some(end) => format!("bytes={}-{}", range.start, end),
@@ -243,6 +278,10 @@ impl OnlineContentClient {
             let response = {
                 let mut response = None;
                 for attempt in 0..MAX_TRANSIENT_ATTEMPTS {
+                    if let Some(permit) = &self.validation {
+                        permit.check_current().await?;
+                        permit.reserve_hop()?;
+                    }
                     match tokio::time::timeout(NETWORK_WAIT_TIMEOUT, build_request().send()).await {
                         Ok(Ok(candidate)) => {
                             let status = candidate.status();
@@ -285,11 +324,18 @@ impl OnlineContentClient {
                 }
                 return Err(source_unavailable("正文来源返回异常状态"));
             }
+            if let Some(permit) = &self.validation {
+                permit.check_current().await?;
+            }
             if response
                 .content_length()
                 .is_some_and(|length| length > max_bytes as u64)
             {
-                return Err(source_unavailable("正文来源响应超出大小上限"));
+                return Err(if self.validation.is_some() {
+                    haven_application::services::source_validation::validation_budget_exhausted()
+                } else {
+                    source_unavailable("正文来源响应超出大小上限")
+                });
             }
             let status = response.status();
             let content_type = response
@@ -330,8 +376,16 @@ impl OnlineContentClient {
                     .map_err(|_| source_unavailable("正文来源响应读取中断"))?
                     .map_err(|_| source_unavailable("正文来源响应读取中断"))?;
                 let Some(chunk) = next else { break };
+                if let Some(permit) = &self.validation {
+                    permit.account_bytes(chunk.len())?;
+                }
                 if body.len().saturating_add(chunk.len()) > max_bytes {
-                    return Err(source_unavailable("正文来源响应超出大小上限"));
+                    return Err(if self.validation.is_some() {
+                        haven_application::services::source_validation::validation_budget_exhausted(
+                        )
+                    } else {
+                        source_unavailable("正文来源响应超出大小上限")
+                    });
                 }
                 body.extend_from_slice(&chunk);
                 if let Some(transfer) = transfer {
@@ -344,6 +398,9 @@ impl OnlineContentClient {
                         transfer.record(chunk.len() as u64).await;
                     }
                 }
+            }
+            if let Some(permit) = &self.validation {
+                permit.check_current().await?;
             }
             let total_size = content_range
                 .map(|value| value.total)
@@ -359,6 +416,17 @@ impl OnlineContentClient {
             }));
         }
         Err(source_unavailable("正文来源重定向次数过多"))
+    }
+}
+
+fn validation_response_limit(policy: HostPolicy) -> usize {
+    use haven_application::services::source_validation::{MAX_CATALOG_BYTES, MAX_SAMPLE_BYTES};
+    match policy {
+        HostPolicy::MangadexCdn
+        | HostPolicy::KuaikanImage
+        | HostPolicy::WebtoonImage
+        | HostPolicy::XkcdImage => MAX_SAMPLE_BYTES,
+        _ => MAX_CATALOG_BYTES,
     }
 }
 
@@ -425,14 +493,68 @@ fn response_content_length(_status: reqwest::StatusCode, body: &[u8]) -> Option<
 /// 因此候选缓存和前端操作句柄保持不变。
 pub struct OnlineCatalogProvider {
     client: Arc<OnlineContentClient>,
+    /// App-lifetime immutable HTML snapshots. No eviction: a range session can
+    /// never silently switch to newer upstream bytes. Initialization is per-key;
+    /// a throttled acquisition cannot block another cached document's ranges.
+    wikisource_documents: crate::document_snapshot::DocumentSnapshotCache,
+    book_documents: crate::document_snapshot::DocumentSnapshotCache,
     /// 用户登记的 RSS/Atom 订阅源 Provider。未注入时 `feed` 来源保持不可用
     /// （fail closed），而不是回退到某个固定主机。
     feed: Option<Arc<crate::article_feeds::FeedProvider>>,
+    /// Short-lived successful fixed-source metadata receipts. Assessment always
+    /// reads the sample again; this cache never certifies current page access.
+    comic_details: Mutex<ComicDetailCache>,
+}
+
+#[derive(Default)]
+struct ComicDetailCache {
+    entries: HashMap<(String, String), (std::time::Instant, SourceCatalogEntry)>,
+}
+
+impl ComicDetailCache {
+    fn get(&mut self, source: &str, external: &str) -> Option<SourceCatalogEntry> {
+        self.entries
+            .retain(|_, (created, _)| created.elapsed() < Duration::from_secs(45));
+        self.entries
+            .get(&(source.to_owned(), external.to_owned()))
+            .map(|(_, entry)| entry.clone())
+    }
+
+    fn insert(&mut self, source: &str, external: &str, entry: SourceCatalogEntry) {
+        if self.entries.len() >= 16 {
+            if let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (created, _))| *created)
+                .map(|(key, _)| key.clone())
+            {
+                self.entries.remove(&oldest);
+            }
+        }
+        self.entries.insert(
+            (source.to_owned(), external.to_owned()),
+            (std::time::Instant::now(), entry),
+        );
+    }
 }
 
 impl OnlineCatalogProvider {
     pub fn new(client: Arc<OnlineContentClient>) -> Self {
-        Self { client, feed: None }
+        Self {
+            client,
+            feed: None,
+            comic_details: Mutex::new(ComicDetailCache::default()),
+            wikisource_documents: crate::document_snapshot::DocumentSnapshotCache::new(
+                crate::wikisource_document::MAX_DOCUMENT_BYTES,
+                64 * 1024 * 1024,
+                8,
+            ),
+            book_documents: crate::document_snapshot::DocumentSnapshotCache::new(
+                MAX_PDF_BYTES,
+                128 * 1024 * 1024,
+                8,
+            ),
+        }
     }
 
     /// 注入订阅源 Provider。组合根未注入时，`feed` 来源的在线正文会话与
@@ -461,8 +583,9 @@ impl OnlineCatalogProvider {
         let attrs = data
             .get("attributes")
             .ok_or_else(|| source_unavailable("MangaDex 条目结构异常"))?;
-        let title = localized_value(attrs.get("title"))
-            .ok_or_else(|| source_unavailable("MangaDex 条目缺少标题"))?;
+        let title = crate::mangadex_titles::manga_titles(attrs)
+            .ok_or_else(|| source_unavailable("MangaDex 条目缺少标题"))?
+            .display;
         let year = attrs
             .get("year")
             .and_then(Value::as_i64)
@@ -706,7 +829,10 @@ impl OnlineCatalogProvider {
             type_name: Some("公版文章".to_owned()),
             pic: None,
             episodes: Vec::new(),
-            content: Some("Wikisource 公版正文，可在线阅读或保存为文章快照".to_owned()),
+            content: Some(
+                "Wikisource 公版正文；具有同根章回目录时完整获取各章，在线阅读或保存为连续正文快照"
+                    .to_owned(),
+            ),
             director: None,
             actor: None,
             local_file: None,
@@ -786,43 +912,8 @@ impl OnlineCatalogProvider {
         destination: &std::path::Path,
         transfer: Option<&RemoteTransferContext<'_>>,
     ) -> Result<RemoteAcquiredFile, AppError> {
-        validate_wikisource_title(title)?;
-        let url = format!(
-            "{WIKISOURCE_API}?action=parse&page={}&prop=text&format=json&formatversion=2",
-            encode_query(title)
-        );
-        // 网络读的是 API JSON，落盘的是转换后的 HTML：网络总大小未知。
-        let value = self
-            .client
-            .json_with(&url, HostPolicy::Wikisource, transfer)
-            .await?;
-        let parsed = value
-            .get("parse")
-            .ok_or_else(|| source_unavailable("Wikisource 页面不存在"))?;
-        let page_title = parsed
-            .get("title")
-            .and_then(Value::as_str)
-            .unwrap_or(title)
-            .trim();
-        let raw_html = parsed
-            .get("text")
-            .and_then(Value::as_str)
-            .or_else(|| {
-                parsed
-                    .get("text")
-                    .and_then(|v| v.get("*"))
-                    .and_then(Value::as_str)
-            })
-            .ok_or_else(|| source_unavailable("Wikisource 页面正文为空"))?;
-        let paragraphs = html_to_plain_paragraphs(raw_html);
-        if paragraphs.is_empty() {
-            return Err(source_unavailable("Wikisource 页面正文为空"));
-        }
-        let html = safe_article_html(page_title, &paragraphs);
-        if html.len() > MAX_HTML_BYTES {
-            return Err(source_unavailable("Wikisource 正文超出大小上限"));
-        }
-        let size = write_bytes_to(destination.to_path_buf(), html.into_bytes()).await?;
+        let document = self.wikisource_document(title, transfer).await?;
+        let size = write_bytes_to(destination.to_path_buf(), document.as_ref().clone()).await?;
         Ok(RemoteAcquiredFile {
             size_bytes: size,
             mime: "text/html; charset=utf-8".to_owned(),
@@ -832,19 +923,114 @@ impl OnlineCatalogProvider {
 
 #[async_trait]
 impl SourceCatalogProvider for OnlineCatalogProvider {
+    async fn assess(
+        &self,
+        source_id: &str,
+        endpoint: &str,
+        external_id: &str,
+    ) -> Result<SourceContentAssessment, AppError> {
+        if source_id == "guwendao" {
+            return crate::book_sources::guwen_probe(&self.client, external_id).await;
+        }
+        if source_id == "wikisource" {
+            validate_wikisource_title(external_id)?;
+            return crate::wikisource_document::probe(external_id, |page| async move {
+                let url = format!("{WIKISOURCE_API}?action=parse&page={}&prop=text%7Clinks&format=json&formatversion=2", encode_query(&page));
+                self.client.json(&url, HostPolicy::Wikisource).await
+            }).await;
+        }
+        let started = std::time::Instant::now();
+        let entry = self.detail(source_id, endpoint, external_id).await?;
+        if entry.title.trim().is_empty() {
+            return Err(source_unavailable("来源详情缺少作品标题"));
+        }
+        let mut evidence =
+            SourceContentAssessment::from_detail(&entry, started.elapsed().as_millis() as u64);
+        // Only comic adapters expose a bounded, independently readable body.
+        // PDFs and document conversions remain detail-only evidence here.
+        let Some(remote) = entry
+            .remote
+            .as_ref()
+            .filter(|remote| remote.media_type == MediaType::Comic)
+        else {
+            return Ok(evidence);
+        };
+        let sample_started = std::time::Instant::now();
+        let sample = async {
+            let pages = self
+                .inspect_remote_comic(&remote.source_key, &remote.remote_id)
+                .await?;
+            let page = pages
+                .iter()
+                .find(|page| matches!(page.availability, PreparedComicPageAvailability::Ready))
+                .ok_or_else(|| source_unavailable("漫画章节没有可读取页面"))?;
+            let body = self
+                .read_remote_comic_page(&remote.source_key, &remote.remote_id, page)
+                .await?;
+            if body.bytes.is_empty() {
+                return Err(source_unavailable("漫画来源返回空页面"));
+            }
+            Ok::<(), AppError>(())
+        }
+        .await;
+        evidence.sample_latency_ms = Some(sample_started.elapsed().as_millis() as u64);
+        evidence.sample = match sample {
+            Ok(()) => ContentSampleEvidence::Fetched,
+            Err(error) => ContentSampleEvidence::Failed(error),
+        };
+        Ok(evidence)
+    }
+
     async fn detail(
         &self,
         source_id: &str,
         _endpoint: &str,
         external_id: &str,
     ) -> Result<SourceCatalogEntry, AppError> {
-        match source_id {
+        let cacheable = matches!(source_id, "webtoon" | "xkcd" | "kuaikan" | "mangadex");
+        if cacheable {
+            if let Some(entry) = self
+                .comic_details
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(source_id, external_id)
+            {
+                return Ok(entry);
+            }
+        }
+        let result = match source_id {
+            "webtoon" => {
+                crate::webtoon::Webtoon::new(self.client.clone())
+                    .detail(external_id)
+                    .await
+            }
+            "xkcd" => {
+                crate::xkcd::Xkcd::new(self.client.clone())
+                    .detail(external_id)
+                    .await
+            }
+            "kuaikan" => {
+                crate::kuaikan::Kuaikan::new(self.client.clone())
+                    .detail(external_id)
+                    .await
+            }
             "mangadex" => self.prepare_mangadex(external_id).await,
             "arxiv" => self.prepare_arxiv(external_id).await,
             "europepmc" => self.prepare_europe_pmc(external_id).await,
             "wikisource" => self.prepare_wikisource(external_id).await,
+            "guwendao" => crate::book_sources::guwen_detail(&self.client, external_id).await,
+            "archive" => crate::book_sources::archive_detail(&self.client, external_id).await,
             _ => Err(invalid_argument("未知在线正文来源")),
+        };
+        if cacheable {
+            if let Ok(entry) = &result {
+                self.comic_details
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(source_id, external_id, entry.clone());
+            }
         }
+        result
     }
 
     async fn comic_chapter_catalog(
@@ -853,6 +1039,27 @@ impl SourceCatalogProvider for OnlineCatalogProvider {
         _endpoint: &str,
         external_id: &str,
     ) -> Result<Option<ComicChapterCatalog>, AppError> {
+        if source_id == "webtoon" {
+            return Ok(Some(
+                crate::webtoon::Webtoon::new(self.client.clone())
+                    .catalog(external_id)
+                    .await?,
+            ));
+        }
+        if source_id == "xkcd" {
+            return Ok(Some(
+                crate::xkcd::Xkcd::new(self.client.clone())
+                    .catalog(external_id)
+                    .await?,
+            ));
+        }
+        if source_id == "kuaikan" {
+            return Ok(Some(
+                crate::kuaikan::Kuaikan::new(self.client.clone())
+                    .catalog(external_id)
+                    .await?,
+            ));
+        }
         if source_id != "mangadex" {
             return Ok(None);
         }
@@ -899,6 +1106,35 @@ impl OnlineCatalogProvider {
             return Err(storage_error("正文临时文件路径无效"));
         }
         match source_key {
+            "guwendao" | "archive" => {
+                let bytes = self.book_document(source_key, remote_id, transfer).await?;
+                let size =
+                    write_bytes_to(destination.to_path_buf(), bytes.as_ref().clone()).await?;
+                Ok(RemoteAcquiredFile {
+                    size_bytes: size,
+                    mime: if source_key == "archive" {
+                        "application/pdf"
+                    } else {
+                        "text/html; charset=utf-8"
+                    }
+                    .to_owned(),
+                })
+            }
+            "webtoon" => {
+                crate::webtoon::Webtoon::new(self.client.clone())
+                    .acquire(remote_id, destination, transfer)
+                    .await
+            }
+            "xkcd" => {
+                crate::xkcd::Xkcd::new(self.client.clone())
+                    .acquire(remote_id, destination, transfer)
+                    .await
+            }
+            "kuaikan" => {
+                crate::kuaikan::Kuaikan::new(self.client.clone())
+                    .acquire(remote_id, destination, transfer)
+                    .await
+            }
             "mangadex" => {
                 let (manga_id, chapter_id) = remote_id
                     .split_once(':')
@@ -946,6 +1182,49 @@ impl RemoteComicPageProvider for OnlineCatalogProvider {
         else {
             return Err(invalid_argument("漫画会话不是远端来源"));
         };
+        self.inspect_remote_comic(source_key, remote_id).await
+    }
+
+    async fn read_page(
+        &self,
+        session: &PreparedSession,
+        page: &PreparedComicPage,
+    ) -> Result<ComicPageBody, AppError> {
+        let PreparedSessionSource::Remote {
+            source_key,
+            remote_id,
+            ..
+        } = &session.source
+        else {
+            return Err(invalid_argument("漫画会话不是远端来源"));
+        };
+        self.read_remote_comic_page(source_key, remote_id, page)
+            .await
+    }
+}
+
+impl OnlineCatalogProvider {
+    /// Same provider-owned identity path for sessions and read-only assessment.
+    async fn inspect_remote_comic(
+        &self,
+        source_key: &str,
+        remote_id: &str,
+    ) -> Result<Vec<PreparedComicPage>, AppError> {
+        if source_key == "webtoon" {
+            return crate::webtoon::Webtoon::new(self.client.clone())
+                .inspect(remote_id)
+                .await;
+        }
+        if source_key == "xkcd" {
+            return crate::xkcd::Xkcd::new(self.client.clone())
+                .inspect(remote_id)
+                .await;
+        }
+        if source_key == "kuaikan" {
+            return crate::kuaikan::Kuaikan::new(self.client.clone())
+                .inspect(remote_id)
+                .await;
+        }
         if source_key != "mangadex" {
             return Err(invalid_argument("该来源不支持在线漫画"));
         }
@@ -963,19 +1242,27 @@ impl RemoteComicPageProvider for OnlineCatalogProvider {
             .collect())
     }
 
-    async fn read_page(
+    async fn read_remote_comic_page(
         &self,
-        session: &PreparedSession,
+        source_key: &str,
+        remote_id: &str,
         page: &PreparedComicPage,
     ) -> Result<ComicPageBody, AppError> {
-        let PreparedSessionSource::Remote {
-            source_key,
-            remote_id,
-            ..
-        } = &session.source
-        else {
-            return Err(invalid_argument("漫画会话不是远端来源"));
-        };
+        if source_key == "webtoon" {
+            return crate::webtoon::Webtoon::new(self.client.clone())
+                .read_page(remote_id, page)
+                .await;
+        }
+        if source_key == "xkcd" {
+            return crate::xkcd::Xkcd::new(self.client.clone())
+                .read_page(remote_id, page)
+                .await;
+        }
+        if source_key == "kuaikan" {
+            return crate::kuaikan::Kuaikan::new(self.client.clone())
+                .read_page(remote_id, page)
+                .await;
+        }
         if source_key != "mangadex" {
             return Err(invalid_argument("该来源不支持在线漫画"));
         }
@@ -1010,6 +1297,18 @@ impl RemoteSessionPort for OnlineCatalogProvider {
         range: Option<RemoteByteRange>,
     ) -> Result<RemoteSessionBody, AppError> {
         match source_key {
+            "guwendao" | "archive" => {
+                let bytes = self.book_document(source_key, remote_id, None).await?;
+                bounded_session_body(
+                    bytes.as_ref().clone(),
+                    range,
+                    if source_key == "archive" {
+                        "application/pdf"
+                    } else {
+                        "text/html; charset=utf-8"
+                    },
+                )
+            }
             "arxiv" => self.read_arxiv_session(remote_id, range).await,
             "europepmc" => self.read_europe_pmc_session(remote_id, range).await,
             "wikisource" => self.read_wikisource_session(remote_id, range).await,
@@ -1024,6 +1323,49 @@ impl RemoteSessionPort for OnlineCatalogProvider {
 }
 
 impl OnlineCatalogProvider {
+    /// Successful whole-object snapshots are immutable for application lifetime;
+    /// subsequent PDF/HTML ranges can never mix upstream revisions.
+    async fn book_document(
+        &self,
+        source: &str,
+        id: &str,
+        transfer: Option<&RemoteTransferContext<'_>>,
+    ) -> Result<Arc<Vec<u8>>, AppError> {
+        let key = format!("{source}:{id}");
+        let build = async {
+            if source == "guwendao" {
+                crate::book_sources::guwen_document(&self.client, id, transfer).await
+            } else {
+                let url = crate::book_sources::archive_url(id)?;
+                let (identifier, filename): (String, String) = serde_json::from_str(id)
+                    .map_err(|_| invalid_argument("Internet Archive 文件身份无效"))?;
+                let metadata = self
+                    .client
+                    .json_with(
+                        &format!("https://archive.org/metadata/{identifier}"),
+                        HostPolicy::Archive,
+                        transfer,
+                    )
+                    .await?;
+                if crate::book_sources::archive_file(&metadata, &identifier)? != filename {
+                    return Err(source_unavailable("Internet Archive 公开文件已变化"));
+                }
+                let bytes = self
+                    .client
+                    .bytes_with(&url, HostPolicy::Archive, MAX_PDF_BYTES, transfer, true)
+                    .await?;
+                if !bytes.starts_with(b"%PDF-") {
+                    return Err(source_unavailable("Internet Archive 返回的文件不是 PDF"));
+                }
+                Ok(bytes)
+            }
+        };
+        let timeout = transfer
+            .is_none_or(|t| t.limit_bps().is_none())
+            .then_some(Duration::from_secs(300));
+        self.book_documents.get_or_build(&key, timeout, build).await
+    }
+
     async fn read_arxiv_session(
         &self,
         arxiv_id: &str,
@@ -1099,36 +1441,33 @@ impl OnlineCatalogProvider {
         title: &str,
         range: Option<RemoteByteRange>,
     ) -> Result<RemoteSessionBody, AppError> {
+        let document = self.wikisource_document(title, None).await?;
+        bounded_session_body(document.as_ref().clone(), range, "text/html; charset=utf-8")
+    }
+
+    async fn wikisource_document(
+        &self,
+        title: &str,
+        transfer: Option<&RemoteTransferContext<'_>>,
+    ) -> Result<Arc<Vec<u8>>, AppError> {
         validate_wikisource_title(title)?;
-        let url = format!(
-            "{WIKISOURCE_API}?action=parse&page={}&prop=text&format=json&formatversion=2",
-            encode_query(title)
-        );
-        let value = self.client.json(&url, HostPolicy::Wikisource).await?;
-        let parsed = value
-            .get("parse")
-            .ok_or_else(|| source_unavailable("Wikisource 页面不存在"))?;
-        let page_title = parsed
-            .get("title")
-            .and_then(Value::as_str)
-            .unwrap_or(title)
-            .trim();
-        let raw_html = parsed
-            .get("text")
-            .and_then(Value::as_str)
-            .or_else(|| {
-                parsed
-                    .get("text")
-                    .and_then(|v| v.get("*"))
-                    .and_then(Value::as_str)
-            })
-            .ok_or_else(|| source_unavailable("Wikisource 页面正文为空"))?;
-        let paragraphs = html_to_plain_paragraphs(raw_html);
-        if paragraphs.is_empty() {
-            return Err(source_unavailable("Wikisource 页面正文为空"));
-        }
-        let html = safe_article_html(page_title, &paragraphs).into_bytes();
-        bounded_session_body(html, range, "text/html; charset=utf-8")
+        let build = crate::wikisource_document::build(title, |page| async move {
+            let url = format!(
+                "{WIKISOURCE_API}?action=parse&page={}&prop=text%7Clinks&format=json&formatversion=2",
+                encode_query(&page)
+            );
+            self.client
+                .json_with(&url, HostPolicy::Wikisource, transfer)
+                .await
+        });
+        // Throttled downloads already bound each network wait. Their explicit
+        // rate-limit sleeps must not count against a whole-document timeout.
+        let timeout = transfer
+            .is_none_or(|t| t.limit_bps().is_none())
+            .then_some(Duration::from_secs(300));
+        self.wikisource_documents
+            .get_or_build(title, timeout, build)
+            .await
     }
 }
 
@@ -1211,7 +1550,7 @@ pub(crate) fn bounded_session_body(
     })
 }
 
-fn validate_url(raw: &str, policy: HostPolicy) -> Result<reqwest::Url, AppError> {
+pub(crate) fn validate_url(raw: &str, policy: HostPolicy) -> Result<reqwest::Url, AppError> {
     let url = reqwest::Url::parse(raw).map_err(|_| security_denied("正文来源地址无效"))?;
     if url.scheme() != "https"
         || url.username() != ""
@@ -1239,6 +1578,18 @@ fn validate_url(raw: &str, policy: HostPolicy) -> Result<reqwest::Url, AppError>
         HostPolicy::Arxiv => host == "export.arxiv.org" || host == "arxiv.org",
         HostPolicy::EuropePmc => host == "www.ebi.ac.uk",
         HostPolicy::Wikisource => host == "zh.wikisource.org",
+        HostPolicy::Guwendao => host == "m.guwendao.net",
+        // Public download hosts vary by storage cluster (including
+        // dnNNNNNN.ca.archive.org). Every hop still requires HTTPS and pinned
+        // public DNS; the dot boundary excludes lookalike hostnames.
+        HostPolicy::Archive => host == "archive.org" || host.ends_with(".archive.org"),
+        HostPolicy::KuaikanWeb => host == "www.kuaikanmanhua.com",
+        HostPolicy::KuaikanApi => host == "api.kkmh.com",
+        HostPolicy::KuaikanImage => host == "hs1-f2.v3mh.com" || host == "f2.kkmh.com",
+        HostPolicy::Webtoon => host == "www.webtoons.com",
+        HostPolicy::WebtoonImage => host == "webtoon-phinf.pstatic.net",
+        HostPolicy::Xkcd => host == "xkcd.com",
+        HostPolicy::XkcdImage => host == "imgs.xkcd.com",
     };
     if !allowed {
         return Err(security_denied("正文来源主机不在允许范围"));
@@ -1636,7 +1987,7 @@ fn manga_cover_url(manga_id: &str, data: &Value) -> Option<String> {
     ))
 }
 
-fn image_extension(bytes: &[u8]) -> Option<&'static str> {
+pub(crate) fn image_extension(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
         Some("jpg")
     } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
@@ -1712,50 +2063,109 @@ pub(crate) async fn write_cbz_to(
     destination: PathBuf,
     pages: Vec<(String, Vec<u8>)>,
 ) -> Result<u64, AppError> {
-    tokio::task::spawn_blocking(move || {
+    write_cbz_attempt(destination, pages, || {}).await
+}
+
+/// Blocking work owns only a unique private archive. It cannot publish or
+/// remove the shared destination: a dropped JoinHandle may finish later, and
+/// its returned guard must then clean only that abandoned attempt.
+async fn write_cbz_attempt(
+    destination: PathBuf,
+    pages: Vec<(String, Vec<u8>)>,
+    after_prepare: impl FnOnce() + Send + 'static,
+) -> Result<u64, AppError> {
+    let private_destination = destination.clone();
+    let (archive, size) = tokio::task::spawn_blocking(move || {
+        let destination = private_destination;
         let directory = destination
             .parent()
             .ok_or_else(|| storage_error("漫画临时文件路径无效"))?;
         fs::create_dir_all(directory)
             .map_err(|error| storage_io_error(&error, "漫画目录创建失败"))?;
-        let temp = destination.with_extension("provider-part");
-        let _ = fs::remove_file(&temp);
-        let _ = fs::remove_file(&destination);
-        let mut cleanup = TempPathGuard::new(temp.clone());
-        let result = (|| {
-            let file = File::create(&temp)
-                .map_err(|error| storage_io_error(&error, "漫画临时文件创建失败"))?;
-            let mut writer = ZipWriter::new(file);
-            let options =
-                SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
-            for (name, bytes) in pages {
-                writer
-                    .start_file(name, options)
-                    .map_err(|_| storage_error("漫画归档写入失败"))?;
-                writer
-                    .write_all(&bytes)
-                    .map_err(|error| storage_io_error(&error, "漫画归档写入失败"))?;
-            }
-            let file = writer
-                .finish()
+        let temp = directory.join(format!(".haven-cbz-{}.provider-part", Uuid::new_v4()));
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+            .map_err(|error| storage_io_error(&error, "漫画临时文件创建失败"))?;
+        let cleanup = TempPathGuard::new(temp.clone());
+        let mut writer = ZipWriter::new(file);
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        for (name, bytes) in pages {
+            writer
+                .start_file(name, options)
                 .map_err(|_| storage_error("漫画归档写入失败"))?;
-            file.sync_all()
+            writer
+                .write_all(&bytes)
                 .map_err(|error| storage_io_error(&error, "漫画归档写入失败"))?;
-            fs::rename(&temp, &destination)
-                .map_err(|error| storage_io_error(&error, "漫画归档保存失败"))?;
-            cleanup.committed = true;
-            Ok(fs::metadata(&destination)
-                .map_err(|error| storage_io_error(&error, "漫画归档状态读取失败"))?
-                .len())
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&temp);
-            let _ = fs::remove_file(&destination);
         }
-        result
+        let file = writer
+            .finish()
+            .map_err(|_| storage_error("漫画归档写入失败"))?;
+        file.sync_all()
+            .map_err(|error| storage_io_error(&error, "漫画归档写入失败"))?;
+        let size = file
+            .metadata()
+            .map_err(|error| storage_io_error(&error, "漫画归档状态读取失败"))?
+            .len();
+        drop(file);
+        after_prepare();
+        Ok::<_, AppError>((cleanup, size))
     })
     .await
-    .map_err(|_| storage_error("漫画写入任务失败"))?
+    .map_err(|_| storage_error("漫画写入任务失败"))??;
+
+    // There is no await between obtaining the private archive and publishing.
+    // Cancellation can therefore never detach a publisher. A same-directory
+    // native no-replace move (Windows) or hard link (Unix) creates the
+    // destination without replacing an older successful attempt.
+    publish_cbz_archive(&archive.path, &destination)
+        .map_err(|error| storage_io_error(&error, "漫画归档保存失败"))?;
+    drop(archive);
+    Ok(size)
+}
+
+#[cfg(windows)]
+fn publish_cbz_archive(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    fn wide(path: &std::path::Path) -> std::io::Result<Vec<u16>> {
+        let mut value: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if value.contains(&0) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid archive path",
+            ));
+        }
+        value.push(0);
+        Ok(value)
+    }
+    // Canonical parents retain Windows extended-length path support. The
+    // destination itself does not yet exist, so canonicalize its parent only.
+    let from = wide(&fs::canonicalize(from)?)?;
+    let parent = to.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing archive parent")
+    })?;
+    let filename = to.file_name().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing archive filename")
+    })?;
+    let to = wide(&fs::canonicalize(parent)?.join(filename))?;
+    // SAFETY: both buffers are owned, NUL-terminated UTF-16 paths without
+    // interior NULs and remain alive for this synchronous call. Flags 0 forbid
+    // replacing an existing destination or copying across volumes. Unlike a
+    // hard link, the move also works on removable FAT/exFAT Windows storage.
+    let moved = unsafe {
+        windows_sys::Win32::Storage::FileSystem::MoveFileExW(from.as_ptr(), to.as_ptr(), 0)
+    };
+    if moved == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+fn publish_cbz_archive(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    fs::hard_link(from, to)
 }
 
 /// Provider 写入可能被取消或任务 future 被丢弃。Drop 兜底清理仅包含
@@ -2151,6 +2561,249 @@ fn internal_error(message: &'static str) -> AppError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagnostics_caps_image_samples_without_changing_catalog_or_runtime_limits() {
+        use haven_application::services::source_validation::{MAX_CATALOG_BYTES, MAX_SAMPLE_BYTES};
+        for policy in [
+            HostPolicy::MangadexCdn,
+            HostPolicy::KuaikanImage,
+            HostPolicy::WebtoonImage,
+            HostPolicy::XkcdImage,
+        ] {
+            assert_eq!(validation_response_limit(policy), MAX_SAMPLE_BYTES);
+        }
+        for policy in [
+            HostPolicy::MangadexApi,
+            HostPolicy::Wikisource,
+            HostPolicy::Guwendao,
+            HostPolicy::Archive,
+        ] {
+            assert_eq!(validation_response_limit(policy), MAX_CATALOG_BYTES);
+        }
+        assert!(OnlineContentClient::new().unwrap().validation.is_none());
+    }
+
+    fn cached_comic_entry(id: &str) -> SourceCatalogEntry {
+        SourceCatalogEntry {
+            external_id: id.into(),
+            title: "Real returned title".into(),
+            year: None,
+            type_name: None,
+            pic: None,
+            episodes: vec![],
+            content: None,
+            director: None,
+            actor: None,
+            local_file: None,
+            media_type: Some(MediaType::Comic),
+            remote: None,
+            comic_catalog: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn comic_detail_receipt_cache_is_bounded_scoped_expiring_and_success_only() {
+        let mut cache = ComicDetailCache::default();
+        cache.insert("webtoon", "one", cached_comic_entry("one"));
+        assert_eq!(cache.get("webtoon", "one").unwrap().external_id, "one");
+        assert!(cache.get("kuaikan", "one").is_none());
+        assert!(cache.get("webtoon", "two").is_none());
+        cache
+            .entries
+            .get_mut(&("webtoon".into(), "one".into()))
+            .unwrap()
+            .0 = std::time::Instant::now() - Duration::from_secs(46);
+        assert!(cache.get("webtoon", "one").is_none());
+        for index in 0..17 {
+            cache.insert(
+                "webtoon",
+                &index.to_string(),
+                cached_comic_entry(&index.to_string()),
+            );
+        }
+        assert_eq!(cache.entries.len(), 16);
+        let provider = OnlineCatalogProvider::new(Arc::new(OnlineContentClient::new().unwrap()));
+        provider.comic_details.lock().unwrap().insert(
+            "webtoon",
+            "receipt",
+            cached_comic_entry("receipt"),
+        );
+        assert_eq!(
+            provider
+                .detail("webtoon", "", "receipt")
+                .await
+                .unwrap()
+                .external_id,
+            "receipt"
+        );
+        provider.comic_details.lock().unwrap().entries.clear();
+        assert!(provider.detail("xkcd", "", "invalid").await.is_err());
+        assert!(provider.comic_details.lock().unwrap().entries.is_empty());
+    }
+
+    #[tokio::test]
+    async fn comic_assessment_identity_helpers_reject_invalid_routes_before_fetch() {
+        let provider = OnlineCatalogProvider::new(Arc::new(OnlineContentClient::new().unwrap()));
+        assert!(
+            provider
+                .inspect_remote_comic("archive", "book")
+                .await
+                .is_err()
+        );
+        assert!(
+            provider
+                .inspect_remote_comic("mangadex", "missing-separator")
+                .await
+                .is_err()
+        );
+        assert!(
+            provider
+                .inspect_remote_comic("mangadex", "work:invalid-chapter")
+                .await
+                .is_err()
+        );
+        let page = PreparedComicPage {
+            availability: PreparedComicPageAvailability::Ready,
+            identity: page_identity_for_provider("mangadex", "page.jpg", None),
+            source: PreparedComicPageSource::RemotePage {
+                page_name: "../page.jpg".into(),
+            },
+        };
+        assert!(
+            provider
+                .read_remote_comic_page("mangadex", "work:chapter", &page)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn wikisource_immutable_snapshot_reuses_ranges_and_rejects_new_titles_when_full() {
+        let provider = OnlineCatalogProvider::new(Arc::new(OnlineContentClient::new().unwrap()));
+        let bytes = Arc::new(b"<html>immutable complete document</html>".to_vec());
+        for n in 0..8 {
+            provider
+                .wikisource_documents
+                .get_or_build(&format!("文{n}"), None, async {
+                    Ok(bytes.as_ref().clone())
+                })
+                .await
+                .unwrap();
+        }
+        let first = provider.wikisource_document("文0", None).await.unwrap();
+        let second = provider.wikisource_document("文0", None).await.unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        let range = provider
+            .read_wikisource_session(
+                "文0",
+                Some(RemoteByteRange {
+                    start: 5,
+                    end: Some(12),
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(range.bytes, first[5..13]);
+        assert_eq!(range.total_size, first.len() as u64);
+        assert!(provider.wikisource_document("新文", None).await.is_err());
+        assert!(Arc::ptr_eq(
+            &first,
+            &provider.wikisource_document("文0", None).await.unwrap()
+        ));
+    }
+
+    async fn wait_for_cbz_attempt_cleanup(directory: &std::path::Path) {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let private_count = fs::read_dir(directory)
+                    .unwrap()
+                    .filter_map(Result::ok)
+                    .filter(|entry| {
+                        entry
+                            .file_name()
+                            .to_string_lossy()
+                            .starts_with(".haven-cbz-")
+                    })
+                    .count();
+                if private_count == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("detached archive must release its private output");
+    }
+
+    #[tokio::test]
+    async fn cbz_dropped_acquisition_never_recreates_destination() {
+        let directory = tempfile::tempdir().unwrap();
+        let destination = directory.path().join("chapter.cbz");
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let abandoned = tokio::spawn(write_cbz_attempt(
+            destination.clone(),
+            vec![("old.jpg".into(), vec![1; 1024])],
+            move || {
+                ready_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            },
+        ));
+        tokio::task::spawn_blocking(move || ready_rx.recv_timeout(Duration::from_secs(3)))
+            .await
+            .unwrap()
+            .unwrap();
+        abandoned.abort();
+        assert!(abandoned.await.unwrap_err().is_cancelled());
+        release_tx.send(()).unwrap();
+        wait_for_cbz_attempt_cleanup(directory.path()).await;
+        assert!(
+            !destination.exists(),
+            "a dropped acquisition cannot publish later"
+        );
+    }
+
+    #[tokio::test]
+    async fn cbz_canceled_writer_cannot_clobber_overlapping_retry() {
+        let directory = tempfile::tempdir().unwrap();
+        let destination = directory.path().join("chapter.cbz");
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let abandoned = tokio::spawn(write_cbz_attempt(
+            destination.clone(),
+            vec![("old.jpg".into(), vec![1; 1024])],
+            move || {
+                ready_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            },
+        ));
+        tokio::task::spawn_blocking(move || ready_rx.recv_timeout(Duration::from_secs(3)))
+            .await
+            .unwrap()
+            .unwrap();
+        abandoned.abort();
+        assert!(abandoned.await.unwrap_err().is_cancelled());
+        write_cbz_to(
+            destination.clone(),
+            vec![("retry.jpg".into(), vec![2; 128])],
+        )
+        .await
+        .unwrap();
+        let published = fs::read(&destination).unwrap();
+        release_tx.send(()).unwrap();
+        wait_for_cbz_attempt_cleanup(directory.path()).await;
+        assert_eq!(fs::read(&destination).unwrap(), published);
+        // A second still-live attempt also cannot replace an already published
+        // archive, or remove it while handling its publication failure.
+        assert!(
+            write_cbz_to(destination.clone(), vec![("other.jpg".into(), vec![3])])
+                .await
+                .is_err()
+        );
+        assert_eq!(fs::read(&destination).unwrap(), published);
+        wait_for_cbz_attempt_cleanup(directory.path()).await;
+    }
 
     #[test]
     fn article_entity_decoding_consumes_each_entity_only_once() {

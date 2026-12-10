@@ -44,6 +44,8 @@ pub struct CloudStorageService {
     auth: Arc<dyn CloudDriveAuthPort>,
     pub(crate) credentials: Arc<CredentialSessions>,
     attempts: Arc<OAuthAttemptRegistry>,
+    config: Option<Arc<dyn super::oauth_config::CloudOAuthConfigPort>>,
+    config_gate: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl CloudStorageService {
@@ -63,12 +65,123 @@ impl CloudStorageService {
             drive,
             auth,
             attempts: Arc::new(OAuthAttemptRegistry::new()),
+            config: None,
+            config_gate: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
     /// Whether the desktop build can initiate OAuth; no secret/configuration leaves Rust.
     pub fn oauth_available(&self) -> bool {
         self.auth.is_configured()
+    }
+
+    pub fn with_oauth_config(
+        mut self,
+        config: Arc<dyn super::oauth_config::CloudOAuthConfigPort>,
+    ) -> Self {
+        self.config = Some(config);
+        self
+    }
+
+    pub async fn oauth_client_state(
+        &self,
+    ) -> Result<super::oauth_config::CloudOAuthConfigView, AppError> {
+        let _gate = self.config_gate.lock().await;
+        self.oauth_client_state_locked().await
+    }
+
+    async fn oauth_client_state_locked(
+        &self,
+    ) -> Result<super::oauth_config::CloudOAuthConfigView, AppError> {
+        use super::oauth_config::*;
+        let config = self.config.as_ref().ok_or_else(|| {
+            AppError::new(
+                "CLOUD_OAUTH_CONFIG_UNSUPPORTED",
+                ErrorKind::Unsupported,
+                "当前运行环境不支持导入 OAuth 配置",
+                false,
+            )
+        })?;
+        let mut state = config.state();
+        state.blocked_reason = if self.attempts.has_live() {
+            Some(CloudOAuthConfigBlockedReason::AuthorizationInProgress)
+        } else if self
+            .repo
+            .list_accounts()
+            .await?
+            .iter()
+            .any(|account| account.connected)
+        {
+            Some(CloudOAuthConfigBlockedReason::ConnectedAccounts)
+        } else {
+            None
+        };
+        state.change_allowed = state.blocked_reason.is_none();
+        Ok(state)
+    }
+
+    pub async fn import_oauth_client_json(
+        &self,
+        bytes: &[u8],
+    ) -> Result<super::oauth_config::CloudOAuthConfigView, AppError> {
+        // Own the write and gate until completion even if the IPC caller disappears while
+        // a platform keystore write is running. A persisted client must not diverge from
+        // the client used by the next authorization in this process.
+        if bytes.is_empty() || bytes.len() > 64 * 1024 {
+            return Err(AppError::new(
+                "CLOUD_OAUTH_CONFIG_INVALID",
+                ErrorKind::Validation,
+                "OAuth JSON 文件为空或超过 64 KiB",
+                false,
+            ));
+        }
+        let json = haven_domain::credential::SecretString::new(
+            std::str::from_utf8(bytes).map_err(|_| {
+                AppError::new(
+                    "CLOUD_OAUTH_CONFIG_INVALID",
+                    ErrorKind::Validation,
+                    "OAuth JSON 文件不是 UTF-8 文本",
+                    false,
+                )
+            })?,
+        );
+        let service = self.clone();
+        tokio::spawn(async move {
+            service
+                .import_oauth_client_json_owned(json.expose().as_bytes())
+                .await
+        })
+        .await
+        .map_err(|_| {
+            AppError::new(
+                "INTERNAL_ERROR",
+                ErrorKind::Internal,
+                "OAuth 配置导入未完成",
+                false,
+            )
+        })?
+    }
+
+    async fn import_oauth_client_json_owned(
+        &self,
+        bytes: &[u8],
+    ) -> Result<super::oauth_config::CloudOAuthConfigView, AppError> {
+        let _gate = self.config_gate.lock().await;
+        let state = self.oauth_client_state_locked().await?;
+        if !state.change_allowed {
+            return Err(AppError::new(
+                "CLOUD_OAUTH_CONFIG_BUSY",
+                ErrorKind::Conflict,
+                "请先结束授权并断开全部云盘账户，再更换 OAuth 客户端",
+                false,
+            ));
+        }
+        self.config
+            .as_ref()
+            .expect("checked configuration port")
+            .import_json(bytes)
+            .await?;
+        self.oauth_client_state_locked().await
     }
 
     /// 全部账户（含断开墓碑）；断开与否由 `connected` 事实表达。
@@ -82,6 +195,7 @@ impl CloudStorageService {
         &self,
         request: CloudConnectBeginRequest,
     ) -> Result<CloudConnectAttemptView, AppError> {
+        let _config_gate = self.config_gate.lock().await;
         let anchor = match request.account_id.as_deref() {
             None => OAuthAttemptAnchor::Absent,
             Some(raw) => {

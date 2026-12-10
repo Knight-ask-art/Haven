@@ -221,4 +221,32 @@ describe("library cursor pagination", () => {
       .rejects.toThrow("没有可用的阅读定位")
     expect(markCompletedProgress).not.toHaveBeenCalledWith(expect.objectContaining({ mediaItemId: "work-2" }))
   })
+
+  it("completes a new book with the locator issued by its backend action", async () => {
+    const book = card("new-book")
+    book.availableMediaTypes = ["book"]
+    const mediaItemId = "11111111-1111-4111-8111-111111111111"
+    const locator = { version: 1 as const, kind: "book" as const, data: { publicationResource: "backend-issued-book-key", progression: 0, textAnchor: null, formatLocator: null } }
+    book.primaryAction = { kind: "reader", labelHint: "start", editionId: "edition", mediaItemId, locator }
+    const [item] = await loadAllLibraryPages(fakeClient([page([book], null)]))
+    expect(item.progressMediaItemId).toBe(mediaItemId)
+    expect(item.progressLocator).toEqual(locator)
+    await markLibraryItemCompleted(item)
+    expect(markCompletedProgress).toHaveBeenLastCalledWith({ mediaItemId, initialLocator: locator })
+  })
+
+  it("prefers matching progress and never borrows another item's locator", async () => {
+    const book = card("book")
+    book.availableMediaTypes = ["book"]
+    const start = { version: 1 as const, kind: "book" as const, data: { publicationResource: "backend-key", progression: 0, textAnchor: null, formatLocator: null } }
+    const current = { ...start, data: { ...start.data, progression: 0.75, formatLocator: "current-position" } }
+    book.primaryAction = { kind: "reader", labelHint: "start", editionId: "edition", mediaItemId: "item-a", locator: start }
+    book.progress = { mediaItemId: "item-a", completion: "in_progress", progressRatio: 0.75, revision: "r1", updatedAt: "2026-12-01T00:00:00Z", locator: current }
+    const [matching] = await loadAllLibraryPages(fakeClient([page([book], null)]))
+    expect(matching.progressLocator).toEqual(current)
+    book.progress = { ...book.progress!, mediaItemId: "item-b" }
+    const [different] = await loadAllLibraryPages(fakeClient([page([book], null)]))
+    expect(different.progressMediaItemId).toBe("item-a")
+    expect(different.progressLocator).toEqual(start)
+  })
 })

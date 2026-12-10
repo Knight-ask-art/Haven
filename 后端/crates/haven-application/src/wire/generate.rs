@@ -9,6 +9,8 @@ use ts_rs::{Config, TS};
 
 use super::cloud_storage::*;
 use super::dto::*;
+use super::source_rule::*;
+use super::source_validation::*;
 
 /// 生成完整 wire.ts 内容（不含文件 IO）。
 pub fn generate_wire_bindings() -> String {
@@ -137,6 +139,7 @@ pub fn generate_wire_bindings() -> String {
         ComicProgressMigrationRevertResultDto::export_to_string(&config).unwrap(),
         EditionAvailabilityDto::export_to_string(&config).unwrap(),
         EditionSummaryDto::export_to_string(&config).unwrap(),
+        SourceReferenceDto::export_to_string(&config).unwrap(),
         EditionDetailDto::export_to_string(&config).unwrap(),
         MediaItemStatusDto::export_to_string(&config).unwrap(),
         MediaItemSummaryDto::export_to_string(&config).unwrap(),
@@ -172,6 +175,24 @@ pub fn generate_wire_bindings() -> String {
         SourceEndpointSetRequest::export_to_string(&config).unwrap(),
         SourceEndpointSetResult::export_to_string(&config).unwrap(),
         SourceAddRequest::export_to_string(&config).unwrap(),
+        SourceConfigurationDto::export_to_string(&config).unwrap(),
+        SourceM3uImportRequest::export_to_string(&config).unwrap(),
+        SourceM3uImportResult::export_to_string(&config).unwrap(),
+        SourceRuleKindDto::export_to_string(&config).unwrap(),
+        SourceRuleFormatDto::export_to_string(&config).unwrap(),
+        SourceRuleImportRequest::export_to_string(&config).unwrap(),
+        SourceRuleImportResult::export_to_string(&config).unwrap(),
+        ComicChapterProbeActionDto::export_to_string(&config).unwrap(),
+        SourceRuleChapterProbeRequest::export_to_string(&config).unwrap(),
+        SourceRuleChapterProbeResult::export_to_string(&config).unwrap(),
+        SourceValidationRequest::export_to_string(&config).unwrap(),
+        SourceValidationCancelRequest::export_to_string(&config).unwrap(),
+        SourceValidationCancelResult::export_to_string(&config).unwrap(),
+        SourceValidationStageDto::export_to_string(&config).unwrap(),
+        SourceValidationOutcomeDto::export_to_string(&config).unwrap(),
+        SourceValidationReasonDto::export_to_string(&config).unwrap(),
+        SourceValidationStageResultDto::export_to_string(&config).unwrap(),
+        SourceValidationResultDto::export_to_string(&config).unwrap(),
         SourceAddResult::export_to_string(&config).unwrap(),
         SourceUpdateRequest::export_to_string(&config).unwrap(),
         SourceUpdateResult::export_to_string(&config).unwrap(),
@@ -179,6 +200,11 @@ pub fn generate_wire_bindings() -> String {
         SourceRemoveResult::export_to_string(&config).unwrap(),
         SourceSetCredentialRequest::export_to_string(&config).unwrap(),
         SourceWorkImportRequest::export_to_string(&config).unwrap(),
+        SourceCandidateAssessRequest::export_to_string(&config).unwrap(),
+        SourceCandidateStageDto::export_to_string(&config).unwrap(),
+        SourceStageHealthDto::export_to_string(&config).unwrap(),
+        SourceContentQualityDto::export_to_string(&config).unwrap(),
+        SourceCandidateAssessmentDto::export_to_string(&config).unwrap(),
         SourceWorkImportResult::export_to_string(&config).unwrap(),
         SearchSourceStartRequest::export_to_string(&config).unwrap(),
         SearchStartResultDto::export_to_string(&config).unwrap(),
@@ -205,6 +231,9 @@ pub fn generate_wire_bindings() -> String {
         TrendingItemDto::export_to_string(&config).unwrap(),
         TrendingBoardDto::export_to_string(&config).unwrap(),
         TrendingBoardsDto::export_to_string(&config).unwrap(),
+        CloudOAuthClientSourceDto::export_to_string(&config).unwrap(),
+        CloudOAuthClientBlockedReasonDto::export_to_string(&config).unwrap(),
+        CloudOAuthClientStateDto::export_to_string(&config).unwrap(),
         AppDirectoryKindDto::export_to_string(&config).unwrap(),
         AppDirectoryDto::export_to_string(&config).unwrap(),
         ThirdPartyNoticeDto::export_to_string(&config).unwrap(),
@@ -376,15 +405,31 @@ pub fn generate_wire_bindings() -> String {
         AiSettingsRecommendationGenerateRequest::export_to_string(&config).unwrap(),
         AiSettingsRecommendationDto::export_to_string(&config).unwrap(),
         AgentTraceEventKindDto::export_to_string(&config).unwrap(),
+        AgentTraceScopeDto::export_to_string(&config).unwrap(),
         AgentTraceGetRequest::export_to_string(&config).unwrap(),
         AgentTraceEventDto::export_to_string(&config).unwrap(),
         AgentTraceGetResultDto::export_to_string(&config).unwrap(),
+        // AI 工作台会话历史（UX-03）：只有展示状态，没有 digest / 令牌 / 设置值
+        AiConversationRoleDto::export_to_string(&config).unwrap(),
+        AiConversationMessageStatusDto::export_to_string(&config).unwrap(),
+        AiConversationMessageDto::export_to_string(&config).unwrap(),
+        AiConversationDto::export_to_string(&config).unwrap(),
+        AiConversationSummaryDto::export_to_string(&config).unwrap(),
+        AiConversationListResultDto::export_to_string(&config).unwrap(),
+        AiConversationGetRequest::export_to_string(&config).unwrap(),
+        AiConversationMessageInputDto::export_to_string(&config).unwrap(),
+        AiConversationSaveRequest::export_to_string(&config).unwrap(),
+        AiConversationSaveResultDto::export_to_string(&config).unwrap(),
+        AiConversationDeleteRequest::export_to_string(&config).unwrap(),
+        AiConversationMutationResultDto::export_to_string(&config).unwrap(),
         // TVBox / FongMi 配置预览（Film/TV Provider 基础切片）
         TvboxConfigImplementationKindDto::export_to_string(&config).unwrap(),
         TvboxConfigPreviewRequest::export_to_string(&config).unwrap(),
         TvboxConfigPreviewDto::export_to_string(&config).unwrap(),
         TvboxConfigSaveRequest::export_to_string(&config).unwrap(),
         TvboxConfigSaveResult::export_to_string(&config).unwrap(),
+        TvboxSiteImportRowDto::export_to_string(&config).unwrap(),
+        TvboxSiteImportStatusDto::export_to_string(&config).unwrap(),
         CloudConnectStatusDto::export_to_string(&config).unwrap(),
         CloudAccountDto::export_to_string(&config).unwrap(),
         CloudConnectAttemptDto::export_to_string(&config).unwrap(),
@@ -799,12 +844,27 @@ mod tests {
 
         // 保存请求只有用户输入（显示名 + 地址）；响应只有 schemaVersion、稳定 sourceId
         // 与同一份预览摘要。地址**必须**留在请求方向，响应里不得出现。
-        assert!(
-            block.contains(
-                "export type TvboxConfigSaveRequest = { displayName: string, url: string, };"
-            ),
-            "保存请求必须只有 displayName 与 url 两个字段"
-        );
+        let save_request = block
+            .split_once("export type TvboxConfigSaveRequest = ")
+            .expect("生成物缺少 TVBox 保存请求")
+            .1
+            .split("\nexport type ")
+            .next()
+            .unwrap();
+        for field in [
+            "displayName: string",
+            "url: string",
+            "sourceId?: string",
+            "expectedRevision?: string",
+        ] {
+            assert!(save_request.contains(field), "保存请求缺少字段 {field}");
+        }
+        for forbidden in ["header:", "raw:", "body:", "allowDisabled:"] {
+            assert!(
+                !save_request.contains(forbidden),
+                "保存请求不得包含 {forbidden}"
+            );
+        }
 
         let save_tail = &block[block
             .find("export type TvboxConfigSaveResult = ")
@@ -818,6 +878,9 @@ mod tests {
             "schemaVersion: 1",
             "sourceId: string",
             "preview: TvboxConfigPreviewDto",
+            "childSourceIds: Array<string>",
+            "sites: Array<TvboxSiteImportRowDto>",
+            "cacheSaved: boolean",
         ] {
             assert!(
                 save_result.contains(expected),

@@ -29,6 +29,11 @@
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--ring) 16%, transparent);
 }
 
+.search-results__search-wrap select[aria-label="搜索分类"] {
+  height: 48px;
+  border-radius: 14px;
+}
+
 .search-results__search-wrap > div > button {
   min-height: 40px;
   padding-inline: 14px;
@@ -353,6 +358,9 @@
   flex-basis: 150px;
 }
 
+.search-result-card--source .search-result-card__cover { align-self: flex-start; }
+.search-result-card--source > .search-results__action { align-self: flex-end; }
+
 .search-result-card__source-name {
   overflow: hidden;
   max-width: 100%;
@@ -488,7 +496,7 @@
   outline-offset: 3px;
 }
 
-@media (max-width: 900px) {
+@media (max-width: 1100px) {
   .search-results-page {
     padding-inline: 24px;
   }
@@ -545,3 +553,5 @@
     transition: none;
   }
 }
+.search-trending-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr)); gap: 24px; }
+.search-trending-grid--single { width: 100%; max-width: 720px; }

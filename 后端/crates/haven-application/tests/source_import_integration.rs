@@ -1398,6 +1398,7 @@ async fn personal_m3u_import_preserves_scope_through_capability_and_stream_open(
         assert!(summaries.items[0].can_online_read);
         let facts = StreamService::new(fixture.repos.clone())
             .prepare(SessionOpenRequest {
+                resource_id: None,
                 media_item_id: imported.media_item_id.to_string(),
                 engine: SessionEngineDto::Playback,
             })
@@ -1530,6 +1531,24 @@ async fn opds_import_does_not_fetch_or_create_an_epub() {
         .expect("Gutenberg OPDS candidate should import metadata");
 
     assert_remote_resource(&fixture.repos, &imported, "opds_gutenberg", entry_url).await;
+    let dedupe = format!("opds_gutenberg\u{1}{entry_url}");
+    assert_eq!(
+        fixture
+            .repos
+            .id_for_source_ref("opds_gutenberg", &dedupe)
+            .await
+            .unwrap(),
+        Some(imported.work_id)
+    );
+    let repeated = fixture
+        .service
+        .import_opds_candidate("opds_gutenberg", entry_url)
+        .await
+        .unwrap();
+    assert_eq!(
+        repeated, imported,
+        "the pre-existing Gutenberg provider reference must be reused"
+    );
     assert_eq!(fixture.catalog.detail_count(), 1);
     assert!(
         fs::read_dir(temp.path())
@@ -1546,7 +1565,7 @@ async fn unsupported_custom_opds_import_is_rejected_before_network_access() {
         .service
         .import_opds_candidate("custom_example", "https://example.invalid/book.opds")
         .await
-        .expect_err("custom OPDS has no controlled acquisition provider");
+        .expect_err("unregistered OPDS must be rejected");
 
     assert_eq!(err.code().as_str(), "SOURCE_IMPORT_UNSUPPORTED");
     assert_eq!(

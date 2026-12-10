@@ -20,3 +20,4 @@ the same state.
 
 - [GitHub Workflow](github.md)
 - [Release and Rollback](release-and-rollback.md)
+- [Windows First-run Acceptance](windows-first-run.md)

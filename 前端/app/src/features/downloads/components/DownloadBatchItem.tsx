@@ -1,3 +1,4 @@
+import { useState } from "react"
 import type { DownloadTaskDto } from "@/lib/ipc/generated/wire"
 import { cn } from "@/lib/utils"
 import { DownloadTaskList } from "./DownloadTaskList"
@@ -6,6 +7,7 @@ interface DownloadBatchItemProps {
   batchId: string
   title: string
   tasks: DownloadTaskDto[]
+  matchingTasks?: DownloadTaskDto[]
   pendingTaskIds?: ReadonlySet<string>
   onPause?: (id: string) => void
   onResume?: (id: string) => void
@@ -33,6 +35,7 @@ export function summarizeDownloadBatch(tasks: DownloadTaskDto[]) {
 export function DownloadBatchItem({
   title,
   tasks,
+  matchingTasks = tasks,
   pendingTaskIds,
   onPause,
   onResume,
@@ -47,6 +50,10 @@ export function DownloadBatchItem({
   const isCompleted = completed === total && total > 0
   const isFailed = failed > 0 && completed + failed === total
 
+  const filtered = matchingTasks.length !== tasks.length
+  const filterKey = filtered ? JSON.stringify(matchingTasks.map(task => task.taskId)) : null
+  const [expandedFilterKey, setExpandedFilterKey] = useState<string | null>(null)
+  const showAll = filtered && filterKey === expandedFilterKey
   return (
     <div className="rounded-xl border bg-card p-4 shadow-sm">
       <div className="flex items-center justify-between">
@@ -67,10 +74,12 @@ export function DownloadBatchItem({
         {active > 0 ? `${active} 正在处理` : isCompleted ? "全部完成" : `${failed > 0 ? `${failed} 失败` : ""}`}
       </div>
       <details className="mt-3">
-        <summary className="cursor-pointer text-xs text-muted-foreground hover:text-foreground">展开 {total} 个子任务</summary>
+        <summary className="cursor-pointer text-xs text-muted-foreground hover:text-foreground">{filtered ? `匹配 ${matchingTasks.length} 项 · 全批 ${total} 项` : `展开 ${total} 个子任务`}</summary>
         <div className="mt-3">
+          {filtered && <button type="button" className="mb-2 text-xs font-semibold text-primary" aria-pressed={showAll}
+            onClick={() => setExpandedFilterKey(showAll ? null : filterKey)}>{showAll ? "仅查看匹配项" : "查看全批子任务"}</button>}
           <DownloadTaskList
-            tasks={tasks}
+            tasks={showAll ? tasks : matchingTasks}
             pendingTaskIds={pendingTaskIds}
             onPause={onPause}
             onResume={onResume}

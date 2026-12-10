@@ -814,6 +814,21 @@ const searchableBuiltinSourceIds = new Set([
   "crossref",
   "openalex",
   "cms10",
+  // Native participants/catalog routes use the fixed video provider table.
+  "cms10_360",
+  "cms10_ikun",
+  "cms10_modu",
+  "cms10_uku",
+  "cms10_xinlang",
+  "cms10_haohua",
+  "cms10_hongniu",
+  "cms10_jinying",
+  "cms10_guangsu",
+  // Real public-content adapters share the normal import/session/download ports.
+  "guwendao",
+  "kuaikan",
+  "webtoon",
+  "xkcd",
   "m3u",
   "opds_gutenberg",
 ]);
@@ -1105,6 +1120,23 @@ async function verifyMockConsumption(): Promise<void> {
     if (searchEvents[i].sequence <= searchEvents[i - 1].sequence) {
       throw new Error("search.sequence 必须严格递增");
     }
+  }
+  // Preview must exercise the actual opt-in flow without any external HTTP requests.
+  const videoPreview = new MockHavenClient();
+  const previewEvents = async () => {
+    const events: SearchSourceEvent[] = [];
+    await videoPreview.searchSourceStart({ query:"影视预演", category:"video", limitPerSource:null }, e => events.push(e));
+    await new Promise(resolve => setTimeout(resolve, 0));
+    return events;
+  };
+  const noVideo = (e: SearchSourceEvent) => e.kind === "warning" && e.data.code === "NO_VIDEO_PLAYBACK_SOURCE";
+  if (!(await previewEvents()).some(noVideo)) throw new Error("未配置时应展示影视源入口");
+  await videoPreview.sourceRegistrySet({ sourceId:"cms10_ikun", enabled:false });
+  await videoPreview.sourceRegistryApplyVideoPreset();
+  const optedIn = await previewEvents();
+  if (optedIn.some(noVideo) || !optedIn.some(e => e.kind === "source_result" && e.data.sourceId === "cms10_360")
+    || optedIn.some(e => e.data.sourceId === "cms10_ikun" || e.data.works.length > 0)) {
+    throw new Error("影视预览必须尊重停用设置且不得伪造匹配或播放成功");
   }
   // 同查询重复启动 → 幂等合并（同步二次调用，首个操作必然仍登记中）；
   // 不同查询 → 新操作。取消未知操作 → RESOURCE_NOT_FOUND。

@@ -6,33 +6,896 @@
   min-width: 0;
   flex-direction: column;
   overflow: hidden;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--haven-settings-foreground);
+}
+
+/* Single-row ultra-minimal top bar floating directly on warm paper */
+.haven-ai-workbench__toolbar {
+  position: relative;
+  z-index: 15;
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 4px 14px;
+  border-bottom: 0;
+}
+
+.haven-ai-workbench__toolbar-left {
+  display: flex;
+  min-width: 0;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: 8px;
+}
+
+.haven-ai-workbench__session-picker-wrap {
+  position: relative;
+  min-width: 0;
+  max-width: min(360px, 100%);
+}
+
+.haven-ai-workbench__session-trigger {
+  display: inline-flex;
+  max-width: 100%;
+  height: 34px;
+  align-items: center;
+  gap: 6px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  padding: 0 10px;
+  color: var(--haven-settings-foreground);
+  font-size: 14px;
+  font-weight: 500;
+  letter-spacing: -0.01em;
+  transition: background-color 160ms ease, color 160ms ease;
+}
+
+.haven-ai-workbench__session-trigger:hover {
+  background: var(--haven-settings-card-hover);
+}
+
+.haven-ai-workbench__session-trigger span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.haven-ai-workbench__session-trigger svg {
+  flex: 0 0 auto;
+  color: var(--haven-settings-muted);
+  transition: transform 160ms ease;
+}
+
+.haven-ai-workbench__session-trigger[aria-expanded="true"] svg {
+  transform: rotate(180deg);
+}
+
+.haven-ai-workbench__new-btn {
+  display: inline-flex;
+  height: 32px;
+  width: 32px;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--haven-settings-border);
+  border-radius: 9px;
+  background: var(--haven-settings-card);
+  color: var(--haven-settings-muted-strong);
+  transition: background-color 160ms ease, color 160ms ease, border-color 160ms ease;
+}
+
+.haven-ai-workbench__new-btn:hover:not(:disabled) {
+  background: var(--haven-settings-card-hover);
+  color: var(--haven-settings-foreground);
+}
+
+.haven-ai-workbench__new-btn:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+
+.haven-ai-workbench__back-btn {
+  display: inline-flex;
+  height: 32px;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid var(--haven-settings-border);
+  border-radius: 999px;
+  background: var(--haven-settings-card);
+  padding: 0 12px;
+  color: var(--haven-settings-foreground);
+  font-size: 12px;
+  font-weight: 500;
+  transition: background-color 160ms ease, border-color 160ms ease;
+}
+
+.haven-ai-workbench__back-btn:hover {
+  background: var(--haven-settings-card-hover);
+}
+
+.haven-ai-workbench__actions {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 4px;
+}
+
+.haven-ai-workbench__actions button {
+  display: inline-flex;
+  width: auto;
+  height: 32px;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  background: transparent;
+  padding: 0 10px;
+  color: var(--haven-settings-muted-strong);
+  font-size: 13px;
+  font-weight: 500;
+  transition: background-color 160ms ease, color 160ms ease, border-color 160ms ease;
+}
+
+.haven-ai-workbench__actions button svg {
+  flex: 0 0 auto;
+  width: 15px;
+  height: 15px;
+}
+
+.haven-ai-workbench__actions button:hover:not(:disabled) {
+  background: var(--haven-settings-card-hover);
+  color: var(--haven-settings-foreground);
+}
+
+.haven-ai-workbench__actions button[aria-pressed="true"] {
+  border-color: var(--haven-settings-border);
+  background: var(--haven-settings-card);
+  color: var(--haven-settings-foreground);
+  box-shadow: 0 1px 3px rgb(0 0 0 / 0.05);
+}
+
+.haven-ai-workbench__actions button:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+
+.haven-ai-workbench button:focus-visible,
+.haven-ai-workbench summary:focus-visible {
+  outline: 2px solid var(--haven-settings-primary);
+  outline-offset: 2px;
+}
+
+/* Session history popover anchored to toolbar left */
+.haven-ai-workbench__popover {
+  position: absolute;
+  top: calc(100% + 8px);
+  left: 0;
+  z-index: 30;
+  width: min(340px, calc(100vw - 48px));
+  overflow: hidden;
+  border: 1px solid var(--haven-settings-border);
+  border-radius: 16px;
+  background: var(--haven-settings-card);
+  box-shadow: 0 16px 40px rgb(29 29 27 / 0.12);
+  color: var(--haven-settings-foreground);
+}
+
+.haven-ai-workbench__popover-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  border-bottom: 1px solid var(--haven-settings-border-subtle);
+  padding: 12px 14px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.haven-ai-workbench__popover-header small {
+  color: var(--haven-settings-muted);
+  font-size: 11px;
+  font-weight: 400;
+}
+
+.haven-ai-workbench__popover-list {
+  display: grid;
+  max-height: min(320px, 48vh);
+  gap: 4px;
+  overflow-y: auto;
+  padding: 8px;
+}
+
+.haven-ai-workbench__popover-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  border-radius: 10px;
+  padding: 4px 6px;
+  transition: background-color 140ms ease;
+}
+
+.haven-ai-workbench__popover-row:hover {
+  background: var(--haven-settings-card-hover);
+}
+
+.haven-ai-workbench__popover-row[data-active="true"] {
+  background: var(--haven-settings-primary-10);
+}
+
+.haven-ai-workbench__popover-select {
+  min-width: 0;
+  flex: 1 1 auto;
+  padding: 4px 6px;
+  text-align: left;
+}
+
+.haven-ai-workbench__popover-select strong {
+  display: block;
+  overflow: hidden;
+  color: var(--haven-settings-foreground);
+  font-size: 13px;
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.haven-ai-workbench__popover-select span {
+  display: block;
+  margin-top: 2px;
+  overflow: hidden;
+  color: var(--haven-settings-muted);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.haven-ai-workbench__popover-delete {
+  flex: 0 0 auto;
+  border-radius: 7px;
+  padding: 5px 8px;
+  color: var(--haven-settings-danger);
+  font-size: 11px;
+  font-weight: 500;
+  opacity: 0.78;
+  transition: opacity 140ms ease, background-color 140ms ease;
+}
+
+.haven-ai-workbench__popover-delete:hover:not(:disabled) {
+  background: var(--haven-settings-danger-06);
+  opacity: 1;
+}
+
+.haven-ai-workbench__popover-empty {
+  padding: 18px 14px;
+  color: var(--haven-settings-muted);
+  font-size: 12px;
+  line-height: 1.6;
+  text-align: center;
+}
+
+/* Editorial Welcome Hero (empty / new conversation state — keeps composer mounted at same slot) */
+.haven-ai-workbench__welcome-stage {
+  align-items: center;
+  justify-content: center;
+  gap: 24px;
+  overflow-y: auto;
+  padding: 16px 12px 24px;
+}
+
+.haven-ai-workbench__welcome-hero {
+  width: 100%;
+  max-width: 680px;
+  text-align: center;
+}
+
+.haven-ai-workbench__welcome-kicker {
+  margin: 0;
+  color: var(--haven-settings-muted);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+}
+
+.haven-ai-workbench__welcome-hero h3 {
+  margin: 10px 0 0;
+  color: var(--haven-settings-foreground);
+  font-size: clamp(24px, 3vw, 31px);
+  font-weight: 700;
+  letter-spacing: -0.028em;
+  line-height: 1.2;
+  text-wrap: balance;
+}
+
+.haven-ai-workbench__welcome-hero p:last-child {
+  margin: 10px auto 0;
+  max-width: 480px;
+  color: var(--haven-settings-muted-strong);
+  font-size: 13.5px;
+  line-height: 1.65;
+}
+
+.haven-ai-workbench__starters {
+  display: grid;
+  width: 100%;
+  max-width: 680px;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.haven-ai-workbench__starter-card {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 5px;
+  border: 1px solid var(--haven-settings-border);
+  border-radius: 16px;
+  background: var(--haven-settings-card);
+  padding: 15px 16px;
+  text-align: left;
+  transition: transform 160ms ease, border-color 160ms ease, background-color 160ms ease, box-shadow 160ms ease;
+}
+
+.haven-ai-workbench__starter-card:hover:not(:disabled) {
+  transform: translateY(-1px);
+  border-color: var(--haven-settings-primary-35);
+  background: var(--haven-settings-card-hover);
+  box-shadow: 0 6px 18px rgb(29 29 27 / 0.05);
+}
+
+.haven-ai-workbench__starter-card:active:not(:disabled) {
+  transform: scale(0.99);
+}
+
+.haven-ai-workbench__starter-card:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
+}
+
+.haven-ai-workbench__starter-card strong {
+  color: var(--haven-settings-foreground);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.haven-ai-workbench__starter-card span {
+  color: var(--haven-settings-muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+/* Open-paper editorial conversation stream */
+.haven-ai-workbench__messages {
+  width: 100%;
+  max-width: 720px;
+  margin: 0 auto;
+  padding: 16px 8px 24px;
+  scrollbar-gutter: stable;
+}
+
+.haven-ai-workbench__user-msg {
+  max-width: 78%;
+  border-radius: 18px;
+  background: color-mix(in srgb, var(--haven-settings-foreground) 7%, var(--haven-settings-background));
+  padding: 11px 16px;
+  color: var(--haven-settings-foreground);
+  font-size: 14px;
+  line-height: 1.65;
+  white-space: pre-wrap;
+}
+
+.haven-ai-workbench__assistant-block {
+  width: 100%;
+  max-width: 100%;
+  space-y: 12px;
+}
+
+.haven-ai-workbench__assistant-byline {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 6px;
+  color: var(--haven-settings-muted);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.haven-ai-workbench__assistant-copy {
+  color: var(--haven-settings-foreground);
+  font-size: 14px;
+  line-height: 1.72;
+  white-space: pre-wrap;
+}
+
+.haven-ai-workbench__assistant-warning {
+  border-left: 3px solid var(--haven-settings-warning);
+  border-radius: 0 12px 12px 0;
+  background: color-mix(in srgb, var(--haven-settings-warning) 9%, var(--haven-settings-card));
+  padding: 11px 15px;
+  color: var(--haven-settings-foreground);
+  font-size: 13px;
+  line-height: 1.65;
+  white-space: pre-wrap;
+}
+
+/* Elevated Floating Composer (shared between hero and active conversation) */
+.haven-ai-workbench__composer {
+  width: 100%;
+  max-width: 720px;
+  margin: 0 auto;
+  padding: 10px 8px 4px;
+  border: 0;
+  background: transparent;
+}
+
+.haven-ai-workbench__composer--hero {
+  max-width: 680px;
+  padding: 0;
+}
+
+.haven-ai-workbench__composer-box {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  border: 1px solid var(--haven-settings-border);
+  border-radius: 22px;
+  background: var(--haven-settings-card);
+  padding: 16px 16px 12px 18px;
+  box-shadow: 0 10px 30px rgb(29 29 27 / 0.06);
+  transition: border-color 160ms ease, box-shadow 160ms ease;
+}
+
+.dark .haven-ai-workbench__composer-box {
+  box-shadow: 0 12px 32px rgb(0 0 0 / 0.28);
+}
+
+.haven-ai-workbench__composer-box:focus-within {
+  border-color: var(--haven-settings-primary-40);
+  box-shadow: 0 12px 34px rgb(29 29 27 / 0.08), 0 0 0 3px var(--haven-settings-primary-10);
+}
+
+.haven-ai-workbench__composer textarea {
+  width: 100%;
+  min-width: 0;
+  resize: none;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  color: var(--haven-settings-foreground);
+  font-size: 14px;
+  line-height: 1.6;
+  outline: none;
+}
+
+.haven-ai-workbench__composer textarea::placeholder {
+  color: var(--haven-settings-muted);
+  opacity: 0.9;
+}
+
+.haven-ai-workbench__composer-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 2px;
+}
+
+.haven-ai-workbench__composer-meta {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.haven-ai-workbench__provider-pill {
+  display: inline-flex;
+  max-width: 100%;
+  align-items: center;
+  gap: 7px;
+  border-radius: 999px;
+  background: var(--haven-settings-background);
+  padding: 5px 11px;
+  color: var(--haven-settings-muted-strong);
+  font-size: 12px;
+  font-weight: 500;
+  transition: background-color 150ms ease, color 150ms ease;
+}
+
+button.haven-ai-workbench__provider-pill:hover:not(:disabled) {
+  background: var(--haven-settings-card-hover);
+  color: var(--haven-settings-foreground);
+}
+
+.haven-ai-workbench__provider-pill span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.haven-ai-workbench__provider-dot {
+  width: 7px;
+  height: 7px;
+  flex: 0 0 auto;
+  border-radius: 999px;
+  background: var(--haven-settings-muted);
+}
+
+.haven-ai-workbench__provider-dot[data-tone="ready"] {
+  background: var(--haven-settings-primary);
+}
+
+.haven-ai-workbench__provider-dot[data-tone="warning"] {
+  background: var(--haven-settings-warning);
+}
+
+.haven-ai-workbench__composer-send {
+  display: inline-flex;
+  height: 36px;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border-radius: 999px;
+  background: var(--haven-settings-strong-surface);
+  padding: 0 16px;
+  color: var(--haven-settings-strong-foreground);
+  font-size: 12.5px;
+  font-weight: 600;
+  transition: opacity 150ms ease, transform 140ms ease;
+}
+
+.haven-ai-workbench__composer-send:hover:not(:disabled) {
+  opacity: 0.9;
+}
+
+.haven-ai-workbench__composer-send:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+.haven-ai-workbench__composer-send:disabled {
+  cursor: not-allowed;
+  opacity: 0.36;
+}
+
+.haven-ai-workbench__composer-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+  padding: 8px 6px 0;
+  color: var(--haven-settings-muted);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.haven-ai-workbench__composer-foot-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Elevated Setting Proposal Card */
+.haven-proposal-card {
+  width: 100%;
   border: 1px solid var(--haven-settings-border);
   border-radius: 20px;
   background: var(--haven-settings-card);
-  color: var(--haven-settings-foreground);
+  padding: 20px 22px 18px;
+  text-align: left;
+  box-shadow: 0 8px 26px rgb(29 29 27 / 0.05);
 }
-.haven-ai-workbench__toolbar { display: flex; flex: 0 0 auto; align-items: center; gap: 16px; padding: 20px 24px; border-bottom: 1px solid var(--haven-settings-border-subtle); }
-.haven-ai-workbench__title { flex: 1; min-width: 0; }
-.haven-ai-workbench__title h2 { margin: 0; font-size: 18px; font-weight: 600; }
-.haven-ai-workbench__title p { margin: 4px 0 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--haven-settings-muted-strong); font-size: 12px; }
-.haven-ai-workbench__actions { display: flex; gap: 6px; flex: 0 0 auto; }
-.haven-ai-workbench__actions button { display: inline-flex; width: auto; height: 34px; gap: 6px; padding: 0 10px; border: 1px solid var(--haven-settings-control-border); background: transparent; color: var(--haven-settings-muted-strong); font-size: 12px; }
-.haven-ai-workbench__actions button svg { flex: 0 0 auto; width: 16px; height: 16px; }
-.haven-ai-workbench__actions button[aria-pressed="true"] { border-color: var(--haven-settings-primary-40); background: var(--haven-settings-primary-12); color: var(--haven-settings-primary); }
-.haven-ai-workbench__actions button:hover { background: var(--haven-settings-card-hover); color: var(--haven-settings-foreground); }
-.haven-ai-workbench button:focus-visible { outline: 2px solid var(--haven-settings-primary); outline-offset: 3px; }
-.haven-ai-workbench__context { display: flex; flex: 0 0 auto; justify-content: space-between; align-items: center; gap: 12px; padding: 12px 24px; color: var(--haven-settings-muted-strong); font-size: 11px; }
-.haven-ai-workbench__context button { display: inline-flex; align-items: center; gap: 6px; color: var(--haven-settings-primary); }
-.haven-ai-workbench__messages { width: 100%; max-width: 800px; margin: 0 auto; padding: 20px 24px; scrollbar-gutter: stable; }
-.haven-ai-workbench__suggestions { display: flex; flex-wrap: wrap; gap: 8px; padding-top: 8px; }
-.haven-ai-workbench__suggestions button { display: inline-flex; align-items: center; gap: 8px; padding: 8px 12px; border: 1px solid var(--haven-settings-control-border); border-radius: 10px; color: var(--haven-settings-muted-strong); font-size: 12px; }
-.haven-ai-workbench__suggestions button:hover { background: var(--haven-settings-card-hover); color: var(--haven-settings-foreground); }
-.haven-ai-workbench__composer { width: 100%; max-width: 800px; margin: 0 auto; padding: 16px 24px 20px; border: 0; background: transparent; }
-.haven-ai-workbench__composer > div { align-items: flex-end; min-height: 84px; padding: 12px 14px; background: var(--haven-settings-control); border-color: var(--haven-settings-control-border); }
-.haven-ai-workbench__composer > div:focus-within { outline: 2px solid var(--haven-settings-primary); outline-offset: 2px; border-color: var(--haven-settings-primary); }
-.haven-ai-workbench__composer textarea::placeholder { color: var(--haven-settings-muted-strong); opacity: 1; }
-.haven-ai-workbench__composer textarea { padding: 0; }
-.haven-ai-workbench__composer button[type="submit"] { width: auto; height: 36px; padding: 0 14px; border-radius: 10px; }
+
+.dark .haven-proposal-card {
+  box-shadow: 0 10px 28px rgb(0 0 0 / 0.24);
+}
+
+.haven-proposal-card__kicker {
+  color: var(--haven-settings-muted);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.haven-proposal-card__diff-list {
+  margin-top: 14px;
+  border-top: 1px solid var(--haven-settings-border-subtle);
+}
+
+.haven-proposal-card__diff-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+  border-bottom: 1px solid var(--haven-settings-border-subtle);
+  padding: 10px 2px;
+}
+
+.haven-proposal-card__meta-bar {
+  margin-top: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  color: var(--haven-settings-muted);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.haven-proposal-card__digest {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  word-break: break-all;
+}
+
+/* Recorded backend execution timeline */
+.haven-recorded-trace {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  margin-top: 16px;
+}
+
+.haven-recorded-trace__banner {
+  border: 1px solid var(--haven-settings-border);
+  border-radius: 14px;
+  background: var(--haven-settings-card);
+  padding: 12px 16px;
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.haven-recorded-trace__banner-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--haven-settings-foreground);
+  font-weight: 500;
+}
+
+.haven-recorded-trace__banner-head svg {
+  flex: 0 0 auto;
+  color: var(--haven-settings-muted);
+}
+
+.haven-recorded-trace__scope {
+  margin-top: 6px;
+  color: var(--haven-settings-muted);
+  font-size: 11.5px;
+}
+
+.haven-recorded-trace__scope summary {
+  width: fit-content;
+  cursor: pointer;
+  font-weight: 500;
+}
+
+.haven-recorded-trace__scope p {
+  margin-top: 6px;
+  line-height: 1.6;
+}
+
+.haven-recorded-trace__limit {
+  border: 1px solid color-mix(in srgb, var(--haven-settings-warning) 35%, transparent);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--haven-settings-warning) 10%, var(--haven-settings-card));
+  padding: 10px 14px;
+  color: var(--haven-settings-foreground);
+  font-size: 12px;
+}
+
+.haven-recorded-trace__empty {
+  border: 1px dashed var(--haven-settings-border);
+  border-radius: 16px;
+  background: var(--haven-settings-card);
+  padding: 28px 20px;
+  text-align: center;
+}
+
+.haven-recorded-trace__empty p {
+  color: var(--haven-settings-foreground);
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.haven-recorded-trace__empty span {
+  display: block;
+  margin-top: 6px;
+  color: var(--haven-settings-muted);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.haven-recorded-trace__groups {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.haven-recorded-trace__card {
+  overflow: hidden;
+  border: 1px solid var(--haven-settings-border);
+  border-radius: 18px;
+  background: var(--haven-settings-card);
+  box-shadow: 0 6px 20px rgb(29 29 27 / 0.04);
+}
+
+.haven-recorded-trace__card-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+  border-bottom: 1px solid var(--haven-settings-border-subtle);
+  padding: 14px 18px;
+}
+
+.haven-recorded-trace__card-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.haven-recorded-trace__card-title p {
+  color: var(--haven-settings-foreground);
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.haven-recorded-trace__mono {
+  color: var(--haven-settings-muted);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.haven-recorded-trace__badge {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 999px;
+  padding: 3px 10px;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.haven-recorded-trace__badge[data-tone="success"] {
+  background: var(--haven-settings-primary-12);
+  color: var(--haven-settings-primary);
+}
+
+.haven-recorded-trace__badge[data-tone="warning"] {
+  background: color-mix(in srgb, var(--haven-settings-warning) 14%, transparent);
+  color: var(--haven-settings-warning);
+}
+
+.haven-recorded-trace__badge[data-tone="danger"] {
+  background: var(--haven-settings-danger-15);
+  color: var(--haven-settings-danger);
+}
+
+.haven-recorded-trace__badge[data-tone="muted"] {
+  background: var(--haven-settings-control);
+  color: var(--haven-settings-muted-strong);
+}
+
+.haven-recorded-trace__card-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--haven-settings-muted);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.haven-recorded-trace__duration {
+  border: 1px solid var(--haven-settings-border);
+  border-radius: 999px;
+  background: var(--haven-settings-background);
+  padding: 2px 9px;
+  color: var(--haven-settings-foreground);
+  font-weight: 500;
+}
+
+.haven-recorded-trace__timeline {
+  position: relative;
+  margin: 0;
+  padding: 16px 18px 18px;
+  list-style: none;
+}
+
+.haven-recorded-trace__step {
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding-bottom: 14px;
+}
+
+.haven-recorded-trace__step:last-child {
+  padding-bottom: 0;
+}
+
+.haven-recorded-trace__step:not(:last-child)::before {
+  position: absolute;
+  top: 24px;
+  bottom: 0;
+  left: 11px;
+  width: 1.5px;
+  background: var(--haven-settings-border);
+  content: "";
+}
+
+.haven-recorded-trace__marker {
+  position: relative;
+  z-index: 1;
+  display: inline-flex;
+  width: 24px;
+  height: 24px;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--haven-settings-border);
+  border-radius: 999px;
+  background: var(--haven-settings-background);
+  color: var(--haven-settings-muted-strong);
+}
+
+.haven-recorded-trace__marker[data-tone="success"] {
+  border-color: var(--haven-settings-primary-30);
+  background: var(--haven-settings-primary-12);
+  color: var(--haven-settings-primary);
+}
+
+.haven-recorded-trace__marker[data-tone="warning"] {
+  border-color: color-mix(in srgb, var(--haven-settings-warning) 35%, transparent);
+  background: color-mix(in srgb, var(--haven-settings-warning) 12%, var(--haven-settings-card));
+  color: var(--haven-settings-warning);
+}
+
+.haven-recorded-trace__marker[data-tone="danger"] {
+  border-color: var(--haven-settings-danger-20);
+  background: var(--haven-settings-danger-surface);
+  color: var(--haven-settings-danger);
+}
+
+.haven-recorded-trace__step-row {
+  display: flex;
+  min-width: 0;
+  flex: 1 1 auto;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px 12px;
+  padding-top: 2px;
+}
+
+.haven-recorded-trace__step-label {
+  color: var(--haven-settings-foreground);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.5;
+}
+
+.haven-recorded-trace__step-meta {
+  color: var(--haven-settings-muted);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.5;
+}
+
 /* 紧凑设置导航移到顶部后多占 70px；双行导航再多占 48px，不借用 Dock 安全区。 */
 @media (max-width: 767px) {
   .haven-ai-workbench { height: min(849px, calc(100dvh - 222px)); }
@@ -41,9 +904,10 @@
   .haven-ai-workbench { height: min(849px, calc(100dvh - 270px)); }
 }
 @container (max-width: 620px) {
-  .haven-ai-workbench__toolbar { padding: 16px; gap: 10px; }
+  .haven-ai-workbench__toolbar { padding: 4px 0 12px; gap: 8px; }
   .haven-ai-workbench__actions button { width: 32px; padding: 0; }
   .haven-ai-workbench__actions button span { display: none; }
-  .haven-ai-workbench__messages, .haven-ai-workbench__composer { padding-right: 16px; padding-left: 16px; }
-  .haven-ai-workbench__context { padding-right: 16px; padding-left: 16px; }
+  .haven-ai-workbench__starters { grid-template-columns: minmax(0, 1fr); }
+  .haven-ai-workbench__messages, .haven-ai-workbench__composer { padding-right: 4px; padding-left: 4px; }
+  .haven-ai-workbench__user-msg { max-width: 90%; }
 }

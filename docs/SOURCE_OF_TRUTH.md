@@ -38,14 +38,25 @@ or cloud credential-family semantics. OPDS consumers use one coherent source
 snapshot, bind credentials to the registered HTTPS origin and recheck that
 snapshot after credential resolution before sending.
 
+Search candidates expose `sourceImportable` from the result producer. The UI
+does not derive import support from opaque IDs. This flag describes an import
+path, not verified playback or readable chapters; import still validates detail.
+Search category filtering runs before event emission and candidate caching, so
+display and import indices stay aligned even for multi-category providers.
+
 Local storage locations and cloud drives are separate boundaries. A local
 location is a directory on the user's machine; a cloud drive binds a
 user-authorized account and one chosen folder, and reading a cloud document pins
 a fixed snapshot for that session rather than following a later re-authorization
 or a rewritten remote object. The first implemented cloud provider is Google
 Drive, read-only PDF only: Haven does not upload, delete remote files, sync or
-back up. The OAuth client configuration is a deployment prerequisite, not a
-Haven account. Durable decisions for this boundary are recorded internally but
+back up. A Google Desktop OAuth client is required, not a Haven account. A build
+may supply it, or users can import the Desktop OAuth JSON through the native
+connection page without recompiling. Imported configuration is stored in the
+system credential store and restored before exposing the service; unreadable or
+corrupt saved configuration disables authorization rather than silently falling
+back to a build client. See [Google Drive setup](GOOGLE_DRIVE_SETUP.md). Durable
+decisions for this boundary are recorded internally but
 are not yet published as a public ADR; until one exists, the runtime contracts,
 migrations, Registry and consumers remain the capability authority.
 
@@ -56,8 +67,29 @@ and other reserved destinations remain denied; literal Fake-IP addresses also
 remain denied. Recognized local DNS Fake-IP answers are accepted for hostnames
 and the resolved addresses stay pinned for that request. Fixed metadata, AI,
 and media-resource requests keep their own policies and do not inherit the
-private-address exception. Type-specific HTTPS requirements remain, and source
+private-address exception. User-imported M3U and verified registered CMS resources
+use distinct backend-owned resource families to retain their user-source scope;
+arbitrary source strings or resource UUIDs cannot grant that scope. Typed local
+playlists and compiled TVBox site groups live only in the canonical SourcesPayload;
+raw configuration caches remain diagnostic inputs, never runtime authority.
+Type-specific HTTPS requirements remain, and source
 credentials stay HTTPS-only and bound to the registered origin.
+
+Imported HTML reading rules use the bounded CSS subset compiled by the source
+application model; unsupported executable rules are rejected. Compiled rules
+remain in the same SourcesPayload owner as their source identity and revision.
+Remote Article and Comic sessions pin that revision during preparation and
+revalidate it during reads. Replacing a rule or disabling and re-enabling its
+source invalidates the old session instead of mixing content generations.
+Unknown comic chapters become available only after an explicit, guarded probe;
+the first image must decode within the configured image limits.
+
+Explicit source validation uses a separate read-only snapshot and sealed,
+revision-bound request permit. Configuration, protocol, catalog, detail, sample
+and enabled-state receipts describe their actual outcomes, including unsupported
+and incomplete stages. Per-request cancellation and shared network budgets do
+not enable sources or write library, download or health state. A successful
+sample is evidence for the sampled resource, not complete playback acceptance.
 
 ## Authority matrix
 

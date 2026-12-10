@@ -150,7 +150,7 @@ struct AuthInner {
 
 /// Google Drive 只读授权的桌面运行时；实现 [`CloudDriveAuthPort`]。
 pub struct GoogleDriveAuth {
-    tokens: Arc<dyn OAuthTokensPort>,
+    tokens: std::sync::RwLock<Arc<dyn OAuthTokensPort>>,
     browser: Arc<dyn CloudOAuthBrowserPort>,
     ttl_ms: i64,
     starting: AtomicBool,
@@ -172,7 +172,7 @@ impl GoogleDriveAuth {
         ttl_ms: i64,
     ) -> Self {
         Self {
-            tokens,
+            tokens: std::sync::RwLock::new(tokens),
             browser,
             ttl_ms,
             starting: AtomicBool::new(false),
@@ -184,6 +184,17 @@ impl GoogleDriveAuth {
         self.inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(crate) fn replace_tokens(&self, tokens: Arc<GoogleOAuthTokens>) {
+        *self.tokens.write().unwrap_or_else(|e| e.into_inner()) = tokens;
+    }
+
+    fn tokens(&self) -> Arc<dyn OAuthTokensPort> {
+        self.tokens
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// 单飞预留：同一时刻最多一个未终结尝试；失败不得改动既有状态。
@@ -285,7 +296,7 @@ fn prune_terminal(inner: &mut AuthInner) {
 #[async_trait]
 impl CloudDriveAuthPort for GoogleDriveAuth {
     fn is_configured(&self) -> bool {
-        self.tokens.ensure_configured().is_ok()
+        self.tokens().ensure_configured().is_ok()
     }
     async fn start(&self, scopes: &[String]) -> Result<CloudDriveAuthAttempt, AppError> {
         if scopes.len() > 1
@@ -295,7 +306,8 @@ impl CloudDriveAuthPort for GoogleDriveAuth {
         {
             return Err(scope_rejected());
         }
-        self.tokens.ensure_configured()?;
+        let tokens = self.tokens();
+        tokens.ensure_configured()?;
         let reservation = self.reserve()?;
         let expires_at = deadline_for(UtcMillis::now(), self.ttl_ms);
 
@@ -310,7 +322,7 @@ impl CloudDriveAuthPort for GoogleDriveAuth {
             .map_err(|_| listener_failed("无法读取云盘授权回调端口"))?
             .port();
         let redirect_uri = loopback_redirect_uri(port)?;
-        let url = self.tokens.authorization_url(&redirect_uri, &challenge)?;
+        let url = tokens.authorization_url(&redirect_uri, &challenge)?;
         // 浏览器失败发生在注册尝试之前：listener 仍是局部变量，错误返回即关闭端口。
         tokio::time::timeout(
             REQUEST_READ_TIMEOUT,
@@ -342,7 +354,7 @@ impl CloudDriveAuthPort for GoogleDriveAuth {
         }
         let server = CallbackServer {
             inner: Arc::clone(&self.inner),
-            tokens: Arc::clone(&self.tokens),
+            tokens,
             attempt_id: id.clone(),
             challenge,
             redirect_uri,
@@ -433,7 +445,7 @@ impl CloudDriveAuthPort for GoogleDriveAuth {
         &self,
         refresh_token: &SecretString,
     ) -> Result<CloudDriveCredential, AppError> {
-        self.tokens.refresh(refresh_token).await
+        self.tokens().refresh(refresh_token).await
     }
 }
 

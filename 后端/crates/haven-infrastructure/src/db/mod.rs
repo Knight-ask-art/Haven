@@ -7,6 +7,7 @@
 //! - 迁移在事务内执行，失败回滚
 //! - 本模块不依赖 Tauri，可独立测试
 
+pub mod agent_trace;
 pub mod migrations;
 pub mod repos;
 pub(crate) mod storage_content;

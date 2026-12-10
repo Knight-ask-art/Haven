@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-source-m3u-import"
+description = "Enables the source_m3u_import command without any pre-configured scope."
+commands.allow = ["source_m3u_import"]
+
+[[permission]]
+identifier = "deny-source-m3u-import"
+description = "Denies the source_m3u_import command without any pre-configured scope."
+commands.deny = ["source_m3u_import"]

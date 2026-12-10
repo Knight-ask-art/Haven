@@ -205,6 +205,11 @@ pub(crate) fn save_source_ref_on_conn(
 /// 构造 WHERE 子句与参数（category/media_types/query 过滤；参数顺序与 ?N 占位一致）。
 /// category/media_types 匹配 media_items（category 列由 media_type 推导，同一事实源）。
 /// 序列化失败显式传播（原 unwrap_or_default 会按空串过滤 → 必然空结果）。
+fn single_han_query(query: &str) -> bool {
+    let mut chars = query.trim().chars();
+    matches!(chars.next(), Some('㐀'..='䶿' | '一'..='鿿')) && chars.next().is_none()
+}
+
 fn build_filter(
     category: Option<haven_domain::enums::ContentCategory>,
     media_types: Option<&[haven_domain::enums::MediaType]>,
@@ -214,11 +219,42 @@ fn build_filter(
     let mut params: Vec<String> = Vec::new();
 
     if let Some(category) = category {
+        use haven_domain::enums::ContentCategory;
+        let mut book_refs = Vec::new();
+        if matches!(
+            category,
+            ContentCategory::Book | ContentCategory::Periodical
+        ) {
+            for source in haven_application::services::source_registry::builtin_book_source_ids()? {
+                params.push(source);
+                book_refs.push(format!("?{}", params.len()));
+            }
+        }
+        let book_provenance = if book_refs.is_empty() {
+            "0".to_owned()
+        } else {
+            format!(
+                "EXISTS (SELECT 1 FROM work_source_refs sr WHERE sr.work_id = w.id AND sr.provider IN ({}))",
+                book_refs.join(",")
+            )
+        };
         params.push(enum_to_db_str(&category)?);
+        let category_match = if category == ContentCategory::Book {
+            format!(
+                "(m.category = ?{} OR (m.media_type = 'article' AND {book_provenance}))",
+                params.len()
+            )
+        } else if category == ContentCategory::Periodical {
+            format!(
+                "(m.category = ?{} AND NOT (m.media_type = 'article' AND {book_provenance}))",
+                params.len()
+            )
+        } else {
+            format!("m.category = ?{}", params.len())
+        };
         conditions.push(format!(
             "EXISTS (SELECT 1 FROM media_items m JOIN editions e ON m.edition_id = e.id
-                     WHERE e.work_id = w.id AND m.category = ?{})",
-            params.len()
+                     WHERE e.work_id = w.id AND {category_match})"
         ));
     }
 
@@ -253,14 +289,30 @@ fn build_filter(
         } else {
             let fts_query = tokens
                 .into_iter()
-                .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
+                .map(|token| {
+                    let phrase = haven_common::tokenizer::quote_fts_token(&token);
+                    if token.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+                        format!("{phrase}*")
+                    } else {
+                        phrase
+                    }
+                })
                 .collect::<Vec<_>>()
                 .join(" AND ");
             params.push(fts_query);
-            conditions.push(format!(
+            let fts = format!(
                 "w.rowid IN (SELECT rowid FROM work_fts WHERE work_fts MATCH ?{})",
                 params.len()
-            ));
+            );
+            if single_han_query(query) {
+                // Existing databases index Han bigrams. A literal title fallback
+                // also finds a single character in the middle/end, without rewriting the FTS index.
+                params.push(query.to_owned());
+                let title = params.len();
+                conditions.push(format!("({fts} OR instr(w.canonical_title, ?{title}) > 0 OR instr(w.original_title, ?{title}) > 0)"));
+            } else {
+                conditions.push(fts);
+            }
         }
     }
 
@@ -274,6 +326,58 @@ fn build_filter(
 
 #[async_trait]
 impl WorkRepository for SqliteWorkRepository {
+    async fn remove_from_library(&self, id: WorkId) -> Result<bool, AppError> {
+        self.db.with_tx(|tx| {
+            let id = id.to_string();
+            let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM works WHERE id=?1)", [&id], |r| r.get(0))
+                .map_err(map_db_error("查询待移除作品失败"))?;
+            if !exists { return Ok(false); }
+            let active: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM download_tasks WHERE
+                 (work_id=?1 OR media_item_id IN (SELECT m.id FROM media_items m JOIN editions e ON e.id=m.edition_id WHERE e.work_id=?1)
+                  OR source_resource_id IN (SELECT r.id FROM resources r JOIN media_items m ON m.id=r.media_item_id JOIN editions e ON e.id=m.edition_id WHERE e.work_id=?1))
+                 AND state NOT IN ('completed','failed','cancelled'))", [&id], |r| r.get(0))
+                .map_err(map_db_error("查询作品下载任务失败"))?;
+            if active {
+                return Err(AppError::new("LIBRARY_DOWNLOAD_ACTIVE", ErrorKind::Conflict,
+                    "作品仍有下载任务，请先取消下载再移出媒体库", true));
+            }
+            // Refuse to turn Haven-managed downloads into untracked files. The
+            // explicit offline-management action remains separate from removal.
+            let offline_copy: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM resources r
+                 JOIN media_items m ON m.id=r.media_item_id JOIN editions e ON e.id=m.edition_id
+                 WHERE e.work_id=?1 AND r.availability='offline_available')", [&id], |r| r.get(0))
+                .map_err(map_db_error("查询作品离线副本失败"))?;
+            if offline_copy {
+                return Err(AppError::new("LIBRARY_OFFLINE_COPY_PRESENT", ErrorKind::Conflict,
+                    "已保留作品及其离线副本。请先从下载中心或作品详情定位、清理 Haven 的离线副本，再移出媒体库。", false));
+            }
+            // Keep redirect/check constraints valid until the whole subject set
+            // is removed; FK checking is deferred only inside this transaction.
+            tx.execute_batch("PRAGMA defer_foreign_keys=ON;")
+                .map_err(map_db_error("开启聚合删除事务约束失败"))?;
+            for sql in [
+                "DELETE FROM download_tasks WHERE work_id=?1 OR edition_id IN (SELECT id FROM editions WHERE work_id=?1) OR media_item_id IN (SELECT m.id FROM media_items m JOIN editions e ON e.id=m.edition_id WHERE e.work_id=?1) OR source_resource_id IN (SELECT r.id FROM resources r JOIN media_items m ON m.id=r.media_item_id JOIN editions e ON e.id=m.edition_id WHERE e.work_id=?1)",
+                "DELETE FROM comic_progress_migration_snapshots WHERE source_media_item_id IN (SELECT m.id FROM media_items m JOIN editions e ON e.id=m.edition_id WHERE e.work_id=?1) OR target_media_item_id IN (SELECT m.id FROM media_items m JOIN editions e ON e.id=m.edition_id WHERE e.work_id=?1)",
+                "DELETE FROM comic_progress_subject_members WHERE subject_id IN (SELECT id FROM comic_progress_subjects WHERE work_id=?1) OR media_item_id IN (SELECT m.id FROM media_items m JOIN editions e ON e.id=m.edition_id WHERE e.work_id=?1)",
+                "DELETE FROM comic_progress_subjects WHERE work_id=?1",
+                "DELETE FROM comic_catalog_refresh_outcomes WHERE work_id=?1",
+                "DELETE FROM favorites WHERE work_id=?1 OR edition_id IN (SELECT id FROM editions WHERE work_id=?1) OR media_item_id IN (SELECT m.id FROM media_items m JOIN editions e ON e.id=m.edition_id WHERE e.work_id=?1)",
+                "DELETE FROM progress WHERE work_id=?1",
+                "DELETE FROM markers WHERE work_id=?1",
+                "DELETE FROM history_entries WHERE work_id=?1",
+                "DELETE FROM resources WHERE media_item_id IN (SELECT m.id FROM media_items m JOIN editions e ON e.id=m.edition_id WHERE e.work_id=?1)",
+                "DELETE FROM media_items WHERE edition_id IN (SELECT id FROM editions WHERE work_id=?1)",
+                "DELETE FROM editions WHERE work_id=?1",
+                "DELETE FROM works WHERE id=?1",
+            ] {
+                tx.execute(sql, [&id]).map_err(map_db_error("移出媒体库失败，已回滚"))?;
+            }
+            Ok(true)
+        })
+    }
+
     async fn get(&self, id: WorkId) -> Result<Option<Work>, AppError> {
         let conn = self.db.lock();
         let mut stmt = conn
@@ -403,6 +507,17 @@ impl WorkRepository for SqliteWorkRepository {
         limit: u32,
     ) -> Result<Vec<(f64, Work)>, AppError> {
         let (mut where_sql, filter_params) = build_filter(category, media_types, Some(query))?;
+        let literal = single_han_query(query);
+        let rank_sql = if literal {
+            "0.0"
+        } else {
+            "bm25(work_fts, 10.0, 5.0, 1.0)"
+        };
+        let join_sql = if literal {
+            ""
+        } else {
+            "JOIN work_fts ON work_fts.rowid = w.rowid"
+        };
         // 统一使用类型化参数：bm25 是 REAL，键集比较必须绑定 REAL，
         // 否则 SQLite 会把 REAL 与 TEXT 混型比较导致相等判断失败。
         let mut params: Vec<rusqlite::types::Value> = filter_params
@@ -411,8 +526,8 @@ impl WorkRepository for SqliteWorkRepository {
             .collect();
         if let (Some(rank), Some(id)) = (after_rank, after_id) {
             let keyset = format!(
-                " AND (bm25(work_fts, 10.0, 5.0, 1.0) > ?{r1}
-                      OR (bm25(work_fts, 10.0, 5.0, 1.0) = ?{r2} AND w.id > ?{r3}))",
+                " AND ({rank_sql} > ?{r1}
+                      OR ({rank_sql} = ?{r2} AND w.id > ?{r3}))",
                 r1 = params.len() + 1,
                 r2 = params.len() + 2,
                 r3 = params.len() + 3
@@ -428,11 +543,11 @@ impl WorkRepository for SqliteWorkRepository {
                     w.rating_value, w.rating_scale,
                     w.poster, w.cover, w.backdrop, w.thumbnail,
                     w.created_at, w.updated_at,
-                    bm25(work_fts, 10.0, 5.0, 1.0) AS fts_rank
+                    {rank_sql} AS fts_rank
              FROM works w
-             JOIN work_fts ON work_fts.rowid = w.rowid
+             {join_sql}
              {where_sql}
-             ORDER BY bm25(work_fts, 10.0, 5.0, 1.0) ASC, w.id ASC
+             ORDER BY {rank_sql} ASC, w.id ASC
              LIMIT ?{}",
             params.len() + 1
         );
@@ -569,25 +684,8 @@ mod tests {
         let media_item_id = MediaItemId::new();
         let now = haven_common::UtcMillis::now().0;
         let conn = db.lock();
-        let search_title = haven_common::tokenizer::tokenize(&work.canonical_title).join(" ");
-        conn.execute(
-            "INSERT INTO works (id, canonical_title, original_title, sort_title, work_type, status,
-             release_year, rating_value, rating_scale, created_at, updated_at,
-             search_title, search_original_title, search_body)
-             VALUES (?1, ?2, ?3, ?4, 'fiction', 'completed', ?5, ?6, ?7, ?8, ?8, ?9, '', ?9)",
-            rusqlite::params![
-                work.id.to_string(),
-                work.canonical_title,
-                work.original_title,
-                work.sort_title,
-                work.release_year,
-                work.rating_value,
-                work.rating_scale,
-                work.created_at.0,
-                search_title,
-            ],
-        )
-        .unwrap();
+        // Seed exactly the searchable columns the production repository maintains.
+        save_on_conn(&conn, work).unwrap();
         conn.execute(
             "INSERT INTO editions (id, work_id, title, edition_type, created_at, updated_at)
              VALUES (?1, ?2, '版本', ?3, ?4, ?4)",
@@ -697,6 +795,137 @@ mod tests {
         assert_eq!(error.kind(), ErrorKind::Unsupported);
         assert_eq!(error.user_message(), "当前存储实现不支持读取作品来源引用");
         assert!(!error.retryable());
+    }
+
+    #[tokio::test]
+    async fn library_removal_removes_aggregate_and_source_ref_without_touching_other_work() {
+        let db = Arc::new(Db::open_in_memory().unwrap());
+        let repo = SqliteWorkRepository::new(db.clone());
+        let work = sample_work();
+        let (edition, item) = seed_with_media(&db, &work, MediaType::Episode);
+        let mut other = sample_work();
+        other.id = WorkId::new();
+        seed_with_media(&db, &other, MediaType::Book);
+        repo.save_source_ref("cms10_ikun", "123", work.id)
+            .await
+            .unwrap();
+        {
+            let conn = db.lock();
+            conn.execute(
+                "INSERT INTO favorites(work_id,created_at) VALUES (?1,1)",
+                [work.id.to_string()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO favorites(edition_id,created_at) VALUES (?1,1)",
+                [edition.to_string()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO favorites(media_item_id,created_at) VALUES (?1,1)",
+                [item.to_string()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO favorites(work_id,created_at) VALUES (?1,1)",
+                [other.id.to_string()],
+            )
+            .unwrap();
+            conn.execute("INSERT INTO resources(id,media_item_id,resource_type,locator_kind,locator_json,availability,created_at,updated_at) VALUES ('r1',?1,'hls','http','{}','available',1,1)", [item.to_string()]).unwrap();
+            conn.execute("INSERT INTO progress(id,work_id,edition_id,media_item_id,locator_json,completion,last_active_at,updated_at) VALUES ('p1',?1,?2,?3,'{}','in_progress',1,1)", rusqlite::params![work.id.to_string(),edition.to_string(),item.to_string()]).unwrap();
+        }
+        assert!(repo.remove_from_library(work.id).await.unwrap());
+        assert!(!repo.remove_from_library(work.id).await.unwrap());
+        assert!(repo.get(other.id).await.unwrap().is_some());
+        assert!(
+            repo.id_for_source_ref("cms10_ikun", "123")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let conn = db.lock();
+        assert_eq!(
+            conn.query_row("SELECT count(*) FROM resources", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            conn.query_row("SELECT count(*) FROM progress", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            conn.query_row("SELECT count(*) FROM favorites", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert!(
+            conn.prepare("PRAGMA foreign_key_check")
+                .unwrap()
+                .query([])
+                .unwrap()
+                .next()
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn library_removal_refuses_live_download_then_removes_terminal_task_atomically() {
+        let db = Arc::new(Db::open_in_memory().unwrap());
+        let repo = SqliteWorkRepository::new(db.clone());
+        let work = sample_work();
+        let (edition, item) = seed_with_media(&db, &work, MediaType::Movie);
+        {
+            let conn = db.lock();
+            conn.execute("INSERT INTO resources(id,media_item_id,resource_type,locator_kind,locator_json,availability,created_at,updated_at) VALUES ('r1',?1,'hls','http','{}','available',1,1)", [item.to_string()]).unwrap();
+            conn.execute("INSERT INTO storage_locations(id,provider_type,display_name,root_ref,status,created_at,updated_at) VALUES ('s1','local','disk','test-root','available',1,1)", []).unwrap();
+            conn.execute("INSERT INTO download_tasks(id,work_id,edition_id,media_item_id,source_resource_id,target_storage_id,state,created_at,updated_at) VALUES ('d1',?1,?2,?3,'r1','s1','downloading',1,1)", rusqlite::params![work.id.to_string(),edition.to_string(),item.to_string()]).unwrap();
+        }
+        assert_eq!(
+            repo.remove_from_library(work.id)
+                .await
+                .unwrap_err()
+                .code()
+                .as_str(),
+            "LIBRARY_DOWNLOAD_ACTIVE"
+        );
+        assert!(repo.get(work.id).await.unwrap().is_some());
+        db.lock()
+            .execute(
+                "UPDATE download_tasks SET state='cancelled' WHERE id='d1'",
+                [],
+            )
+            .unwrap();
+        assert!(repo.remove_from_library(work.id).await.unwrap());
+        assert_eq!(
+            db.lock()
+                .query_row("SELECT count(*) FROM download_tasks", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn library_removal_cleans_comic_subject_redirects_and_members() {
+        let db = Arc::new(Db::open_in_memory().unwrap());
+        let repo = SqliteWorkRepository::new(db.clone());
+        let work = sample_work();
+        let (edition, item) = seed_with_media(&db, &work, MediaType::Comic);
+        {
+            let conn = db.lock();
+            conn.execute("INSERT INTO comic_progress_subjects(id,work_id,edition_id,canonical_media_item_id,state,created_at,updated_at,algorithm_version) VALUES ('subject-1',?1,?2,?3,'active',1,1,'v1')", rusqlite::params![work.id.to_string(),edition.to_string(),item.to_string()]).unwrap();
+            conn.execute("INSERT INTO comic_progress_subjects(id,work_id,edition_id,canonical_media_item_id,state,created_at,updated_at,algorithm_version,redirect_subject_id) VALUES ('subject-2',?1,?2,?3,'redirected',1,1,'v1','subject-1')", rusqlite::params![work.id.to_string(),edition.to_string(),item.to_string()]).unwrap();
+        }
+        assert!(repo.remove_from_library(work.id).await.unwrap());
+        assert_eq!(
+            db.lock()
+                .query_row("SELECT count(*) FROM comic_progress_subjects", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
     }
 
     #[tokio::test]
@@ -862,6 +1091,142 @@ mod tests {
             .unwrap();
         assert_eq!(searched.len(), 1);
         assert_eq!(searched[0].canonical_title, "沙丘");
+    }
+
+    #[tokio::test]
+    async fn book_provenance_classifies_html_without_changing_its_reader_engine() {
+        use haven_domain::enums::{ContentCategory, MediaType};
+        let db = Arc::new(Db::open_in_memory().unwrap());
+        let repo = SqliteWorkRepository::new(db.clone());
+        let mut book = sample_work();
+        book.canonical_title = "论语".into();
+        seed_with_media(&db, &book, MediaType::Article);
+        repo.save_source_ref("guwendao", "book_1bd76a1c3d01.aspx", book.id)
+            .await
+            .unwrap();
+        assert_eq!(
+            repo.count_filtered(Some(ContentCategory::Book), None, None)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            repo.count_filtered(Some(ContentCategory::Periodical), None, None)
+                .await
+                .unwrap(),
+            0
+        );
+        let mut card = haven_application::wire::WorkCardDto {
+            authors: None,
+            source_importable: None,
+            source_reference: None,
+            work_id: book.id.to_string(),
+            title: "论语".into(),
+            original_title: None,
+            alternate_titles: None,
+            description: None,
+            categories: vec![haven_application::wire::ContentCategory::Periodical],
+            available_media_types: vec![haven_application::wire::MediaTypeDto::Article],
+            poster_uri: None,
+            backdrop_uri: None,
+            release_year: None,
+            rating_value: None,
+            rating_scale: None,
+            favorite: false,
+            progress: None,
+            primary_action: None,
+            external_ids: vec![],
+        };
+        haven_application::mapper::work_card::enrich_source_categories(&mut card, &repo, book.id)
+            .await
+            .unwrap();
+        assert_eq!(
+            card.categories,
+            vec![haven_application::wire::ContentCategory::Book]
+        );
+        assert_eq!(
+            card.available_media_types,
+            vec![haven_application::wire::MediaTypeDto::Article]
+        );
+    }
+
+    #[tokio::test]
+    async fn short_title_queries_keep_count_filter_and_keyset_consistent() {
+        let db = Arc::new(Db::open_in_memory().unwrap());
+        let repo = SqliteWorkRepository::new(db.clone());
+        for (title, original) in [
+            ("三体", "Three Body"),
+            ("流浪地球", "Wandering Earth"),
+            ("科幻电影", "Interstellar"),
+            ("北京地铁", "Transit"),
+        ] {
+            let mut work = sample_work();
+            work.canonical_title = title.into();
+            work.original_title = Some(original.into());
+            seed_with_media(&db, &work, MediaType::Book);
+        }
+        assert_eq!(
+            repo.count_filtered(None, None, Some("三")).await.unwrap(),
+            1
+        );
+        assert_eq!(
+            repo.count_filtered(None, None, Some("inter"))
+                .await
+                .unwrap(),
+            1
+        );
+        let titles = repo
+            .list_filtered_fts(None, None, "inter", None, None, 10)
+            .await
+            .unwrap();
+        assert_eq!(titles[0].1.canonical_title, "科幻电影");
+        let filter = Some(haven_domain::enums::ContentCategory::Book);
+        let first = repo
+            .list_filtered_fts(filter, None, "地", None, None, 1)
+            .await
+            .unwrap();
+        let (rank, found) = &first[0];
+        let second = repo
+            .list_filtered_fts(filter, None, "地", Some(*rank), Some(found.id), 1)
+            .await
+            .unwrap();
+        assert_ne!(found.id, second[0].1.id);
+        assert_eq!(
+            repo.count_filtered(filter, None, Some("地")).await.unwrap(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn removing_a_work_cannot_orphan_managed_offline_content_even_without_a_task() {
+        let db = Arc::new(Db::open_in_memory().unwrap());
+        let repo = SqliteWorkRepository::new(db.clone());
+        let work = sample_work();
+        let (_, item) = seed_with_media(&db, &work, MediaType::Book);
+        db.lock().execute(
+            "INSERT INTO resources(id,media_item_id,resource_type,locator_kind,locator_json,availability,created_at,updated_at)
+             VALUES ('offline',?1,'publication_file','local_path','{}','offline_available',1,1)",
+            [item.to_string()],
+        ).unwrap();
+        assert_eq!(
+            repo.remove_from_library(work.id)
+                .await
+                .unwrap_err()
+                .code()
+                .as_str(),
+            "LIBRARY_OFFLINE_COPY_PRESENT"
+        );
+        assert!(repo.get(work.id).await.unwrap().is_some());
+        assert_eq!(
+            db.lock()
+                .query_row(
+                    "SELECT COUNT(*) FROM resources WHERE id='offline'",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap(),
+            1
+        );
     }
 
     #[tokio::test]

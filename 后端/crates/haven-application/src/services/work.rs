@@ -89,6 +89,8 @@ impl WorkService {
             progress: progress.as_ref(),
             favorite,
         })?;
+        crate::mapper::work_card::enrich_source_categories(&mut card, self.ports.as_ref(), work_id)
+            .await?;
         card.primary_action = match selected {
             Some(item) => crate::mapper::work_card::primary_action(&WorkCardInput {
                 work: &work,
@@ -216,6 +218,12 @@ impl WorkService {
                 _ => None,
             };
             items.push(EditionSummaryDto {
+                source_reference: self.ports.source_reference(edition.id).await?.map(
+                    |(source_id, external_id)| crate::wire::SourceReferenceDto {
+                        source_id,
+                        external_id,
+                    },
+                ),
                 edition_id: edition.id.to_string(),
                 work_id: edition.work_id.to_string(),
                 title: edition.title,

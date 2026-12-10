@@ -1,0 +1,185 @@
+/* AI settings reuse the active settings palette, including custom themes. */
+.settings-dialog:has(.ai-settings-layout) {
+  width: min(100%, 680px);
+  border-radius: 14px;
+}
+
+.settings-dialog:has(.ai-settings-layout) .settings-dialog__header {
+  padding: 22px 24px 18px;
+}
+
+.settings-dialog:has(.ai-settings-layout) .settings-dialog__body {
+  padding: 22px 24px 24px;
+}
+
+.ai-settings-layout {
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+  color: var(--haven-settings-foreground);
+}
+
+.ai-settings-layout > section {
+  margin-bottom: 0;
+}
+
+.ai-settings-layout > section + section {
+  border-top: 1px solid var(--haven-settings-border-subtle);
+  padding-top: 22px;
+}
+
+.ai-settings-layout > section > div:first-child {
+  padding: 0 0 16px;
+}
+
+.ai-settings-layout > section > div:first-child h3 {
+  font-size: 16px;
+  font-weight: 650;
+  letter-spacing: normal;
+  text-transform: none;
+  color: var(--haven-settings-foreground);
+}
+
+.ai-settings-layout > section > div:last-child {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  overflow: visible;
+}
+
+.settings-dialog .ai-settings-layout [data-settings-row] {
+  grid-template-columns: minmax(0, .8fr) minmax(0, 1.2fr);
+  gap: 16px;
+  min-height: 60px;
+  padding: 14px 0;
+}
+
+.ai-settings-layout [data-settings-row] > div:last-child { justify-self: end; max-width: 100%; }
+
+.ai-settings-layout [data-settings-row] > div:last-child > .flex {
+  gap: 12px;
+}
+
+.ai-settings-layout button:not([role="switch"]) {
+  border-radius: 8px;
+}
+
+.ai-settings-layout .ai-settings-help {
+  padding: 14px 0;
+  border-bottom: 1px solid var(--haven-settings-border-subtle);
+  color: var(--haven-settings-muted-strong);
+  font-size: 12px;
+  line-height: 1.7;
+}
+
+.ai-settings-help summary {
+  width: fit-content;
+  cursor: pointer;
+  font-weight: 500;
+}
+
+.ai-settings-help summary:focus-visible {
+  outline: 2px solid var(--haven-settings-primary);
+  outline-offset: 4px;
+}
+
+.ai-settings-help p { margin-top: 10px; max-width: 70ch; }
+
+.ai-setup-guide {
+  margin: 4px 0 14px;
+}
+
+.ai-setup-guide__title { font-size: 18px; font-weight: 600; }
+.ai-setup-guide__description {
+  margin-top: 6px;
+  color: var(--haven-settings-muted-strong);
+  font-size: 13px;
+  line-height: 1.7;
+}
+
+.ai-setup-guide__steps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px 24px;
+  margin: 18px 0;
+  padding: 0;
+  list-style: none;
+}
+
+.ai-setup-guide__steps li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--haven-settings-muted-strong);
+}
+
+.ai-setup-guide__steps li[aria-current="step"] {
+  color: var(--haven-settings-foreground);
+  font-weight: 600;
+}
+
+.ai-setup-guide__number {
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  background: var(--haven-settings-control);
+}
+
+[aria-current="step"] > .ai-setup-guide__number {
+  background: var(--haven-settings-primary);
+  color: var(--haven-settings-primary-foreground);
+}
+
+.ai-setup-guide__empty {
+  display: flex;
+  align-items: center;
+  flex-direction: column;
+  gap: 8px;
+  padding: 22px 16px;
+  border: 1px solid var(--haven-settings-border-subtle);
+  border-radius: 10px;
+  background: var(--haven-settings-card);
+}
+.ai-setup-guide__empty p { font-size: 15px; font-weight: 600; }
+.ai-setup-guide__empty > span { font-size: 12px; color: var(--haven-settings-muted-strong); }
+.ai-setup-guide__empty button {
+  margin-top: 8px;
+  min-height: 36px;
+  padding: 8px 20px;
+  font-size: 12px;
+  font-weight: 600;
+  background: var(--haven-settings-primary);
+  color: var(--haven-settings-primary-foreground);
+}
+.ai-setup-guide__empty button:hover { background: var(--haven-settings-primary-hover); }
+.ai-settings-secondary-button {
+  min-height: 36px;
+  padding: 8px 12px;
+  border: 1px solid var(--haven-settings-control-border);
+  background: var(--haven-settings-control);
+  color: var(--haven-settings-foreground);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.ai-settings-secondary-button:hover:not(:disabled) { background: var(--haven-settings-card-hover); }
+.ai-settings-secondary-button:disabled { opacity: .5; cursor: not-allowed; }
+.ai-settings-model-hint { padding: 0 0 12px; color: var(--haven-settings-muted-strong); font-size: 12px; }
+
+.ai-settings-layout .ai-settings-actions {
+  display: flex;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding-top: 16px;
+}
+
+@container (max-width: 480px) {
+  .settings-dialog .ai-settings-layout [data-settings-row] { grid-template-columns: minmax(0, 1fr); padding: 14px 0; gap: 10px; }
+  .ai-settings-layout [data-settings-row] > div:last-child { width: 100%; }
+  .ai-settings-layout [data-settings-row] input { width: 100%; }
+  .ai-settings-layout [data-settings-row] > div:last-child { justify-self: stretch; }
+}

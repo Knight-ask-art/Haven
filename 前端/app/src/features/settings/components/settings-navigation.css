@@ -11,7 +11,9 @@
 .settings-navigation__search input::placeholder { color: var(--haven-settings-muted-strong); }
 .settings-navigation__search kbd { flex-shrink: 0; font-family: inherit; font-size: 10px; white-space: nowrap; }
 .settings-navigation__compact { display: none; }
-.settings-navigation__nav { flex: 1; min-height: 0; margin-top: 18px; overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--haven-settings-border) transparent; }
+.settings-navigation__nav { flex: 1; min-height: 0; margin-top: 18px; overflow-y: auto; scrollbar-width: none; }
+.settings-navigation__nav::-webkit-scrollbar { display: none; }
+.settings-navigation__group > div + div { margin-top: 4px; }
 .settings-navigation__group + .settings-navigation__group { margin-top: 16px; }
 .settings-navigation__group > p { margin-bottom: 8px; font-size: 11px; line-height: 16px; font-weight: 600; color: var(--haven-settings-muted-strong); }
 .settings-navigation__item { display: flex; align-items: center; gap: 12px; width: 100%; min-height: 48px; padding: 6px 12px; border-radius: 10px; text-align: left; color: var(--haven-settings-foreground); transition: background-color .16s; }
@@ -27,7 +29,9 @@
 .settings-navigation__match:hover { background: var(--haven-settings-primary-15); }
 .settings-navigation :is(button, select):focus-visible { outline: 2px solid var(--haven-settings-primary); outline-offset: 2px; }
 .settings-navigation__empty { padding: 12px 0; font-size: 13px; line-height: 20px; color: var(--haven-settings-muted-strong); }
-[data-settings-features]:focus { outline: 2px solid var(--haven-settings-primary); outline-offset: 5px; border-radius: 12px; }
+/* Navigation may focus a whole section for screen readers. It is not a
+   control: keep its focus destination without drawing a page-sized frame. */
+:is(.settings-layout, .settings-dialog) :is(div, section, main, article, header, h2, fieldset)[tabindex="-1"]:focus { outline: none; }
 @media (min-width: 768px) {
   .settings-layout { grid-template-rows: minmax(0, 1fr); grid-template-columns: 236px minmax(0, 1fr); }
   .settings-navigation { border-bottom: 0; border-right: 1px solid var(--haven-settings-border); padding-left: 20px; padding-right: 20px; }

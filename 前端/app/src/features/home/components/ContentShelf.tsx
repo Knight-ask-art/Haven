@@ -104,7 +104,7 @@ export function ContentShelf({ title, items, className, actionRight }: ContentSh
           ref={scrollRef}
           className={cn(
             "flex overflow-x-auto overflow-y-hidden pb-[16px] pt-[8px] -mt-[8px]",
-            "scroll-smooth"
+            "scroll-smooth settings-scrollbar-hidden"
           )}
         >
           <div className="w-[48px] md:w-[64px] lg:w-[96px] shrink-0" aria-hidden="true" />

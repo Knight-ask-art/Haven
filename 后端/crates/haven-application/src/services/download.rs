@@ -185,7 +185,9 @@ impl DownloadService {
                 true,
             ));
         }
-        if matches!(&resource.locator, ResourceLocator::Http { .. }) {
+        if matches!(&resource.locator, ResourceLocator::Http { .. })
+            && !crate::services::resource::http_hls_downloadable(&resource)
+        {
             return Err(AppError::new(
                 "DOWNLOAD_SOURCE_UNSUPPORTED",
                 ErrorKind::Validation,
@@ -475,6 +477,18 @@ impl DownloadService {
                 "进行中的下载任务不能从列表移除",
                 false,
             ));
+        }
+        // Discard stale index metadata only for a confirmed missing managed copy.
+        // Never infer loss from a disconnected drive or permission failure.
+        if task.state == DownloadState::Completed && task.offline_resource_id.is_some() {
+            if let Ok((_, resource, storage)) = self.offline_context(id).await {
+                if matches!(
+                    self.offline_files.is_available(&storage, &resource).await,
+                    Ok(false)
+                ) {
+                    self.ports.as_resource().delete(resource.id).await?;
+                }
+            }
         }
         if !self
             .runner
@@ -786,6 +800,24 @@ impl DownloadService {
             .bytes_total
             .filter(|total| *total > 0)
             .map(|total| (task.bytes_downloaded as f64 / total as f64).clamp(0.0, 1.0));
+        let offline_file_state =
+            if task.state == DownloadState::Completed && task.offline_resource_id.is_some() {
+                Some(
+                    match self.offline_context(task.id).await {
+                        Ok((_, resource, storage)) => {
+                            match self.offline_files.is_available(&storage, &resource).await {
+                                Ok(true) => "available",
+                                Ok(false) => "missing",
+                                Err(_) => "unavailable",
+                            }
+                        }
+                        Err(_) => "unavailable",
+                    }
+                    .to_owned(),
+                )
+            } else {
+                None
+            };
         Ok(DownloadTaskDto {
             schema_version: SCHEMA_VERSION,
             task_id: task.id.to_string(),
@@ -795,6 +827,7 @@ impl DownloadService {
             source_resource_id: task.source_resource_id.to_string(),
             target_storage_id: task.target_storage_id.to_string(),
             offline_resource_id: task.offline_resource_id.map(|id| id.to_string()),
+            offline_file_state,
             title,
             media_type: media_type_dto(media_type),
             category: category_dto(ContentCategory::from_media_type(media_type)),

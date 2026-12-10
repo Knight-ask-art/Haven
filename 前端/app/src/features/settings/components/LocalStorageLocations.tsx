@@ -23,14 +23,14 @@ export function LocalStorageLocations({ storage }: { storage: ReturnType<typeof 
         const errorSummary = scan && scan.errors > 0 ? `${scan.errors} 个条目未能索引` : ""
         return <tr key={location.locationId}><td><strong>{location.displayName}</strong>{scan && <span className="storage-detail" role="status">{scan.phase} · 已见 {scan.filesSeen} · 新增 {scan.newItem}{errorSummary ? ` · ${errorSummary}` : ""}{scan.message && scan.message !== errorSummary ? ` · ${scan.message}` : ""}{scan.warning && scan.warning !== scan.message ? ` · 最近警告：${scan.warning}` : ""}</span>}</td>
           <td>本地目录</td><td>{STATUS_LABELS[location.status] ?? location.status}</td><td><div className="storage-actions">
-            {running ? <button type="button" className="storage-action" disabled={storage.busy || scan.cancelling} onClick={() => void storage.cancelDirectoryScan(location, scan)}>{scan.cancelling ? "正在取消…" : "取消扫描"}</button>
+            {running ? <button type="button" className="storage-action" disabled={storage.busy || !scan.taskId || scan.cancelling} onClick={() => void storage.cancelDirectoryScan(location, scan)}>{scan.cancelling ? "正在取消…" : "取消扫描"}</button>
               : <button type="button" className="storage-action" disabled={storage.busy || location.status !== "connected"} onClick={() => void storage.scanDirectory(location)}>扫描</button>}
             <details className="storage-row-menu"><summary aria-label={`${location.displayName}的更多操作`}>···</summary><div>
               <button type="button" className="storage-action" disabled={storage.busy || Boolean(running)} onClick={() => void storage.rebindDirectory(location)}>重新绑定</button>
               <button type="button" className="storage-action storage-action-danger" disabled={storage.busy || Boolean(running)} onClick={() => setConfirmId(location.locationId)}>移除绑定</button>
             </div></details>
           </div>{confirmId === location.locationId && <div className="storage-actions" role="group" aria-label="确认移除本地目录">
-            <span className="storage-detail">移除应用内索引，保留原始文件。</span>
+            <span className="storage-detail">仅从此目录入库的条目会与收藏、书签、进度及历史一起移除；仍由其他位置引用的共享条目和磁盘原文件保留。如果只是搬迁同一批文件，请取消并选择「重新绑定」，然后扫描。</span>
             <button type="button" className="storage-action" disabled={storage.busy} onClick={() => setConfirmId(null)}>取消</button>
             <button type="button" className="storage-action storage-action-danger" disabled={storage.busy || Boolean(running)} onClick={() => { setConfirmId(null); void storage.removeDirectory(location) }}>确认移除</button>
           </div>}</td></tr>
