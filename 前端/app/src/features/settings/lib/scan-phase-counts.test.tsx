@@ -232,3 +232,64 @@ it("honors non-empty terminal statistics without mixing old reported writes into
   const line = screen.getByText(/扫描失败 · 已见 7 · 新增 1 · 2 个条目未能索引/).textContent
   expect(line).not.toMatch(/未取得最终统计|中断前|更新/)
 })
+
+it("independent B21: does not report zero committed writes if cancel masks an interrupted scanner report", async () => {
+  render(<SettingsStorageList />)
+  await start()
+  send("item_indexed", 2, { filesSeen: 4, recognized: 3, new: 2, updated: 1 })
+  fireEvent.click(screen.getByRole("button", { name: "取消扫描" }))
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith("scan_cancel", { taskId: taskA }, undefined))
+  expect(screen.getByText(/正在取消 · 已见 4 · 新增 2 · 更新 1/)).toBeTruthy()
+  // Real ScanOutcome::Failed owns ScanReport::default(); when the cancel flag is
+  // already set, the backend actually emits this cancelled/default payload.
+  send("cancelled", 3)
+  const line = screen.getByText(/^已取消 ·/).textContent
+  expect(line).not.toMatch(/已见 0|新增 0/)
+  expect(line).toContain("中断前已报告新增 2、更新 1")
+})
+
+it("independent B21: real zero cancel and complete remain exact zero with no prior recognized file", async () => {
+  render(<SettingsStorageList />)
+  await start()
+  fireEvent.click(screen.getByRole("button", { name: "取消扫描" }))
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith("scan_cancel", { taskId: taskA }, undefined))
+  send("cancelled", 2)
+  expect(screen.getByText("已取消 · 已见 0 · 新增 0")).toBeTruthy()
+  expect(counts().final).toBe(true)
+  await start()
+  send("completed", 1)
+  expect(screen.getByText("扫描完成 · 已见 0 · 新增 0")).toBeTruthy()
+  expect(counts().final).toBe(true)
+})
+
+it("independent B21: retry in the failed ACK/Channel gap owns the status and survives leaving settings", async () => {
+  const oldSettings = render(<SettingsStorageList />)
+  await start()
+  const old = channels[0]
+  send("item_indexed", 2, { filesSeen: 5, recognized: 3, new: 1 })
+  alreadyTerminal = true
+  acknowledgementPhase = "failed"
+  fireEvent.click(screen.getByRole("button", { name: "取消扫描" }))
+  await screen.findByText("扫描失败 · 正在等候最终统计")
+  expect(counts().final).toBe(false)
+  oldSettings.unmount()
+  render(<SettingsStorageList />)
+  await screen.findByText("扫描失败 · 正在等候最终统计")
+  await start()
+  send("item_indexed", 2, { filesSeen: 1, recognized: 1, updated: 1 })
+  send("failed", 5, { message: "旧任务不见" }, old)
+  expect(screen.queryByText(/旧任务不见|中断前已报告新增/)).toBeNull()
+  expect(screen.getByText("索引进度 · 已见 1 · 新增 0 · 更新 1")).toBeTruthy()
+  send("failed", 3, { message: "DATABASE_ERROR" })
+  expect(screen.getByText(/扫描失败 · 未取得最终统计 · 中断前已报告更新 1/)).toBeTruthy()
+  expect(screen.queryByText(/旧任务不见|中断前已报告新增/)).toBeNull()
+})
+
+it("independent B21: terminal partial failure distinguishes a known zero new count from unknown totals", async () => {
+  render(<SettingsStorageList />)
+  await start()
+  send("item_indexed", 2, { filesSeen: 4, recognized: 2, updated: 1 })
+  send("failed", 3, { filesSeen: 4, recognized: 2, errors: 1, message: "DATABASE_ERROR" })
+  expect(screen.getByText(/扫描失败 · 已见 4 · 新增 0 · 1 个条目未能索引/)).toBeTruthy()
+  expect(screen.queryByText(/中断前|未取得最终统计/)).toBeNull()
+})

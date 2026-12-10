@@ -9,8 +9,8 @@ const STATUS_LABELS: Record<string, string> = {
 
 function describeScanCounts(scan: StorageScanState): string {
   if (scan.phaseCode === "failed" && !scan.countsFinal) return "正在等候最终统计"
-  if (scan.incompleteFailureCounts) {
-    const { newItem, updated } = scan.incompleteFailureCounts
+  if (scan.incompleteTerminalCounts) {
+    const { newItem, updated } = scan.incompleteTerminalCounts
     const writes = [newItem > 0 ? `新增 ${newItem}` : "", updated > 0 ? `更新 ${updated}` : ""].filter(Boolean)
     return writes.length ? `未取得最终统计 · 中断前已报告${writes.join("、")}` : "未取得最终统计"
   }
