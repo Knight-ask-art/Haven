@@ -330,3 +330,188 @@ it("warns once without a stale retry action when a failed completion save still 
   expect(warnings[0]).not.toHaveProperty("action")
   expect(screen.queryByRole("button", { name: "重试保存进度" })).toBeNull()
 })
+
+function syntheticProgressFailure() {
+  return new HavenError({ code: "DATABASE_ERROR", userMessage: "simulated interruption", retryable: true })
+}
+
+it("rapid resume/pause keeps unsaved until the newest queued position is acknowledged", async () => {
+  let ackRetry!: (value: ProgressSaveResult) => void
+  let ackLast!: (value: ProgressSaveResult) => void
+  ipc.save.mockRejectedValueOnce(syntheticProgressFailure())
+    .mockImplementationOnce(() => new Promise((resolve) => { ackRetry = resolve }))
+    .mockImplementationOnce(() => new Promise((resolve) => { ackLast = resolve }))
+  const { container } = await show()
+  const video = loadMetadata(container)
+  video.currentTime = 12
+  await act(async () => { fireEvent.pause(video) })
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "重试保存进度" })) })
+  expect(ipc.save).toHaveBeenCalledTimes(2)
+  video.currentTime = 52
+  fireEvent.play(video)
+  fireEvent.timeUpdate(video)
+  await act(async () => { fireEvent.pause(video) })
+  expect(ipc.save).toHaveBeenCalledTimes(2)
+  await act(async () => { ackRetry({ revision: "older-write-acknowledged" }) })
+  expect(ipc.save).toHaveBeenCalledTimes(3)
+  expect(ipc.save).toHaveBeenLastCalledWith(expect.objectContaining({
+    locator: { kind: "video", version: 1, data: { positionMs: 52_000 } },
+    expectedRevision: "older-write-acknowledged",
+  }))
+  expect(screen.getByText("播放进度尚未保存，可继续播放。")).toBeTruthy()
+  await act(async () => { ackLast({ revision: "latest-write-acknowledged" }) })
+  expect(screen.queryByText("播放进度尚未保存，可继续播放。")).toBeNull()
+})
+
+it("a retry already reaching IPC must not discard later ordinary progress on manual episode change", async () => {
+  let ackRetry!: (value: ProgressSaveResult) => void
+  ipc.save.mockRejectedValueOnce(syntheticProgressFailure())
+    .mockImplementationOnce(() => new Promise((resolve) => { ackRetry = resolve }))
+  const { container } = await show()
+  const video = loadMetadata(container)
+  const release = ipc.barrier.mock.lastCall?.[0] as (() => Promise<void>) | undefined
+  expect(release).toBeTypeOf("function")
+  video.currentTime = 12
+  await act(async () => { fireEvent.pause(video) })
+  video.currentTime = 18
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "重试保存进度" })) })
+  expect(ipc.save).toHaveBeenCalledTimes(2)
+
+  video.currentTime = 53
+  fireEvent.play(video)
+  fireEvent.timeUpdate(video)
+  await act(async () => { fireEvent.pause(video) })
+  expect(ipc.save).toHaveBeenCalledTimes(2)
+  let released: Promise<void> | undefined
+  act(() => {
+    // useMediaSession takes the registered release barrier before leaving the old playback identity.
+    released = release?.()
+    fireEvent.click(screen.getByTitle("S1:E2 second"))
+  })
+  expect(route()).toBe("/player/second")
+  await act(async () => { ackRetry({ revision: "review-retry" }); await released })
+  expect(ipc.save.mock.calls.map(([request]) => [request.mediaItemId, request.locator])).toEqual([
+    ["first", { kind: "video", version: 1, data: { positionMs: 12_000 } }],
+    ["first", { kind: "video", version: 1, data: { positionMs: 18_000 } }],
+    ["first", { kind: "video", version: 1, data: { positionMs: 53_000 } }],
+  ])
+  expect(screen.queryByText("播放进度尚未保存，可继续播放。")).toBeNull()
+})
+
+it("ends during a retry, advances only after completion ACK and has no stale previous warning", async () => {
+  ipc.settingsGet.mockResolvedValueOnce(preference(false, true))
+  let ackRetry!: (value: ProgressSaveResult) => void
+  let ackComplete!: (value: ProgressSaveResult) => void
+  ipc.save.mockRejectedValueOnce(syntheticProgressFailure())
+    .mockImplementationOnce(() => new Promise((resolve) => { ackRetry = resolve }))
+    .mockImplementationOnce(() => new Promise((resolve) => { ackComplete = resolve }))
+  const { container } = await show()
+  const video = loadMetadata(container)
+  video.currentTime = 12
+  await act(async () => { fireEvent.pause(video) })
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "重试保存进度" })) })
+  await end(video)
+  expect(route()).toBe("/player/first")
+  await act(async () => { ackRetry({ revision: "retry-ack" }) })
+  expect(route()).toBe("/player/first")
+  expect(ipc.save).toHaveBeenLastCalledWith(expect.objectContaining({
+    mediaItemId: "first", expectedRevision: "retry-ack", completion: "completed",
+    locator: { kind: "video", version: 1, data: { positionMs: 90_000 } },
+  }))
+  expect(screen.getByText("播放进度尚未保存，可继续播放。")).toBeTruthy()
+  await act(async () => { ackComplete({ revision: "end-ack" }) })
+  expect(route()).toBe("/player/second")
+  expect(ipc.push.mock.calls.map(([notice]) => notice.title)).not.toContain("上一集播放进度未保存")
+})
+
+it("cancels only the retry still preparing while the release barrier saves later ordinary progress", async () => {
+  let finishRetryCapture!: (value: string | null) => void
+  ipc.captureKeyframe.mockResolvedValueOnce(null)
+    .mockImplementationOnce(() => new Promise((resolve) => { finishRetryCapture = resolve }))
+  ipc.save.mockRejectedValueOnce(syntheticProgressFailure())
+  const { container } = await show()
+  const video = loadMetadata(container)
+  const release = ipc.barrier.mock.lastCall?.[0] as (() => Promise<void>) | undefined
+  expect(release).toBeTypeOf("function")
+  video.currentTime = 12
+  await act(async () => { fireEvent.pause(video) })
+  video.currentTime = 18
+  fireEvent.click(screen.getByRole("button", { name: "重试保存进度" }))
+  expect(ipc.captureKeyframe).toHaveBeenCalledTimes(2)
+
+  video.currentTime = 53
+  fireEvent.play(video)
+  fireEvent.timeUpdate(video)
+  await act(async () => { fireEvent.pause(video) })
+  expect(ipc.save).toHaveBeenCalledTimes(1)
+
+  fireEvent.click(screen.getByTitle("S1:E2 second"))
+  expect(route()).toBe("/player/second")
+  const released = release?.()
+  await act(async () => { finishRetryCapture(null); await released })
+  expect(ipc.save.mock.calls.map(([request]) => [request.mediaItemId, request.locator])).toEqual([
+    ["first", { kind: "video", version: 1, data: { positionMs: 12_000 } }],
+    ["first", { kind: "video", version: 1, data: { positionMs: 53_000 } }],
+  ])
+  expect(screen.queryByRole("button", { name: "重试保存进度" })).toBeNull()
+})
+
+it("does not replace queued ordinary progress with a retry behind an older write", async () => {
+  let ackOlder!: (value: ProgressSaveResult) => void
+  ipc.save.mockRejectedValueOnce(syntheticProgressFailure())
+    .mockImplementationOnce(() => new Promise((resolve) => { ackOlder = resolve }))
+  const { container } = await show()
+  const video = loadMetadata(container)
+  const release = ipc.barrier.mock.lastCall?.[0] as (() => Promise<void>) | undefined
+  expect(release).toBeTypeOf("function")
+  video.currentTime = 12
+  await act(async () => { fireEvent.pause(video) })
+
+  video.currentTime = 24
+  await act(async () => { fireEvent.pause(video) })
+  expect(ipc.save).toHaveBeenCalledTimes(2)
+  video.currentTime = 53
+  fireEvent.play(video)
+  await act(async () => { fireEvent.pause(video) })
+
+  video.currentTime = 55
+  fireEvent.click(screen.getByRole("button", { name: "重试保存进度" }))
+  expect(ipc.save).toHaveBeenCalledTimes(2)
+  fireEvent.click(screen.getByTitle("S1:E2 second"))
+  expect(route()).toBe("/player/second")
+  const released = release?.()
+  await act(async () => { ackOlder({ revision: "normal-24" }); await released })
+  expect(ipc.save.mock.calls.map(([request]) => [request.mediaItemId, request.locator])).toEqual([
+    ["first", { kind: "video", version: 1, data: { positionMs: 12_000 } }],
+    ["first", { kind: "video", version: 1, data: { positionMs: 24_000 } }],
+    ["first", { kind: "video", version: 1, data: { positionMs: 53_000 } }],
+  ])
+  expect(ipc.save).toHaveBeenLastCalledWith(expect.objectContaining({ expectedRevision: "normal-24" }))
+})
+
+it("does not resend a failed retry after leaving, but still sends newer ordinary progress", async () => {
+  let failRetry!: (error: Error) => void
+  ipc.save.mockRejectedValueOnce(syntheticProgressFailure())
+    .mockImplementationOnce(() => new Promise((_, reject) => { failRetry = reject }))
+  const { container } = await show()
+  const video = loadMetadata(container)
+  const release = ipc.barrier.mock.lastCall?.[0] as (() => Promise<void>) | undefined
+  expect(release).toBeTypeOf("function")
+  video.currentTime = 12
+  await act(async () => { fireEvent.pause(video) })
+  video.currentTime = 18
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "重试保存进度" })) })
+  expect(ipc.save).toHaveBeenCalledTimes(2)
+
+  video.currentTime = 53
+  await act(async () => { fireEvent.pause(video) })
+  fireEvent.click(screen.getByTitle("S1:E2 second"))
+  const released = release?.()
+  await act(async () => { failRetry(syntheticProgressFailure()); await released })
+  expect(ipc.save.mock.calls.map(([request]) => [request.mediaItemId, request.locator])).toEqual([
+    ["first", { kind: "video", version: 1, data: { positionMs: 12_000 } }],
+    ["first", { kind: "video", version: 1, data: { positionMs: 18_000 } }],
+    ["first", { kind: "video", version: 1, data: { positionMs: 53_000 } }],
+  ])
+  expect(screen.queryByText("播放进度尚未保存，可继续播放。")).toBeNull()
+})

@@ -30,6 +30,20 @@ export interface VideoProgressController {
   flushStrict(): Promise<void>
   cleanup(): Promise<void>
   discardPending(): void
+  retryAt(positionSeconds: number): Promise<void>
+  cancelManualRetry(): void
+}
+
+interface ManualRetry {
+  cancelled: boolean
+  fallback?: QueuedProgress
+}
+
+interface QueuedProgress {
+  position: number
+  completion: ProgressSaveRequest["completion"]
+  manualRetry?: ManualRetry
+  retainedAfterFailure?: boolean
 }
 
 export function createVideoProgressController(options: VideoProgressControllerOptions): VideoProgressController {
@@ -38,13 +52,13 @@ export function createVideoProgressController(options: VideoProgressControllerOp
   const throttleMs = options.throttleMs ?? 5000
   const identity = `${session.sessionId}:${session.mediaItemId}:${session.contentUri}`
   let revision = session.progress?.revision ?? null
-  let latest: number | undefined
+  let latest: QueuedProgress | undefined
+  let manualRetry: ManualRetry | undefined
   // 与 book/pdf/comic 控制器一致：继承 Session 的已完成状态。否则重新打开一部
   // 已看完的作品后，一次普通的暂停/拖动就会把进度从 completed 改回 in_progress。
   let completed = session.progress?.completion === "completed"
   let persistedCompleted = completed
   let generation = 0
-  let latestCompletion: ProgressSaveRequest["completion"] = completed ? "completed" : "in_progress"
   let timer: ReturnType<typeof setTimeout> | undefined
   let drainPromise: Promise<boolean> | undefined
   let stopped = false
@@ -71,10 +85,16 @@ export function createVideoProgressController(options: VideoProgressControllerOp
     discardPending()
     return false
   }
-  const conflict = (error: unknown): boolean => {
+  const cancelManualRetry = () => {
+    const attempt = manualRetry
+    if (!attempt) return
+    attempt.cancelled = true
+    if (latest?.manualRetry === attempt) latest = attempt.fallback
+  }
+  const conflict = (error: unknown, reopen: boolean): boolean => {
     if (!(error instanceof HavenError) || error.code !== "REVISION_CONFLICT") return false
     stopped = true; clear(); latest = undefined
-    if (!conflictNotified) { conflictNotified = true; options.onRevisionConflict?.(); options.retry?.() }
+    if (reopen && !conflictNotified) { conflictNotified = true; options.onRevisionConflict?.(); options.retry?.() }
     return true
   }
   /** Single drain chain: every queued update is saved before this resolves. */
@@ -83,8 +103,8 @@ export function createVideoProgressController(options: VideoProgressControllerOp
     const work = (async (): Promise<boolean> => {
       while (!stopped && !closed && latest !== undefined && isPersistable()) {
         const writeGeneration = generation
-        const position = latest
-        const completion = latestCompletion
+        const write = latest
+        const { position, completion, manualRetry: attempt } = write
         latest = undefined
         let keyframe: string | null = null
         if (options.captureKeyframe) {
@@ -95,6 +115,11 @@ export function createVideoProgressController(options: VideoProgressControllerOp
           }
         }
         if (!isPersistable() || generation !== writeGeneration) continue
+        if (attempt?.cancelled) {
+          // A newer ordinary event wins over the position the retry replaced.
+          latest ??= attempt.fallback
+          continue
+        }
         const request: ProgressSaveRequest = {
           mediaItemId: session.mediaItemId,
           locator: { version: 1, kind: "video", data: { positionMs: Math.max(0, Math.round(position * 1000)) } },
@@ -121,8 +146,13 @@ export function createVideoProgressController(options: VideoProgressControllerOp
           lastFailure = error
           // Ordinary failures retain the latest position for a later flush but
           // must not spin a tight retry loop; conflicts stop saving entirely.
-          const retryableQueue = !conflict(error) && !stopped && !closed
-          if (retryableQueue) latest = latest ?? position
+          const retryableQueue = !conflict(error, !attempt?.cancelled) && !stopped && !closed
+          if (retryableQueue) {
+            // An explicit retry is a single attempt. Keep a newer ordinary
+            // event (or its prior queue entry), not the failed manual write.
+            latest ??= attempt ? attempt.fallback : { ...write, retainedAfterFailure: true }
+            if (attempt?.cancelled) continue
+          }
           reportedUnsaved = true
           options.onWriteStatus?.({
             kind: "unsaved",
@@ -144,10 +174,16 @@ export function createVideoProgressController(options: VideoProgressControllerOp
       failed = await drain()
     } while (!stopped && !closed && !failed && latest !== undefined)
   }
-  const update = (positionSeconds: number, completion: ProgressSaveRequest["completion"] = "in_progress") => {
-    if (stopped || closed || !Number.isFinite(positionSeconds) || positionSeconds < 0 || !isPersistable()) return
-    latest = positionSeconds; latestCompletion = completed ? "completed" : completion
+  const canQueue = (positionSeconds: number) => !stopped && !closed
+    && Number.isFinite(positionSeconds) && positionSeconds >= 0 && isPersistable()
+  const update = (positionSeconds: number) => {
+    if (!canQueue(positionSeconds)) return
+    latest = { position: positionSeconds, completion: completed ? "completed" : "in_progress" }
     if (!drainPromise && !timer) timer = setTimeout(() => { timer = undefined; void drain() }, throttleMs)
+  }
+  const flushStrict = async () => {
+    await flush()
+    if (canPersist() && (stopped || lastFailure !== undefined)) throw lastFailure ?? new Error("进度保存已停止")
   }
   return {
     identity,
@@ -155,16 +191,32 @@ export function createVideoProgressController(options: VideoProgressControllerOp
     pause: (position) => { if (position !== undefined) update(position); return flush() },
     seeked: (position) => { update(position); return flush() },
     ended: (position) => {
-      if (isPersistable()) { completed = true; update(position, "completed"); latestCompletion = "completed" }
+      if (isPersistable()) {
+        completed = true
+        update(position)
+        if (latest) latest.completion = "completed"
+      }
       return flush()
     },
     discardPending,
     flush,
-    flushStrict: async () => {
-      await flush()
-      if (canPersist() && (stopped || lastFailure !== undefined)) throw lastFailure ?? new Error("进度保存已停止")
+    flushStrict,
+    retryAt: async (position) => {
+      if (manualRetry || !canQueue(position)) return
+      // Keep exactly the ordinary update the retry would replace. A previously
+      // failed write is not new playback activity and must not be resurrected.
+      const attempt = { cancelled: false, fallback: latest?.retainedAfterFailure ? undefined : latest }
+      manualRetry = attempt
+      latest = { position, completion: completed ? "completed" : "in_progress", manualRetry: attempt }
+      try {
+        await flushStrict()
+      } finally {
+        if (manualRetry === attempt) manualRetry = undefined
+      }
     },
+    cancelManualRetry,
     cleanup: async () => {
+      cancelManualRetry()
       try {
         await flush()
       } finally {

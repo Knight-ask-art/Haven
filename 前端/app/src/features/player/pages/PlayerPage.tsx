@@ -499,7 +499,7 @@ export function PlayerPage() {
       progressRetryRef.current = null
       // Cancel a manual retry that has not reached IPC (e.g. waiting for a
       // keyframe) rather than replaying it against a session we're leaving.
-      retryingController?.discardPending()
+      retryingController?.cancelManualRetry()
     }
   }, [activeSessionId, mediaItemId, sessionContentUri, streamKind])
 
@@ -850,8 +850,7 @@ export function PlayerPage() {
     progressRetryRef.current = controller
     setRetryingProgress(true)
     try {
-      controller.timeupdate(position)
-      await controller.flushStrict()
+      await controller.retryAt(position)
     } catch {
       // The controller reports the write result; settlement alone is not a save.
     } finally {
