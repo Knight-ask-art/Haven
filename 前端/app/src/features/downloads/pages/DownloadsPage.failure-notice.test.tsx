@@ -54,16 +54,20 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
-async function visit() {
-  render(<NoticeProvider><MemoryRouter initialEntries={["/downloads"]}><DownloadsPage /></MemoryRouter></NoticeProvider>)
+async function visit(entry = "/downloads") {
+  render(<NoticeProvider><MemoryRouter initialEntries={[entry]}><DownloadsPage /></MemoryRouter></NoticeProvider>)
   const row = (await screen.findByRole("button", { name: task.title })).closest("article")!
   return within(row)
 }
-async function send(state: DownloadEvent["data"]["state"], errorCode: string | null, sequence = 1) {
+async function send(
+  state: DownloadEvent["data"]["state"], errorCode: string | null, sequence = 1,
+  observation: { taskId?: string; at?: string } = {},
+) {
+  const { taskId = task.taskId, at = "2026-12-10T01:00:15.000Z" } = observation
   const completed = state === "completed"
   await act(async () => emit({
-    operationId: task.taskId, kind: "updated", sequence, at: "2026-12-10T01:00:15.000Z",
-    data: { taskId: task.taskId, state, errorCode, offlineResourceId: completed ? "synthetic-offline" : null,
+    operationId: taskId, kind: "updated", sequence, at,
+    data: { taskId, state, errorCode, offlineResourceId: completed ? "synthetic-offline" : null,
       bytesTotal: 100, bytesDownloaded: completed ? 100 : 10, speedBps: null, etaSeconds: null },
   }))
 }
@@ -121,4 +125,64 @@ it("keeps a healthy, completed item and ignores an obsolete failure from the sam
   expect(row.queryByTitle("重试")).toBeNull()
   expect(row.queryByTitle("继续")).toBeNull()
   expect(screen.queryByRole("alert")).toBeNull()
+})
+
+const readCompleted: DownloadTaskDto = {
+  ...task, state: "completed", offlineResourceId: "synthetic-offline",
+  offlineFileState: "available", updatedAt: "2026-12-10T01:00:17.000Z",
+  bytesDownloaded: 100, progressRatio: 1,
+}
+
+it("does not publish a strictly older failure for the completed task already known from the list", async () => {
+  ipc.downloadList.mockResolvedValue([readCompleted])
+  const row = await visit()
+  expect(row.getByText("下载完成")).toBeTruthy()
+  await send("failed", "DOWNLOAD_DISK_SPACE_LOW")
+  expect(screen.queryByText(/磁盘空间不足/)).toBeNull()
+  expect(row.getByText("下载完成")).toBeTruthy()
+  expect(row.queryByTitle("重试")).toBeNull()
+})
+
+it("keeps the notification consistent with a newer active task row, not only a completed row", async () => {
+  ipc.downloadList.mockResolvedValue([{ ...task, updatedAt: readCompleted.updatedAt }])
+  const row = await visit()
+  expect(row.getByText("正在下载")).toBeTruthy()
+  await send("failed", "DOWNLOAD_DISK_SPACE_LOW")
+  expect(screen.queryByText(/磁盘空间不足/)).toBeNull()
+  expect(row.getByText("正在下载")).toBeTruthy()
+})
+
+it.each(["downloading", "failed"] as const)("allows a genuine tied disk failure for a task already listed as %s", async (state) => {
+  ipc.downloadList.mockResolvedValue([{ ...task, state, updatedAt: readCompleted.updatedAt }])
+  const row = await visit()
+  await send("failed", "DOWNLOAD_DISK_SPACE_LOW", 1, { at: readCompleted.updatedAt })
+  expect(row.getByText("下载失败")).toBeTruthy()
+  expect(screen.getByRole("alert").textContent).toContain("磁盘空间不足，下载失败")
+  expect(within(screen.getByRole("alert")).queryByRole("button", { name: "重试" })).toBeNull()
+})
+
+it("uses only the known task from an initial partial list and still surfaces unseen or different tasks' failures", async () => {
+  const other = { ...task, taskId: "other-known", title: "另一个合成下载", updatedAt: readCompleted.updatedAt }
+  const page1 = [readCompleted, other, ...Array.from({ length: 198 }, (_, index): DownloadTaskDto => ({
+    ...task, taskId: "padding-" + index, category: "video", mediaType: "movie",
+  }))]
+  ipc.downloadList.mockImplementation(async ({ offset }) => {
+    if (offset === 0) return page1
+    throw new Error("合成后页读取失败")
+  })
+  const row = await visit("/downloads?category=book")
+  await screen.findByText("下载列表未读完")
+  expect(row.getByText("下载完成")).toBeTruthy()
+  await send("failed", "DOWNLOAD_DISK_SPACE_LOW")
+  expect(screen.queryByText(/磁盘空间不足/)).toBeNull()
+
+  await send("failed", "DOWNLOAD_DISK_SPACE_LOW", 1, { taskId: other.taskId, at: other.updatedAt })
+  expect(screen.getAllByText(/磁盘空间不足，下载失败/)).toHaveLength(1)
+  expect(row.getByText("下载完成")).toBeTruthy()
+
+  await send("failed", "DOWNLOAD_DISK_SPACE_LOW", 1, { taskId: "unseen-second-page-task", at: readCompleted.updatedAt })
+  await screen.findByText("下载列表未读完")
+  expect(screen.getAllByText(/磁盘空间不足，下载失败/)).toHaveLength(2)
+  expect(screen.queryByText("当前没有下载任务")).toBeNull()
+  expect(row.getByText("下载完成")).toBeTruthy()
 })

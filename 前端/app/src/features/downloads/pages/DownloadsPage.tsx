@@ -23,6 +23,7 @@ import {
   applyDownloadEvent,
   createDownloadEventState,
   forgetDownloadEventsForTask,
+  isCurrentDownloadEvent,
   markOfflineResourceDeleted,
   mergeDownloadList,
   mergeDownloadTask,
@@ -211,16 +212,21 @@ export function DownloadsPage() {
     let disposeSubscription: (() => Promise<void>) | null = null
     const onEvent = (event: DownloadEvent) => {
       if (!mounted || !acceptDownloadEvent(eventStateRef.current, event)) return
-      const unknownTask = !tasksRef.current.some((task) => task.taskId === event.data.taskId)
-      if ((event.data.state === "failed" || event.data.state === "interrupted") && event.data.errorCode) {
-        const retryable = downloadErrorRetryable(event.data.errorCode)
+      const currentTask = tasksRef.current.find((task) => task.taskId === event.data.taskId)
+      const errorCode = event.data.errorCode
+      // Match the row's freshness check: a superseded disk error must not
+      // make a newer task look failed. Missing rows are not evidence of age.
+      const staleDiskFailure = errorCode === "DOWNLOAD_DISK_SPACE_LOW" && currentTask !== undefined
+        && !isCurrentDownloadEvent(currentTask, event)
+      if (!staleDiskFailure && (event.data.state === "failed" || event.data.state === "interrupted") && errorCode) {
+        const retryable = downloadErrorRetryable(errorCode)
         push({
           kind: "error",
           title: "下载任务需处理",
-          message: downloadErrorMessage(event.data.errorCode),
-          code: event.data.errorCode,
+          message: downloadErrorMessage(errorCode),
+          code: errorCode,
           retryable,
-          dedupeKey: `downloads:${event.data.taskId}:${event.data.errorCode}`,
+          dedupeKey: `downloads:${event.data.taskId}:${errorCode}`,
           action: retryable && canUseTask(event.data.taskId)
             ? {
                 label: "重试",
@@ -234,7 +240,7 @@ export function DownloadsPage() {
         tasksRef.current = next
         return next
       })
-      if (unknownTask && !unknownRefreshPendingRef.current) {
+      if (!currentTask && !unknownRefreshPendingRef.current) {
         unknownRefreshPendingRef.current = true
         void refresh(true)
       }

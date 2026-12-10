@@ -27,11 +27,13 @@ export function applyDownloadEvent(
   event: DownloadEvent,
   state: DownloadEventState,
 ): DownloadTaskDto[] {
-  return tasks.map((task) => task.taskId === event.data.taskId
-    ? event.at >= task.updatedAt
-      ? patchDownloadTask(task, event, state.offlineResourceRemovedTaskIds.has(task.taskId))
-      : task
+  return tasks.map((task) => isCurrentDownloadEvent(task, event)
+    ? patchDownloadTask(task, event, state.offlineResourceRemovedTaskIds.has(task.taskId))
     : task)
+}
+
+export function isCurrentDownloadEvent(task: DownloadTaskDto, event: DownloadEvent): boolean {
+  return task.taskId === event.data.taskId && event.at >= task.updatedAt
 }
 
 export function mergeDownloadTask(
