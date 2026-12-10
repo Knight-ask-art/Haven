@@ -105,6 +105,35 @@ describe("PdfReader canvas rendering", () => {
     expect(renderCalls[0].viewport).toMatchObject({ width: 600, height: 800 })
   })
 
+  it("retains the raster, page controls and locator if text extraction fails", async () => {
+    const renderCalls: RenderParams[] = []
+    const first = createFakePage(renderCalls)
+    const second = {
+      ...createFakePage(renderCalls),
+      getTextContent: async () => { throw new Error("Text extraction unavailable") },
+    }
+    pdfDocument.loadPdfDocument.mockResolvedValue({
+      numPages: 2,
+      getPage: async (page: number) => page === 2 ? second : first,
+    })
+    const onLocatorChange = vi.fn()
+    const view = render(<PdfReader
+      bytes={new ArrayBuffer(8)}
+      restoreLocator={() => ({ pageIndex: 1, zoom: 1.4 })}
+      onLocatorChange={onLocatorChange}
+    />)
+    await waitFor(() => expect(onLocatorChange).toHaveBeenCalledWith({
+      pageIndex: 1, pageCount: 2, zoom: 1.4, textAnchor: null,
+    }))
+    expect(view.getByLabelText("PDF 第 2 页")).toBeTruthy()
+    expect(view.getByRole("button", { name: "上一页" })).toBeTruthy()
+    expect(renderCalls).toHaveLength(1)
+    fireEvent.click(view.getByRole("button", { name: "上一页" }))
+    await waitFor(() => expect(onLocatorChange).toHaveBeenCalledWith({
+      pageIndex: 0, pageCount: 2, zoom: 1.4, textAnchor: null,
+    }))
+  })
+
   it("leaves first open incomplete until a page actually renders", async () => {
     const renderCalls: RenderParams[] = []
     let finishRendering!: () => void

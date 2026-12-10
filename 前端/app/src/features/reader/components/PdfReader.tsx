@@ -360,10 +360,17 @@ export function PdfReader({ bytes, source, mediaItemId, restoreLocator, onLocato
         // 没人能清掉这个已完成的全局句柄，而共享 ref 之后的清理也不该由旧一轮代劳。
         if (renderTaskRef.current === renderTask) renderTaskRef.current = null
         ownedRenderTask = null
-        // 文本提取属于这一段渲染：只有仍然是当前文档与当前请求时才继续。
-        const textContent = await page.getTextContent()
-        if (cancelled || requestRef.current !== requestId) return
-        const pageText = await buildTextLayer(viewport, textContent)
+        // The page is already readable. Text extraction/selection is optional:
+        // a text-worker rejection must not replace the rendered page with an
+        // error or prevent its page/zoom from being saved.
+        let pageText: string | null = null
+        try {
+          const textContent = await page.getTextContent()
+          if (cancelled || requestRef.current !== requestId) return
+          pageText = await buildTextLayer(viewport, textContent)
+        } catch {
+          // Keep the canvas and report a locator without a text anchor.
+        }
         let textAnchor: TextAnchorDto | null = null
         if (pageText && pageText.length >= 12) {
           textAnchor = { exact: pageText.slice(0, 200), prefix: null, suffix: null }
