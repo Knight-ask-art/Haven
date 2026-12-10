@@ -24,7 +24,7 @@ import { getWorkDetail } from "@/features/media/ipc/work-gateway"
 import { loadDemoPlayerData, recordDemoPlayerHistory, resolvePlayerRuntimeState } from "../lib/player-runtime-state"
 import { playbackMediaErrorForActiveSource, type PlaybackMediaErrorView } from "../lib/playback-media-error"
 import { usePlaybackSettings } from "../lib/usePlaybackSettings"
-import { selectNextEpisodeId } from "../lib/select-next-episode"
+import { compareVideoEpisodeOrder, selectNextEpisodeId } from "../lib/select-next-episode"
 import { isVideoScreenshotShortcut, saveVideoScreenshot } from "../lib/video-screenshot"
 import { fetchSessionResource } from "@/features/session/ipc/resource-fetch"
 import { SubtitleTrackRuntime, type SubtitleTrackAsset } from "../lib/subtitle-track-runtime"
@@ -136,12 +136,7 @@ export function PlayerPage() {
         setEditionTitle(detail.title)
         const episodes: EpisodeItem[] = detail.items
           .slice()
-          .sort((a, b) => {
-            const ea = a.episodeNumber ?? 999999
-            const eb = b.episodeNumber ?? 999999
-            if (ea !== eb) return ea - eb
-            return a.indexLabel.localeCompare(b.indexLabel, "zh-Hans-CN", { numeric: true })
-          })
+          .sort(compareVideoEpisodeOrder)
           .map((item) => ({
             id: item.mediaItemId,
             number: item.indexLabel,
