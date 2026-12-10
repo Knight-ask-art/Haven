@@ -182,12 +182,8 @@ fn invalid_argument(message: &'static str) -> AppError {
     AppError::new("INVALID_ARGUMENT", ErrorKind::Validation, message, false)
 }
 
-fn local_name(raw: &[u8]) -> String {
-    String::from_utf8_lossy(raw)
-        .rsplit(':')
-        .next()
-        .unwrap_or("")
-        .to_owned()
+fn local_name(raw: &str) -> String {
+    raw.rsplit(':').next().unwrap_or("").to_owned()
 }
 
 fn clean_text(value: &str) -> String {
@@ -199,7 +195,7 @@ fn attribute(event: &BytesStart<'_>, name: &str) -> Option<String> {
         .attributes()
         .flatten()
         .find(|attribute| local_name(attribute.key.as_ref()) == name)
-        .and_then(|attribute| String::from_utf8(attribute.value.into_owned()).ok())
+        .map(|attribute| attribute.value.into_owned())
         .map(|value| value.trim().to_ascii_lowercase())
 }
 
@@ -289,7 +285,7 @@ pub fn parse_europe_pmc_article(
                 }
             }
             Ok(Event::CData(text)) => {
-                let value = String::from_utf8_lossy(text.as_ref()).into_owned();
+                let value = text.into_inner().into_owned();
                 if is_body_paragraph(&path) && !value.trim().is_empty() {
                     body_has_text = true;
                 }

@@ -42,16 +42,12 @@ pub(crate) struct BookRule {
     pub max_output_bytes: usize,
 }
 
-fn attr(
-    e: &quick_xml::events::BytesStart<'_>,
-    key: &[u8],
-    reader: &Reader<&[u8]>,
-) -> Option<String> {
+fn attr(e: &quick_xml::events::BytesStart<'_>, key: &str) -> Option<String> {
     e.attributes()
         .flatten()
         .find(|a| a.key.as_ref() == key)
         .and_then(|a| {
-            a.decoded_and_normalized_value(quick_xml::XmlVersion::Implicit1_0, reader.decoder())
+            a.normalized_value(quick_xml::XmlVersion::Implicit1_0)
                 .ok()
                 .map(|v| v.into_owned())
         })
@@ -89,9 +85,9 @@ impl BookRule {
         let mut seen = HashSet::new();
         loop {
             match reader.read_event() {
-                Ok(Event::Start(e)) if e.name().as_ref() == b"a" => {
+                Ok(Event::Start(e)) if e.name().as_ref() == "a" => {
                     current = None;
-                    if let Some(raw) = attr(&e, b"href", &reader) {
+                    if let Some(raw) = attr(&e, "href") {
                         let path = raw.strip_prefix(self.origin).unwrap_or(&raw);
                         if let Some(id) = path
                             .strip_prefix(rule.prefix)
@@ -103,7 +99,7 @@ impl BookRule {
                         }
                     }
                 }
-                Ok(Event::End(e)) if e.name().as_ref() == b"a" => {
+                Ok(Event::End(e)) if e.name().as_ref() == "a" => {
                     if let Some((id, start)) = current.take() {
                         let end = reader.buffer_position() as usize - 4;
                         let title = html_to_plain_paragraphs(&html[start..end]).join(" ");
@@ -147,17 +143,17 @@ impl BookRule {
         let mut depth = 0usize;
         loop {
             match reader.read_event() {
-                Ok(Event::Start(e)) if e.name().as_ref() == b"div" => {
+                Ok(Event::Start(e)) if e.name().as_ref() == "div" => {
                     if capture.is_some() {
                         depth += 1;
-                    } else if attr(&e, b"class", &reader)
+                    } else if attr(&e, "class")
                         .is_some_and(|v| v.split_whitespace().any(|c| c == self.body_div_class))
                     {
                         capture = Some(reader.buffer_position() as usize);
                         depth = 1;
                     }
                 }
-                Ok(Event::End(e)) if e.name().as_ref() == b"div" && capture.is_some() => {
+                Ok(Event::End(e)) if e.name().as_ref() == "div" && capture.is_some() => {
                     depth -= 1;
                     if depth == 0 {
                         let paragraphs = html_to_plain_paragraphs(
@@ -192,14 +188,11 @@ impl BookRule {
         let mut next = None;
         loop {
             match reader.read_event() {
-                Ok(Event::Start(e)) | Ok(Event::Empty(e)) if e.name().as_ref() == b"a" => {
-                    if !attr(&e, b"rel", &reader)
-                        .is_some_and(|v| v.split_whitespace().any(|r| r == "next"))
-                    {
+                Ok(Event::Start(e)) | Ok(Event::Empty(e)) if e.name().as_ref() == "a" => {
+                    if !attr(&e, "rel").is_some_and(|v| v.split_whitespace().any(|r| r == "next")) {
                         continue;
                     }
-                    let href =
-                        attr(&e, b"href", &reader).ok_or_else(|| invalid("书源分页链接无效"))?;
+                    let href = attr(&e, "href").ok_or_else(|| invalid("书源分页链接无效"))?;
                     let url = base.join(&href).map_err(|_| invalid("书源分页链接无效"))?;
                     let pairs: Vec<_> = url.query_pairs().collect();
                     if url.origin() != chapter.origin()

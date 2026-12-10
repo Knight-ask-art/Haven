@@ -288,7 +288,7 @@ fn parse_atom(xml: &str, base: &str) -> (Vec<OpdsEntry>, Vec<(String, String)>) 
             Ok(Event::CData(t)) => {
                 if let Some(capture) = text_target {
                     let raw = t.into_inner();
-                    let text = std::str::from_utf8(raw.as_ref()).unwrap_or("");
+                    let text = raw.as_ref();
                     apply_text(capture.field, text, &mut builder);
                 }
             }
@@ -396,7 +396,7 @@ fn valid_search_feed(xml: &str) -> bool {
                 depth = next;
             }
             Ok(Event::Text(text)) if depth == 0 => {
-                let bytes: &[u8] = text.as_ref();
+                let bytes = text.as_bytes();
                 if !bytes.iter().all(u8::is_ascii_whitespace) {
                     return false;
                 }
@@ -443,8 +443,7 @@ fn clean_text(value: &str) -> String {
     value.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn local_name_of(raw: &[u8]) -> String {
-    let name = String::from_utf8_lossy(raw);
+fn local_name_of(name: &str) -> String {
     name.rsplit(':').next().unwrap_or("").to_owned()
 }
 
@@ -468,7 +467,7 @@ fn apply_text(field: &str, text: &str, builder: &mut EntryBuilder) {
 fn attr(e: &quick_xml::events::BytesStart<'_>, key: &str) -> Option<String> {
     e.attributes().find_map(|a| {
         let a = a.ok()?;
-        let k = String::from_utf8_lossy(a.key.as_ref());
+        let k = a.key.as_ref();
         if k.rsplit(':').next()? == key {
             a.normalized_value(quick_xml::XmlVersion::Implicit1_0)
                 .ok()
@@ -484,7 +483,7 @@ fn attr(e: &quick_xml::events::BytesStart<'_>, key: &str) -> Option<String> {
 fn element_xml_base(e: &quick_xml::events::BytesStart<'_>) -> Option<String> {
     e.attributes().find_map(|a| {
         let a = a.ok()?;
-        let key = String::from_utf8_lossy(a.key.as_ref());
+        let key = a.key.as_ref();
         let (prefix, local) = key.rsplit_once(':')?;
         if prefix != "xml" || local != "base" {
             return None;

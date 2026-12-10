@@ -90,30 +90,25 @@ fn chapters(root: &str, html: &str, value: &Value) -> Result<Vec<String>, AppErr
     reader.config_mut().check_end_names = false;
     let mut ordered = Vec::new();
     let mut seen = HashSet::new();
-    let mut suppressed: Vec<Vec<u8>> = Vec::new();
+    let mut suppressed: Vec<String> = Vec::new();
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
                 let name = e.name().as_ref().to_ascii_lowercase();
-                if [b"script".as_slice(), b"style", b"template", b"iframe"]
-                    .contains(&name.as_slice())
-                {
+                if ["script", "style", "template", "iframe"].contains(&name.as_str()) {
                     suppressed.push(name);
                     continue;
                 }
-                if !suppressed.is_empty() || name != b"a" {
+                if !suppressed.is_empty() || name != "a" {
                     continue;
                 }
                 for attribute in e.attributes() {
                     let a = attribute.map_err(|_| unavailable("Wikisource 目录属性无效"))?;
-                    if a.key.as_ref() != b"href" {
+                    if a.key.as_ref() != "href" {
                         continue;
                     }
                     let href = a
-                        .decoded_and_normalized_value(
-                            quick_xml::XmlVersion::Implicit1_0,
-                            reader.decoder(),
-                        )
+                        .normalized_value(quick_xml::XmlVersion::Implicit1_0)
                         .map_err(|_| unavailable("Wikisource 目录链接无效"))?;
                     let Some(path) = href.strip_prefix("/wiki/") else {
                         continue;
@@ -130,7 +125,7 @@ fn chapters(root: &str, html: &str, value: &Value) -> Result<Vec<String>, AppErr
             Ok(Event::End(e)) => {
                 if suppressed
                     .last()
-                    .is_some_and(|n| n.as_slice() == e.name().as_ref())
+                    .is_some_and(|n| n.as_str() == e.name().as_ref())
                 {
                     suppressed.pop();
                 }

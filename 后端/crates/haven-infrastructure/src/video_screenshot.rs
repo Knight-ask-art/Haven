@@ -282,9 +282,8 @@ fn map_dialog_error(error: windows::core::Error) -> AppError {
 #[cfg(windows)]
 fn is_dialog_cancelled(error: &windows::core::Error) -> bool {
     use windows::Win32::Foundation::ERROR_CANCELLED;
-    use windows::core::HRESULT;
 
-    error.code() == HRESULT::from_win32(ERROR_CANCELLED.0)
+    error.code() == ERROR_CANCELLED.to_hresult()
 }
 
 #[cfg(windows)]
@@ -515,7 +514,7 @@ mod tests {
         use windows::Win32::Foundation::ERROR_CANCELLED;
         use windows::core::{Error, HRESULT};
 
-        let cancelled: Error = HRESULT::from_win32(ERROR_CANCELLED.0).into();
+        let cancelled: Error = ERROR_CANCELLED.into();
         let startup_failure: Error = HRESULT(0x80004005_u32 as i32).into();
 
         assert!(is_dialog_cancelled(&cancelled));

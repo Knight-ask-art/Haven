@@ -64,7 +64,7 @@ pub(crate) fn lower_hex(bytes: &[u8]) -> String {
 }
 
 pub(crate) fn unescape_xml_text(text: &quick_xml::events::BytesText<'_>) -> Option<String> {
-    let decoded = text.xml10_content().ok()?;
+    let decoded = text.xml10_content();
     quick_xml::escape::unescape(&decoded)
         .ok()
         .map(|value| value.into_owned())
@@ -73,7 +73,7 @@ pub(crate) fn unescape_xml_text(text: &quick_xml::events::BytesText<'_>) -> Opti
 pub(crate) fn unescape_xml_reference(
     reference: &quick_xml::events::BytesRef<'_>,
 ) -> Option<String> {
-    let decoded = reference.decode().ok()?;
+    let decoded = reference.as_ref();
     let escaped = format!("&{decoded};");
     quick_xml::escape::unescape(&escaped)
         .ok()

@@ -213,7 +213,7 @@ async fn acquisition_materializes_keys_init_maps_and_byte_ranges_without_upstrea
     let mut payloads = Vec::new();
     for index in 0..zip.len() {
         let mut entry = zip.by_index(index).unwrap();
-        if is_asset_name(entry.name()) {
+        if is_asset_name(&entry.name().unwrap()) {
             let mut bytes = Vec::new();
             entry.read_to_end(&mut bytes).unwrap();
             payloads.push(bytes);

@@ -551,7 +551,7 @@ pub fn parse_feed(xml: &str) -> Result<Vec<FeedEntry>, AppError> {
                 if let Some(entry) = builder.as_mut()
                     && entry.field.is_some()
                 {
-                    entry.append_text(&String::from_utf8_lossy(raw.as_ref()));
+                    entry.append_text(raw.as_ref());
                 }
             }
             Ok(Event::End(event)) => {
@@ -673,12 +673,8 @@ fn element_name(event: &BytesStart<'_>) -> String {
     local_name(event.name().as_ref())
 }
 
-fn local_name(raw: &[u8]) -> String {
-    String::from_utf8_lossy(raw)
-        .rsplit(':')
-        .next()
-        .unwrap_or("")
-        .to_owned()
+fn local_name(raw: &str) -> String {
+    raw.rsplit(':').next().unwrap_or("").to_owned()
 }
 
 fn attribute(event: &BytesStart<'_>, key: &str) -> Option<String> {

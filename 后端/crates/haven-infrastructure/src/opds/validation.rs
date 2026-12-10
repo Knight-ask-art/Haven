@@ -23,8 +23,8 @@ fn parse_document(xml: &str, base: &str, entry_allowed: bool) -> Result<Vec<Opds
             Ok(Event::Start(start)) => {
                 if depth == 0 {
                     if root
-                        || !(start.local_name().as_ref() == b"feed"
-                            || (entry_allowed && start.local_name().as_ref() == b"entry"))
+                        || !(start.local_name().as_ref() == "feed"
+                            || (entry_allowed && start.local_name().as_ref() == "entry"))
                     {
                         return Err(haven_application::services::source_validation::validation_protocol_invalid());
                     }
@@ -34,8 +34,8 @@ fn parse_document(xml: &str, base: &str, entry_allowed: bool) -> Result<Vec<Opds
             }
             Ok(Event::Empty(start)) if depth == 0 => {
                 if root
-                    || !(start.local_name().as_ref() == b"feed"
-                        || (entry_allowed && start.local_name().as_ref() == b"entry"))
+                    || !(start.local_name().as_ref() == "feed"
+                        || (entry_allowed && start.local_name().as_ref() == "entry"))
                 {
                     return Err(
                         haven_application::services::source_validation::validation_protocol_invalid(
@@ -56,7 +56,7 @@ fn parse_document(xml: &str, base: &str, entry_allowed: bool) -> Result<Vec<Opds
                 );
             }
             Ok(Event::Text(text))
-                if depth == 0 && !(text.as_ref() as &[u8]).iter().all(u8::is_ascii_whitespace) =>
+                if depth == 0 && !text.as_ref().as_bytes().iter().all(u8::is_ascii_whitespace) =>
             {
                 return Err(
                     haven_application::services::source_validation::validation_protocol_invalid(),

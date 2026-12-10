@@ -532,7 +532,7 @@ async fn real_comic_import_keeps_unknown_then_probe_enables_exact_chapter_and_cb
     let file = std::fs::File::open(path).unwrap();
     let mut archive = zip::ZipArchive::new(file).unwrap();
     assert_eq!(archive.len(), 1);
-    assert_eq!(archive.by_index(0).unwrap().name(), "0001.png");
+    assert_eq!(archive.by_index(0).unwrap().name().unwrap(), "0001.png");
     // A generation is captured at prepare, even if the first page read is later.
     let unread = sessions
         .prepare(SessionOpenRequest {

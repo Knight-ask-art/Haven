@@ -1026,7 +1026,10 @@ fn package(mut file: File) -> Result<(ZipArchive<File>, String), AppError> {
         let entry = archive
             .by_index(index)
             .map_err(|_| invalid("离线视频目录无效"))?;
-        let name = entry.name().to_owned();
+        let name = entry
+            .name()
+            .map_err(|_| invalid("离线视频目录无效"))?
+            .into_owned();
         if ![VERSION_ENTRY, PLAYLIST_ENTRY].contains(&name.as_str()) && !is_asset_name(&name) {
             return Err(invalid("离线视频含未知文件"));
         }
