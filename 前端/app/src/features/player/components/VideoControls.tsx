@@ -5,7 +5,7 @@ import {
   Bookmark, Captions, Check
 } from "lucide-react"
 import { cn } from "@/lib/utils"
-import { clampVideoSeek, type VideoTimeline } from "../lib/video-timeline"
+import { clampVideoSeek, type SeekTimelineKind, type VideoTimeline } from "../lib/video-timeline"
 
 interface VideoControlsProps {
   title: string
@@ -29,7 +29,7 @@ interface VideoControlsProps {
   subtitleLoading?: boolean
   subtitleError?: string | null
   onPlayPause: () => void
-  onSeek: (time: number, renderedKind: "vod" | "live") => void
+  onSeek: (time: number, renderedKind: SeekTimelineKind) => void
   onVolumeChange: (vol: number) => void
   onToggleMute: () => void
   onRateChange: (rate: number) => void
@@ -101,7 +101,7 @@ export function VideoControls({
   const [showSubtitleMenu, setShowSubtitleMenu] = useState(false)
   const [hoverFraction, setHoverFraction] = useState<number | null>(null)
   const { kind, range } = timeline
-  const live = kind === "live"
+  const windowed = kind === "live" || kind === "replay"
   const rangeStart = range?.[0] ?? 0
   const rangeEnd = range?.[1] ?? 0
   const span = rangeEnd - rangeStart
@@ -121,7 +121,7 @@ export function VideoControls({
   }
   // Native seekable bounds do not tell us the broadcaster's true live edge.
   const playingWithinWindow = range !== null && rangeStart <= currentTime && currentTime <= rangeEnd
-  const timelineLabel = (time: number) => live ? formatTime(time - rangeStart) : formatTime(time)
+  const timelineLabel = (time: number) => windowed ? formatTime(time - rangeStart) : formatTime(time)
   const requestSeek = (time: number) => { if (kind !== "unknown") onSeek(time, kind) }
 
   const rates = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0]
@@ -225,7 +225,7 @@ export function VideoControls({
             }}
             className="relative w-full h-1.5 group-hover/progress:h-3 rounded-full bg-white/20 overflow-hidden transition-all duration-200"
             role="slider"
-            aria-label={live ? "直播回看进度" : "播放进度"}
+            aria-label={kind === "live" ? "直播回看进度" : kind === "replay" ? "已结束直播回看进度" : "播放进度"}
             aria-valuemin={0}
             aria-valuemax={100}
             aria-valuenow={Math.round(progressPercent)}
@@ -234,7 +234,7 @@ export function VideoControls({
             onKeyDown={(e) => {
               if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
                 e.preventDefault()
-                if (!live || playingWithinWindow) requestSeek(timeInRange + (e.key === "ArrowLeft" ? -5 : 5))
+                if (!windowed || playingWithinWindow) requestSeek(timeInRange + (e.key === "ArrowLeft" ? -5 : 5))
               }
               if (e.key === "Home") { e.preventDefault(); requestSeek(rangeStart) }
               if (e.key === "End") { e.preventDefault(); requestSeek(rangeEnd) }
@@ -317,10 +317,10 @@ export function VideoControls({
 
             {/* 当前与总时间 */}
             <div className="text-xs font-medium tracking-wide text-white/90 pl-[8px]">
-              {live ? <>
-                <span className="font-semibold text-red-300">直播</span>
+              {windowed ? <>
+                <span className="font-semibold text-red-300">{kind === "live" ? "直播" : "直播已结束"}</span>
                 <span className="ml-2 text-white/70">
-                  {!range ? "当前直播不可回看" : playingWithinWindow
+                  {!range ? kind === "live" ? "当前直播不可回看" : "没有可用回看区间" : playingWithinWindow
                     ? `可回看 · ${timelineLabel(timeInRange)} / ${formatTime(span)}`
                     : "可回看"}
                 </span>

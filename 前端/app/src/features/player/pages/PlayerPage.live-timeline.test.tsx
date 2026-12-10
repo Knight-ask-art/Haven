@@ -234,7 +234,7 @@ it("requires accepted playlist facts before using finite HLS, then clamps live t
   expect(fixtures.save).not.toHaveBeenCalled()
 })
 
-it("allows confirmed finite HLS VOD to restore and flush the latest position on close", async () => {
+it("allows a fresh zero-origin finite HLS VOD to restore and flush the latest position on close", async () => {
   fixtures.session.streamKind = "hls"
   useSavedProgress()
   const { video } = await open(240, 0)
@@ -269,4 +269,29 @@ it("never moves forward for ArrowLeft when the live playhead is between two wind
   expect(screen.queryByRole("slider", { name: "直播回看进度" })).toBeNull()
   fireEvent.keyDown(window, { key: "ArrowLeft", code: "ArrowLeft" })
   expect(video.currentTime).toBe(140)
+})
+
+it("retains the ended live window without restoring or persisting absolute VOD progress", async () => {
+  fixtures.session.streamKind = "hls"
+  useSavedProgress()
+  const { video, media } = await open(250, 185, [[0, 250]])
+  acceptPlaylist(true, 150, 230)
+  expect(video.currentTime).toBe(185)
+  acceptPlaylist(false, 150, 230)
+  expect(video.currentTime).toBe(185)
+  expect(screen.queryByRole("slider", { name: "播放进度" })).toBeNull()
+  expect(screen.getByText("直播已结束")).toBeTruthy()
+  const replay = screen.getByRole("slider", { name: "已结束直播回看进度" })
+  fireEvent.keyDown(replay, { key: "Home", code: "Home" })
+  expect(video.currentTime).toBe(150)
+  fireEvent.keyDown(replay, { key: "End", code: "End" })
+  expect(video.currentTime).toBe(230)
+  media.ranges = []
+  fireEvent.progress(video)
+  expect(screen.queryByRole("slider", { name: "已结束直播回看进度" })).toBeNull()
+  fireEvent.timeUpdate(video)
+  fireEvent.pause(video)
+  fireEvent.ended(video)
+  await releasePlayer()
+  expect(fixtures.save).not.toHaveBeenCalled()
 })

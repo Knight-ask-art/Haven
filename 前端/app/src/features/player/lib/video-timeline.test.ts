@@ -24,9 +24,11 @@ describe("native video timeline", () => {
   it("uses accepted HLS playlist facts instead of inferring VOD from the finite MSE duration", () => {
     const finiteMse = media(250, 185, [[0, 250]])
     expect(readVideoTimeline(finiteMse, "pending")).toEqual({ kind: "unknown", range: null })
-    expect(readVideoTimeline(finiteMse, { live: true, start: 150, end: 230 })).toEqual({ kind: "live", range: [150, 230] })
-    expect(readVideoTimeline(finiteMse, { live: false })).toEqual({ kind: "vod", range: [0, 250] })
-    expect(readVideoTimeline(media(250, 185), { live: true, start: 150, end: 230 })).toEqual({ kind: "live", range: null })
+    expect(readVideoTimeline(finiteMse, { kind: "live", start: 150, end: 230 })).toEqual({ kind: "live", range: [150, 230] })
+    expect(readVideoTimeline(finiteMse, { kind: "vod" })).toEqual({ kind: "vod", range: [0, 250] })
+    expect(readVideoTimeline(media(250, 185), { kind: "live", start: 150, end: 230 })).toEqual({ kind: "live", range: null })
+    expect(readVideoTimeline(finiteMse, { kind: "replay", start: 150, end: 230 })).toEqual({ kind: "replay", range: [150, 230] })
+    expect(readVideoTimeline(finiteMse, { kind: "replay", start: 150, end: Infinity })).toEqual({ kind: "replay", range: null })
   })
 
   it("rejects invalid targets with no seek and clamps valid time to the native interval", () => {

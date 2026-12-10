@@ -3,12 +3,14 @@ export type VideoTimeRange = readonly [start: number, end: number]
 export type VideoTimeline =
   | { kind: "unknown"; range: null }
   | { kind: "vod"; range: VideoTimeRange }
-  | { kind: "live"; range: VideoTimeRange | null }
+  | { kind: "live" | "replay"; range: VideoTimeRange | null }
+
+export type SeekTimelineKind = Exclude<VideoTimeline["kind"], "unknown">
 
 export const UNKNOWN_VIDEO_TIMELINE: VideoTimeline = { kind: "unknown", range: null }
 
 /** Facts from the active MSE instance's accepted media playlist, not URL format. */
-export type HlsPlaylistTimeline = "pending" | { live: false } | { live: true; start: number; end: number }
+export type HlsPlaylistTimeline = "pending" | { kind: "vod" } | { kind: "live" | "replay"; start: number; end: number }
 
 export function readVideoTimeline(
   video: Pick<HTMLVideoElement, "duration" | "currentTime" | "seekable">,
@@ -16,9 +18,14 @@ export function readVideoTimeline(
 ): VideoTimeline {
   if (playlist === "pending") return UNKNOWN_VIDEO_TIMELINE
   const duration = video.duration
-  if (playlist?.live !== true && Number.isFinite(duration) && duration > 0) return { kind: "vod", range: [0, duration] }
-  if (playlist?.live !== true && (playlist?.live === false || duration !== Infinity)) return UNKNOWN_VIDEO_TIMELINE
+  const window = playlist?.kind === "live" || playlist?.kind === "replay" ? playlist : undefined
+  if (!window && Number.isFinite(duration) && duration > 0) return { kind: "vod", range: [0, duration] }
+  if (!window && (playlist?.kind === "vod" || duration !== Infinity)) return UNKNOWN_VIDEO_TIMELINE
 
+  const kind = window?.kind ?? "live"
+  if (window && (!Number.isFinite(window.start) || !Number.isFinite(window.end) || window.end <= Math.max(0, window.start))) {
+    return { kind, range: null }
+  }
   const seekable = video.seekable
   let only: VideoTimeRange | null = null
   let usableCount = 0
@@ -28,16 +35,16 @@ export function readVideoTimeline(
     if (!Number.isFinite(nativeStart) || !Number.isFinite(nativeEnd) || nativeStart < 0) continue
     // Finite MSE may expose [0, duration] even for a sliding playlist. Only
     // advertise time authorized by both the active playlist and the element.
-    const start = playlist?.live ? Math.max(nativeStart, 0, playlist.start) : nativeStart
-    const end = playlist?.live ? Math.min(nativeEnd, playlist.end) : nativeEnd
+    const start = window ? Math.max(nativeStart, 0, window.start) : nativeStart
+    const end = window ? Math.min(nativeEnd, window.end) : nativeEnd
     if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) continue
     const range = [start, end] as const
-    if (start <= video.currentTime && video.currentTime <= end) return { kind: "live", range }
+    if (start <= video.currentTime && video.currentTime <= end) return { kind, range }
     only = range
     usableCount += 1
   }
   // Without a range containing the playhead, multiple windows are ambiguous.
-  return { kind: "live", range: usableCount === 1 ? only : null }
+  return { kind, range: usableCount === 1 ? only : null }
 }
 
 export function sameVideoTimeline(first: VideoTimeline, second: VideoTimeline): boolean {

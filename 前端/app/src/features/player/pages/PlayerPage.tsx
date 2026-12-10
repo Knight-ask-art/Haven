@@ -11,7 +11,7 @@ import { useMediaSession } from "@/features/session/useMediaSession"
 import { StoredSourcePicker } from "@/features/session/components/StoredSourcePicker"
 import { selectPlayerSessionView } from "../lib/player-session-view"
 import { createVideoProgressController, restoreVideoProgress, type VideoProgressController } from "../lib/video-progress-controller"
-import { clampVideoSeek, readVideoTimeline, sameVideoTimeline, UNKNOWN_VIDEO_TIMELINE, type HlsPlaylistTimeline } from "../lib/video-timeline"
+import { clampVideoSeek, readVideoTimeline, sameVideoTimeline, UNKNOWN_VIDEO_TIMELINE, type HlsPlaylistTimeline, type SeekTimelineKind } from "../lib/video-timeline"
 import { captureVideoKeyframe } from "../lib/video-keyframe"
 import { videoSecondsToMilliseconds } from "../lib/video-marker-position"
 import { findVideoBookmark } from "../lib/video-marker-match"
@@ -625,11 +625,19 @@ export function PlayerPage() {
           })
           // The buffer controller also consumes this accepted, aligned main
           // playlist event. The browser may still report a finite duration.
+          let acceptedLivePlaylist = false
           hls.on(Hls.Events.LEVEL_UPDATED, (_event, { details }) => {
             if (destroyed || hlsRef.current !== hls || videoRef.current !== video) return
-            hlsTimelines.current.set(video, !details.fragments.length ? "pending" : details.live
-              ? { live: true, start: details.fragmentStart, end: details.edge }
-              : { live: false })
+            let fact: HlsPlaylistTimeline = "pending"
+            if (details.fragments.length) {
+              if (details.live) acceptedLivePlaylist = true
+              // ENDLIST on this same sliding stream does not turn its retained
+              // fragment window into a new, zero-origin VOD.
+              fact = acceptedLivePlaylist
+                ? { kind: details.live ? "live" : "replay", start: details.fragmentStart, end: details.edge }
+                : { kind: "vod" }
+            }
+            hlsTimelines.current.set(video, fact)
             updateTimeline(video)
           })
           hls.on(Hls.Events.FRAG_LOADED, (_e, data) => {
@@ -812,7 +820,7 @@ export function PlayerPage() {
   }
 
   // 进度跳转
-  const handleSeek = (time: number, renderedKind: "vod" | "live") => {
+  const handleSeek = (time: number, renderedKind: SeekTimelineKind) => {
     const video = videoRef.current
     if (!video || !metadataReadyRef.current || sessionView.status !== "ready") return
     // Native ranges can move between render and activation (including shortcuts).
@@ -1097,7 +1105,7 @@ export function PlayerPage() {
         const actual = readPlaybackTimeline(video)
         if (actual.kind === "unknown" || !actual.range) return
         const time = video.currentTime
-        if (actual.kind === "live" && (time < actual.range[0] || time > actual.range[1])) return
+        if (actual.kind !== "vod" && (time < actual.range[0] || time > actual.range[1])) return
         handleSeek(time + (e.code === "ArrowRight" ? 5 : -5), actual.kind)
         resetHideTimer()
       }
