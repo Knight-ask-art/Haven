@@ -14,7 +14,7 @@ use tauri::{Emitter, Runtime, State};
 use haven_application::wire::{ErrorDto, LibraryChangedDto};
 use haven_domain::ids::StorageLocationId;
 
-use crate::ipc::{LIBRARY_CHANGED_TRANSPORT_EVENT, invalid_argument, run_blocking, to_error_dto};
+use crate::ipc::{invalid_argument, run_blocking, to_error_dto, LIBRARY_CHANGED_TRANSPORT_EVENT};
 
 /// displayName 长度上限（命令层不可信输入校验；审查 P2）。
 const MAX_DISPLAY_NAME_LEN: usize = 100;
