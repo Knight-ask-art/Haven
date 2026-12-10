@@ -48,6 +48,8 @@ export function useTrackedScans(): Snapshot {
 }
 
 const TERMINAL_PHASES = new Set(["completed", "cancelled", "failed"])
+// TaskObserver::on_phase sends default/empty ScanProgress for these lifecycle signals.
+const PHASE_MARKERS = new Set(["started", "enumerating", "detecting", "fingerprinting", "indexing"])
 const WARNING_LIMIT = 120
 function boundedWarning(message: string | null): string | null {
   if (!message) return null
@@ -79,13 +81,19 @@ export function startTrackedScan(locationId: string): Promise<void> {
         if (current.terminal && !terminal) return
         latestSequence = event.sequence
         const cancelling = !terminal && current.cancelling
+        const { filesSeen, recognized, new: newItem, updated, skipped, errors } = event.data
+        const reported = { filesSeen, recognized, newItem, updated, skipped, errors }
+        // Preserve only a known phase marker's placeholder counts, not genuine
+        // zeroes in a progress/warning/terminal snapshot or in a different task.
+        const keepCounts = PHASE_MARKERS.has(event.kind) && Object.values(reported).every((value) => value === 0)
+        const stats = keepCounts ? current : reported
         if (terminal) routes.delete(locationId)
         publish(locationId, {
           taskId: event.data.taskId, phaseCode: event.kind,
           phase: cancelling ? "正在取消" : (SCAN_PHASE_LABELS[event.kind] ?? event.kind),
-          filesSeen: event.data.filesSeen, recognized: event.data.recognized,
-          newItem: event.data.new, updated: event.data.updated, skipped: event.data.skipped,
-          errors: event.data.errors, countsFinal: terminal, terminal, cancelling,
+          filesSeen: stats.filesSeen, recognized: stats.recognized, newItem: stats.newItem,
+          updated: stats.updated, skipped: stats.skipped, errors: stats.errors,
+          countsFinal: terminal, terminal, cancelling,
           message: terminal ? event.data.message : null,
           warning: event.kind === "warning" ? (boundedWarning(event.data.message) ?? current.warning) : current.warning,
           startError: null,
