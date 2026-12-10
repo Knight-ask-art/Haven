@@ -243,6 +243,8 @@ export function PlayerPage() {
   const restoredProgressRef = useRef<string | null>(null)
   const automaticResumeDecidedRef = useRef(false)
   const metadataReadyRef = useRef(false)
+  const bookmarkOwnerRef = useRef<string | null>(null)
+  const bookmarkMetadataVideoRef = useRef<HTMLVideoElement | null>(null)
   const bookmarkOperationRef = useRef(0)
   const markerListRequestRef = useRef(0)
   const containerRef = useRef<HTMLDivElement>(null)
@@ -262,9 +264,9 @@ export function PlayerPage() {
   const autoTriedItem = useRef<string | null>(null)
   const switchGeneration = useRef(0)
   const [playbackError, setPlaybackError] = useState<PlaybackMediaErrorView | null>(null)
-  const [isBookmarked, setIsBookmarked] = useState(false)
-  const [bookmarkMarkerId, setBookmarkMarkerId] = useState<string | null>(null)
-  type BookmarkIntent = { kind: "create"; seconds: number } | { kind: "delete"; markerId: string }
+  const [demoBookmarked, setDemoBookmarked] = useState(false)
+  const [bookmarkPosition, setBookmarkPosition] = useState<number | null>(null)
+  type BookmarkIntent = ({ kind: "create"; seconds: number } | { kind: "delete"; markerId: string }) & { owner: string }
   const [bookmarkFailure, setBookmarkFailure] = useState<BookmarkIntent | "list" | null>(null)
   const [bookmarkReload, setBookmarkReload] = useState(0)
   const bookmarkBusy = useRef(false)
@@ -313,6 +315,30 @@ export function PlayerPage() {
   const activeSessionId = state.status === "ready" && sessionView.status === "ready"
     ? state.session.sessionId
     : null
+  const bookmarkOwner = activeSessionId && mediaItemId && sessionContentUri
+    ? JSON.stringify([activeSessionId, mediaItemId, sessionContentUri]) : null
+  const bookmarkPriorProgress = state.status === "ready" ? state.session.progress : null
+  const bookmarkPriorLocator = bookmarkPriorProgress?.locator
+  const mayRestoreBookmarkPosition = (playbackSettings.status === "loading" || playbackSettings.autoResume)
+    && bookmarkPriorProgress?.completion === "in_progress" && bookmarkPriorLocator?.kind === "video"
+    && Number.isFinite(bookmarkPriorLocator.data.positionMs) && bookmarkPriorLocator.data.positionMs > 0
+  const confirmedBookmarkPosition = useCallback((video: HTMLVideoElement | null): number | null => {
+    if (!bookmarkOwner || bookmarkOwnerRef.current !== bookmarkOwner || !video || videoRef.current !== video
+      || bookmarkMetadataVideoRef.current !== video || video.dataset.sessionSource !== activePlaybackSourceRef.current
+      || video.seeking || video.error || playbackError) return null
+    const seconds = video.currentTime
+    if (!Number.isFinite(seconds) || seconds < 0 || !Number.isSafeInteger(Math.round(seconds * 1000))) return null
+    const clock = readPlaybackTimeline(video)
+    if (clock.kind === "unknown") return null
+    // A live stream's placeholder zero is not evidence that it has started.
+    if (clock.kind !== "vod") return seconds > 0 ? seconds : null
+    if (seconds > clock.range[1]) return null
+    return seconds === 0 && mayRestoreBookmarkPosition && !automaticResumeDecidedRef.current ? null : seconds
+  }, [bookmarkOwner, mayRestoreBookmarkPosition, playbackError, readPlaybackTimeline])
+  const refreshBookmarkPosition = useCallback((video: HTMLVideoElement | null) => {
+    if (productionMode && video === videoRef.current) setBookmarkPosition(confirmedBookmarkPosition(video))
+  }, [confirmedBookmarkPosition, productionMode])
+
   const autoAdvanceGenerationRef = useRef(0)
   const cancelPendingAutoAdvance = useCallback(() => {
     autoAdvanceGenerationRef.current += 1
@@ -389,6 +415,10 @@ export function PlayerPage() {
   useEffect(() => {
     restoreProgressIfAllowed()
   }, [restoreProgressIfAllowed, timeline.kind])
+  useEffect(() => {
+    // Read after the existing restore effect has made its decision.
+    refreshBookmarkPosition(videoRef.current)
+  }, [refreshBookmarkPosition, restoreProgressIfAllowed, timeline.kind])
 
   // 鼠标无动作 3 秒自动隐藏 HUD
   const resetHideTimer = () => {
@@ -479,8 +509,10 @@ export function PlayerPage() {
     automaticResumeDecidedRef.current = false
     bookmarkOperationRef.current += 1
     markerListRequestRef.current += 1
-    setIsBookmarked(false)
-    setBookmarkMarkerId(null)
+    bookmarkOwnerRef.current = bookmarkOwner
+    bookmarkMetadataVideoRef.current = null
+    setBookmarkPosition(null)
+    setDemoBookmarked(false)
     setBookmarkFailure(null)
     bookmarkBusy.current = false
     setIsBookmarkPending(false)
@@ -497,13 +529,14 @@ export function PlayerPage() {
     video?.load()
     return () => {
       progressSessionOwnerRef.current = null
+      bookmarkOwnerRef.current = null
       const retryingController = progressRetryRef.current
       progressRetryRef.current = null
       // Cancel a manual retry that has not reached IPC (e.g. waiting for a
       // keyframe) rather than replaying it against a session we're leaving.
       retryingController?.cancelManualRetry()
     }
-  }, [activeSessionId, mediaItemId, sessionContentUri, streamKind])
+  }, [activeSessionId, bookmarkOwner, mediaItemId, sessionContentUri, streamKind])
 
   useEffect(() => {
     autoTriedItem.current = null
@@ -776,15 +809,13 @@ export function PlayerPage() {
     return () => { markerListRequestRef.current += 1; bookmarkOperationRef.current += 1 }
   }, [bookmarkReload, mediaItemId, productionMode, sessionContentUri, sessionView.status])
 
-  useEffect(() => {
-    if (!productionMode || !mediaItemId || sessionView.status !== "ready" || isBookmarkPending || !markersLoaded) return
-    const marker = findVideoBookmark(sessionMarkers, mediaItemId, currentTime)
-    setIsBookmarked(marker !== null)
-    setBookmarkMarkerId(marker?.markerId ?? null)
-  }, [currentTime, isBookmarkPending, markersLoaded, mediaItemId, productionMode, sessionMarkers, sessionView.status])
+  const bookmarkAtPosition = mediaItemId && markersLoaded && bookmarkPosition !== null
+    ? findVideoBookmark(sessionMarkers, mediaItemId, bookmarkPosition) : null
+  const isBookmarked = productionMode ? bookmarkAtPosition !== null : demoBookmarked
 
   const persistBookmark = async (intent: BookmarkIntent) => {
-    if (!mediaItemId || sessionView.status !== "ready" || bookmarkBusy.current || !markersLoaded) return
+    if (!mediaItemId || sessionView.status !== "ready" || bookmarkBusy.current || !markersLoaded
+      || bookmarkOwnerRef.current !== intent.owner || bookmarkOwner !== intent.owner) return
     const operation = ++bookmarkOperationRef.current
     bookmarkBusy.current = true
     setIsBookmarkPending(true)
@@ -808,10 +839,18 @@ export function PlayerPage() {
     }
   }
   const toggleVideoBookmark = () => {
-    if (!productionMode) { setIsBookmarked((previous) => !previous); return }
-    void persistBookmark(isBookmarked && bookmarkMarkerId
-      ? { kind: "delete", markerId: bookmarkMarkerId }
-      : { kind: "create", seconds: videoRef.current?.currentTime ?? currentTime })
+    if (!productionMode) { setDemoBookmarked((previous) => !previous); return }
+    if (!mediaItemId || !bookmarkOwner) return
+    const seconds = confirmedBookmarkPosition(videoRef.current)
+    setBookmarkPosition(seconds)
+    if (seconds === null || bookmarkPosition === null) return
+    const match = findVideoBookmark(sessionMarkers, mediaItemId, seconds)
+    // A clock change may make the rendered Add/Delete (or its ID) stale.
+    // Refresh that state above, but never reinterpret the user's click.
+    if (match?.markerId !== bookmarkAtPosition?.markerId) return
+    void persistBookmark(match
+      ? { owner: bookmarkOwner, kind: "delete", markerId: match.markerId }
+      : { owner: bookmarkOwner, kind: "create", seconds })
   }
 
   useEffect(() => {
@@ -1209,6 +1248,7 @@ export function PlayerPage() {
             if (metadataReadyRef.current && video.dataset.sessionSource === activePlaybackSourceRef.current) {
               if (video.currentTime > 0) automaticResumeDecidedRef.current = true
               setCurrentTime(video.currentTime)
+              refreshBookmarkPosition(video)
               if (video.duration === Infinity || hlsTimelines.current.has(video)) updateTimeline(video)
               const position = vodPosition(video)
               if (position !== undefined) progressControllerRef.current?.timeupdate(position)
@@ -1220,11 +1260,13 @@ export function PlayerPage() {
             if (!metadataReadyRef.current || video.dataset.sessionSource !== activePlaybackSourceRef.current) return
             updateTimeline(video)
             restoreProgressIfAllowed()
+            refreshBookmarkPosition(video)
           }}
           onLoadedMetadata={(event) => {
             const video = event.currentTarget
             if (video.dataset.sessionSource !== activePlaybackSourceRef.current) return
             metadataReadyRef.current = true
+            if (videoRef.current === video && bookmarkOwnerRef.current === bookmarkOwner) bookmarkMetadataVideoRef.current = video
             video.volume = volume
             video.muted = isMuted
             try {
@@ -1236,6 +1278,7 @@ export function PlayerPage() {
             } catch { /* ignore */ }
             updateTimeline(video)
             restoreProgressIfAllowed()
+            refreshBookmarkPosition(video)
             setPlaybackError(null)
           }}
           onPlay={() => setIsPlaying(true)}
@@ -1244,7 +1287,9 @@ export function PlayerPage() {
             const position = vodPosition(event.currentTarget)
             if (position !== undefined) void progressControllerRef.current?.pause(position)
           }}
+          onSeeking={(event) => refreshBookmarkPosition(event.currentTarget)}
           onSeeked={(event) => {
+            refreshBookmarkPosition(event.currentTarget)
             const position = vodPosition(event.currentTarget)
             if (position !== undefined) void progressControllerRef.current?.seeked(position)
           }}
@@ -1257,6 +1302,7 @@ export function PlayerPage() {
               activePlaybackSourceRef.current,
             )
             if (error === null) return
+            if (videoRef.current === event.currentTarget) setBookmarkPosition(null)
             setPlaybackError(error)
             setIsPlaying(false)
           }}
@@ -1391,7 +1437,7 @@ export function PlayerPage() {
           showControls={showControls}
           isBookmarked={isBookmarked}
           isBookmarkPending={isBookmarkPending}
-          isBookmarkDisabled={!mediaItemId || sessionView.status !== "ready" || isBookmarkPending || (productionMode && !markersLoaded)}
+          isBookmarkDisabled={!mediaItemId || sessionView.status !== "ready" || isBookmarkPending || (productionMode && (!markersLoaded || bookmarkPosition === null))}
           isBuffering={isBuffering}
           bufferedRanges={bufferedRanges}
           subtitleOptions={subtitleOptions.map(({ id, label, language }) => ({ id, label, language }))}

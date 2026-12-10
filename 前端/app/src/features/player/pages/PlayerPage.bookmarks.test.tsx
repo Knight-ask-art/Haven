@@ -25,6 +25,12 @@ vi.mock("../lib/usePlaybackSettings", () => ({usePlaybackSettings:()=>({status:"
 vi.mock("../hooks/usePlayerEpisodeActions", () => ({usePlayerEpisodeActions:()=>({favorite:{canWrite:false}, downloads:{}})}))
 const marker={markerId:"m",mediaItemId:"ep",markerType:"bookmark",locator:{version:1,kind:"video",data:{positionMs:0}}}
 const renderPage=()=>render(<MemoryRouter initialEntries={["/player/ep"]}><Routes><Route path="/player/:mediaItemId" element={<PlayerPage/>}/></Routes></MemoryRouter>)
+async function readyAtZero(container: HTMLElement) {
+  const video=container.querySelector("video")!
+  Object.defineProperty(video,"duration",{value:100,configurable:true})
+  await act(async()=>fireEvent.loadedMetadata(video))
+  return video
+}
 beforeEach(()=>{
   m.list.mockReset().mockResolvedValue([]); m.create.mockReset(); m.remove.mockReset()
   vi.spyOn(HTMLMediaElement.prototype,"pause").mockImplementation(()=>{})
@@ -35,14 +41,13 @@ it("does not light a bookmark until saved and retries the captured position rath
   let reject!: (reason:Error)=>void
   m.create.mockImplementationOnce(()=>new Promise((_,r)=>{reject=r})).mockResolvedValue(marker)
   const {container} = renderPage()
+  const video=await readyAtZero(container)
   const add = await screen.findByRole("button",{name:"在当前时间添加书签"})
   await waitFor(()=>expect((add as HTMLButtonElement).disabled).toBe(false))
   fireEvent.click(add)
   expect(screen.queryByRole("button",{name:"删除当前时间书签"})).toBeNull()
   await act(async()=>reject(new Error("fixture write rejected")))
   expect(screen.getByRole("alert").textContent).toContain("书签没有保存")
-  const video=container.querySelector("video")!
-  fireEvent.loadedMetadata(video)
   video.currentTime=40;fireEvent.timeUpdate(video)
   fireEvent.click(screen.getByRole("button",{name:"重试"}))
   await waitFor(()=>expect(m.create).toHaveBeenCalledTimes(2))
@@ -52,7 +57,8 @@ it("does not light a bookmark until saved and retries the captured position rath
 })
 it("leaves a failed deletion intact and retries the original bookmark",async()=>{
   m.list.mockResolvedValue([marker]);m.remove.mockRejectedValueOnce(new Error("fixture delete rejected")).mockResolvedValue(undefined)
-  renderPage()
+  const {container}=renderPage()
+  await readyAtZero(container)
   fireEvent.click(await screen.findByRole("button",{name:"删除当前时间书签"}))
   await screen.findByText("书签没有删除。")
   expect(screen.getByRole("button",{name:"删除当前时间书签"})).toBeTruthy()
@@ -62,7 +68,8 @@ it("leaves a failed deletion intact and retries the original bookmark",async()=>
 })
 it("does not treat a failed bookmark list as an empty list",async()=>{
   m.list.mockRejectedValueOnce(new Error("fixture load rejected")).mockResolvedValue([marker])
-  renderPage()
+  const {container}=renderPage()
+  await readyAtZero(container)
   await screen.findByText("书签读取失败。")
   expect((screen.getByRole("button",{name:"在当前时间添加书签"}) as HTMLButtonElement).disabled).toBe(true)
   fireEvent.click(screen.getByRole("button",{name:"重试"}))
