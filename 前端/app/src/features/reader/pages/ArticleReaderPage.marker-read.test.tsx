@@ -18,9 +18,10 @@ const ipc = vi.hoisted(() => ({
   markerDelete: vi.fn<HavenClient["markerDelete"]>(),
   progressSave: vi.fn<HavenClient["progressSave"]>(),
 }))
+const clientSlot = vi.hoisted(() => ({ current: null as object | null }))
 vi.mock("@/lib/ipc/runtime", async (original) => ({
   ...await original<typeof import("@/lib/ipc/runtime")>(),
-  getHavenClient: () => ipc,
+  getHavenClient: () => clientSlot.current ?? ipc,
   getHavenClientMode: () => "tauri",
   isTauriRuntime: () => true,
 }))
@@ -58,6 +59,7 @@ function deferred<T>() {
 
 beforeEach(() => {
   vi.resetAllMocks()
+  clientSlot.current = null
   actualFetch.length = unexpectedFetch.length = expectedDeleteIds.length = 0
   sources.clear()
   localStorage.clear()
@@ -438,4 +440,171 @@ it("control: an unchanged explicit removal retry still targets the exact origina
   await waitFor(() => expect(bookmark().disabled).toBe(false))
   expect(ipc.markerDelete).toHaveBeenCalledTimes(2)
   expect(ipc.markerCreate).not.toHaveBeenCalled()
+})
+
+async function openReturnFlow() {
+  render(<MemoryRouter initialEntries={["/library", "/article/" + a.item]} initialIndex={1}>
+    <Routes>
+      <Route path="/library" element={<><h1>合成媒体库</h1>
+        <Link to={"/article/" + a.item}>重开甲文章</Link>
+        <Link to={"/article/" + b.item}>打开乙文章</Link>
+      </>} />
+      <Route path="/article/:mediaItemId" element={<ArticleReaderPage />} />
+    </Routes>
+  </MemoryRouter>)
+  await screen.findByText(a.body)
+}
+
+async function returnToLibrary() {
+  fireEvent.click(screen.getByRole("button", { name: "返回" }))
+  await screen.findByRole("heading", { name: "合成媒体库" })
+  expect(screen.queryByRole("article")).toBeNull()
+  await waitFor(() => expect(ipc.sessionClose).toHaveBeenCalledTimes(1))
+}
+
+async function reopenArticle(subject = a) {
+  fireEvent.click(screen.getByRole("link", { name: subject === a ? "重开甲文章" : "打开乙文章" }))
+  await screen.findByText(subject.body)
+  articleDirectory()
+}
+
+it("C15 reopen red: returning to the library and reopening does not duplicate an already issued same-article save", async () => {
+  const pending = deferred<void>()
+  const committed: MarkerDto[] = []
+  ipc.markerList.mockImplementation(async () => [...committed])
+  ipc.markerCreate.mockImplementation(async request => {
+    const ordinal = ipc.markerCreate.mock.calls.length
+    if (ordinal === 1) await pending.promise
+    const recorded = makeMarker(request, uuid(40 + ordinal))
+    committed.push(recorded)
+    return recorded
+  })
+  await openReturnFlow()
+  articleDirectory()
+  fireEvent.click(bookmark())
+  await waitFor(() => expect(ipc.markerCreate).toHaveBeenCalledTimes(1))
+  await returnToLibrary()
+  await reopenArticle()
+  const readCountWhilePending = ipc.markerList.mock.calls.length
+  const disabledWhilePending = bookmark().disabled
+  fireEvent.click(bookmark())
+  await act(async () => pending.resolve())
+  expect(await screen.findByRole("button", {name:"已存文章书签"})).toBeTruthy()
+  console.info("C15_MOUNT_WRITE", {readCountWhilePending, disabledWhilePending, writes: committed.length})
+  expect({readCountWhilePending, disabledWhilePending, writes: committed.length})
+    .toEqual({readCountWhilePending:1,disabledWhilePending:true,writes:1})
+  expect(ipc.markerList).toHaveBeenCalledTimes(2)
+  expect(actualFetch).toHaveLength(2)
+})
+
+it("C15 reopened article confirms absence only after the previous save fails, without replaying the user's old intent", async () => {
+  const old = deferred<MarkerDto>()
+  ipc.markerCreate.mockReturnValueOnce(old.promise)
+  await openReturnFlow()
+  articleDirectory()
+  fireEvent.click(bookmark())
+  await waitFor(() => expect(ipc.markerCreate).toHaveBeenCalledTimes(1))
+  await returnToLibrary()
+  await reopenArticle()
+  const disabledWhilePending = bookmark().disabled
+  const readCountWhilePending = ipc.markerList.mock.calls.length
+  await act(async () => old.reject(failure))
+  await waitFor(() => expect(bookmark().disabled).toBe(false))
+  expect({disabledWhilePending,readCountWhilePending}).toEqual({disabledWhilePending:true,readCountWhilePending:1})
+  expect(ipc.markerList).toHaveBeenCalledTimes(2)
+  expect(ipc.markerCreate).toHaveBeenCalledTimes(1)
+  expect(screen.queryByText(/文章书签保存失败/)).toBeNull()
+  fireEvent.click(bookmark())
+  expect(await screen.findByRole("button",{name:"已存文章书签"})).toBeTruthy()
+  expect(ipc.markerCreate).toHaveBeenCalledTimes(2)
+})
+
+it("C15 unrelated article baseline control: its own list and write eligibility never wait for the old subject", async () => {
+  const old = deferred<MarkerDto>()
+  ipc.markerCreate.mockReturnValueOnce(old.promise)
+  await openReturnFlow()
+  articleDirectory()
+  fireEvent.click(bookmark())
+  await waitFor(() => expect(ipc.markerCreate).toHaveBeenCalledTimes(1))
+  await returnToLibrary()
+  await reopenArticle(b)
+  await waitFor(() => expect(bookmark().disabled).toBe(false))
+  expect(ipc.markerList.mock.calls.map(([request]) => request.mediaItemId)).toEqual([a.item,b.item])
+  await act(async () => old.reject(failure))
+  expect(bookmark().disabled).toBe(false)
+  expect(ipc.markerCreate).toHaveBeenCalledTimes(1)
+})
+
+it("C15 stops waiting visibly after an unconfirmed old write and only performs a fresh list on explicit retry", async () => {
+  const old = deferred<MarkerDto>()
+  const committed: MarkerDto[] = []
+  ipc.markerCreate.mockReturnValueOnce(old.promise)
+  ipc.markerList.mockImplementation(async () => [...committed])
+  await openReturnFlow()
+  articleDirectory()
+  fireEvent.click(bookmark())
+  await waitFor(() => expect(ipc.markerCreate).toHaveBeenCalledTimes(1))
+  await returnToLibrary()
+  // Capture only the marker wait's deadline; route/session scheduling and
+  // Testing Library keep their real clocks.
+  const scheduled: Array<() => void> = []
+  const nativeTimeout = globalThis.setTimeout
+  vi.spyOn(globalThis, "setTimeout").mockImplementation(((callback, delay, ...args) => {
+    if (delay !== 3000 || typeof callback !== "function") return nativeTimeout(callback, delay, ...args)
+    scheduled.push(() => callback(...args))
+    return nativeTimeout(() => {}, delay)
+  }) as typeof globalThis.setTimeout)
+  try {
+    await reopenArticle()
+    expect(bookmark().disabled).toBe(true)
+    expect(scheduled).toHaveLength(1)
+    await act(async () => { scheduled.shift()!() })
+    expect(screen.getByText("上一次文章标记操作尚未确认，正文仍可阅读。")).toBeTruthy()
+    expect(screen.getByText(a.body)).toBeTruthy()
+    expect(bookmark().disabled).toBe(true)
+    expect(ipc.markerList).toHaveBeenCalledTimes(1)
+    const retryButton = retry()
+    retryButton.focus()
+    fireEvent.click(retryButton)
+    fireEvent.click(retryButton)
+    expect(retryButton.getAttribute("aria-disabled")).toBe("true")
+    expect(scheduled).toHaveLength(1)
+    await act(async () => { scheduled.shift()!() })
+    expect(retry()).toBe(retryButton)
+    expect(document.activeElement).toBe(retryButton)
+    expect(ipc.markerList).toHaveBeenCalledTimes(1)
+    const saved = makeMarker(ipc.markerCreate.mock.calls[0]![0])
+    committed.push(saved)
+    await act(async () => old.resolve(saved))
+    expect(ipc.markerList).toHaveBeenCalledTimes(1)
+    expect(bookmark().disabled).toBe(true)
+    fireEvent.click(retryButton)
+    await act(async () => {})
+    expect(screen.getByRole("button", {name:"已存文章书签"})).toBeTruthy()
+    expect(document.activeElement).toBe(screen.getByText("文章标记已重新读取。"))
+    expect(ipc.markerList).toHaveBeenCalledTimes(2)
+    expect(ipc.markerCreate).toHaveBeenCalledTimes(1)
+  } finally {
+    const request = ipc.markerCreate.mock.calls[0]?.[0]
+    if (request) await act(async () => old.resolve(makeMarker(request)))
+  }
+})
+
+it("C15 a replacement runtime client neither inherits a former client's pending tokens nor trusts its lists", async () => {
+  const old = deferred<MarkerDto>()
+  ipc.markerCreate.mockReturnValueOnce(old.promise)
+  await openReturnFlow()
+  articleDirectory()
+  fireEvent.click(bookmark())
+  await waitFor(() => expect(ipc.markerCreate).toHaveBeenCalledTimes(1))
+  await returnToLibrary()
+  const newClientRead = vi.fn<HavenClient["markerList"]>().mockResolvedValue([existingBookmark()])
+  clientSlot.current = { ...ipc, markerList: newClientRead }
+  await reopenArticle()
+  expect(await screen.findByRole("button", {name:"已存文章书签"})).toBeTruthy()
+  expect(newClientRead).toHaveBeenCalledExactlyOnceWith({mediaItemId:a.item})
+  expect(ipc.markerList).toHaveBeenCalledTimes(1)
+  await act(async () => old.reject(failure))
+  expect(screen.queryByText(/文章书签保存失败/)).toBeNull()
+  expect(ipc.markerCreate).toHaveBeenCalledTimes(1)
 })

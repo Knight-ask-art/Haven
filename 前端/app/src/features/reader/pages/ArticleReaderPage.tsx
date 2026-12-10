@@ -19,7 +19,8 @@ import {
 import { cn } from "@/lib/utils"
 import ReactMarkdown from "react-markdown"
 import { recordHistory } from "@/lib/havenState"
-import { getHavenClientMode, type HavenClientMode } from "@/lib/ipc/runtime"
+import { getHavenClient, getHavenClientMode, type HavenClientMode } from "@/lib/ipc/runtime"
+import type { HavenClient } from "@/lib/ipc/client"
 import { HavenError, toHavenError, type HavenError as HavenErrorType } from "@/lib/ipc/errors"
 import { useMediaSession } from "@/features/session/useMediaSession"
 import { StoredSourcePicker } from "@/features/session/components/StoredSourcePicker"
@@ -75,13 +76,37 @@ type LineHeight = "compact" | "comfortable" | "airy"
 type ArticleMarkerRead = {
   scope: string
   sessionId: string
-  stage: "loading" | "retrying" | "failed" | "ready"
+  stage: "loading" | "retrying" | "blocked" | "failed" | "ready"
   retried?: boolean
   showSuccess?: boolean
 }
 type ArticleBookmarkRetry =
   | { kind: "save"; blockId: string | null; progression: number }
   | { kind: "remove"; markerId: string }
+
+// A reader can unmount while an IPC write is still settling. Share only
+// in-flight completion tokens for the exact runtime client and MediaItem.
+type PendingArticleMarkerWrites = { count: number; onIdle: Set<() => void> }
+const pendingArticleMarkerWrites = new WeakMap<HavenClient, Map<string, PendingArticleMarkerWrites>>()
+const ARTICLE_MARKER_WRITE_WAIT_MS = 3000
+
+function waitForMarkerWrites(writes: PendingArticleMarkerWrites, signal: AbortSignal): Promise<boolean> {
+  if (signal.aborted) return Promise.resolve(false)
+  if (writes.count === 0) return Promise.resolve(true)
+  return new Promise(resolve => {
+    const finish = (completed: boolean) => {
+      clearTimeout(timer)
+      writes.onIdle.delete(completedWriting)
+      signal.removeEventListener("abort", cancel)
+      resolve(completed)
+    }
+    const completedWriting = () => finish(true)
+    const cancel = () => finish(false)
+    const timer = setTimeout(cancel, ARTICLE_MARKER_WRITE_WAIT_MS)
+    writes.onIdle.add(completedWriting)
+    signal.addEventListener("abort", cancel, { once: true })
+  })
+}
 
 interface ArticleNote {
   id: string
@@ -282,8 +307,9 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
   const currentMarkerRead = markerRead?.scope === storageScope && markerRead.sessionId === markerSessionId ? markerRead : null
   const markersLoaded = currentMarkerRead?.stage === "ready"
   const markerReadRef = useRef<ArticleMarkerRead | null>(null)
+  const markerReadClientRef = useRef<HavenClient | null>(null)
   const markerSessionRef = useRef<string | null>(null)
-  const markerWritesRef = useRef(new Map<string, Set<Promise<void>>>())
+  const markerReadAbortRef = useRef<AbortController | null>(null)
   const markerReadStatusRef = useRef<HTMLParagraphElement>(null)
   const [sessionMarkers, setSessionMarkers] = useState<MarkerDto[]>([])
   const [notes, setNotes] = useState<ArticleNote[]>(() => (
@@ -453,6 +479,7 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
     setIsHighlightPending(false)
     setSessionMarkers([])
     markerReadRef.current = null
+    markerReadClientRef.current = null
     setMarkerRead(null)
     setMarkerError(null)
     setMarkerRetryKind(null)
@@ -473,37 +500,63 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
     setProgress(0)
     restoredProgressRef.current = null
     setContentState({ status: "idle" })
-    return () => { markerListRequestRef.current += 1 }
+    return () => {
+      markerListRequestRef.current += 1
+      bookmarkRequestRef.current += 1
+      highlightRequestRef.current += 1
+      migrationGenerationRef.current += 1
+      storageScopeRef.current = ""
+    }
   }, [articleMarkerKey, clientMode, demoRuntime, storageId, storageScope])
 
   useLayoutEffect(() => {
     markerSessionRef.current = markerSessionId
-    return () => { markerSessionRef.current = null }
+    return () => {
+      markerSessionRef.current = null
+      markerReadAbortRef.current?.abort()
+      markerReadAbortRef.current = null
+    }
   }, [markerSessionId])
 
-  const trackMarkerWrite = useCallback((write: Promise<void>) => {
-    const pending = markerWritesRef.current.get(storageScope) ?? new Set<Promise<void>>()
-    markerWritesRef.current.set(storageScope, pending)
-    pending.add(write)
+  const trackMarkerWrite = useCallback((startWrite: (client: HavenClient) => Promise<void>) => {
+    if (!mediaItemId) return
+    const client = getHavenClient()
+    const byMedia = pendingArticleMarkerWrites.get(client) ?? new Map<string, PendingArticleMarkerWrites>()
+    pendingArticleMarkerWrites.set(client, byMedia)
+    const pending = byMedia.get(mediaItemId) ?? { count: 0, onIdle: new Set<() => void>() }
+    byMedia.set(mediaItemId, pending)
+    pending.count += 1
     const settle = () => {
-      pending.delete(write)
-      if (pending.size === 0) markerWritesRef.current.delete(storageScope)
+      pending.count -= 1
+      if (pending.count !== 0) return
+      byMedia.delete(mediaItemId)
+      for (const notify of pending.onIdle) notify()
     }
-    void write.then(settle, settle)
-  }, [storageScope])
+    try {
+      void startWrite(client).then(settle, settle)
+    } catch (error) {
+      settle()
+      throw error
+    }
+  }, [mediaItemId])
 
-  const mayWriteArticleMarkers = useCallback(() => (
-    markersLoaded && storageScopeRef.current === storageScope
+  const mayWriteArticleMarkers = useCallback(() => {
+    if (!(markersLoaded && storageScopeRef.current === storageScope
       && markerSessionRef.current === markerSessionId
-      && markerReadRef.current?.sessionId === markerSessionId && markerReadRef.current.stage === "ready"
-  ), [markerSessionId, markersLoaded, storageScope])
+      && markerReadRef.current?.sessionId === markerSessionId && markerReadRef.current.stage === "ready")) return false
+    try {
+      return getHavenClient() === markerReadClientRef.current
+    } catch {
+      return false
+    }
+  }, [markerSessionId, markersLoaded, storageScope])
 
   const loadArticleMarkers = useCallback(async (trigger?: HTMLButtonElement) => {
     if (!tauriRuntime || !mediaItemId || !markerSessionId || storageScopeRef.current !== storageScope
       || markerSessionRef.current !== markerSessionId) return
     const previous = markerReadRef.current
     const readForSession = previous?.sessionId === markerSessionId ? previous : null
-    if (trigger ? readForSession?.stage !== "failed" : readForSession !== null) return
+    if (trigger ? readForSession?.stage !== "failed" && readForSession?.stage !== "blocked" : readForSession !== null) return
     const publish = (stage: ArticleMarkerRead["stage"], showSuccess = false) => {
       const next = { scope: storageScope, sessionId: markerSessionId, stage, retried: Boolean(trigger), showSuccess }
       markerReadRef.current = next
@@ -511,20 +564,36 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
     }
     publish(trigger ? "retrying" : "loading")
     const requestId = ++markerListRequestRef.current
+    const aborter = new AbortController()
+    markerReadAbortRef.current = aborter
     const isCurrent = () => markerListRequestRef.current === requestId && storageScopeRef.current === storageScope
-      && markerSessionRef.current === markerSessionId
+      && markerSessionRef.current === markerSessionId && !aborter.signal.aborted
     try {
-      // A same-article source change still refreshes the list. First let
+      const client = getHavenClient()
+      // A source change or reopening still refreshes the list. First let
       // already-issued writes settle so the refresh cannot restore a stale
       // snapshot over their result. A pending read blocks new marker writes.
-      const precedingWrites = markerWritesRef.current.get(storageScope)
-      if (precedingWrites?.size) {
-        await Promise.allSettled(precedingWrites)
+      const precedingWrites = pendingArticleMarkerWrites.get(client)?.get(mediaItemId)
+      if (precedingWrites?.count) {
+        const settled = await waitForMarkerWrites(precedingWrites, aborter.signal)
         if (!isCurrent()) return
+        if (!settled) {
+          publish("blocked")
+          return
+        }
       }
-      const markers = await listMarkers(mediaItemId)
+      if (getHavenClient() !== client) {
+        publish("failed")
+        return
+      }
+      const markers = await listMarkers(mediaItemId, client)
       if (!isCurrent()) return
+      if (getHavenClient() !== client) {
+        publish("failed")
+        return
+      }
       if (markers.some(marker => marker.mediaItemId !== mediaItemId)) throw new Error("Unexpected marker subject")
+      markerReadClientRef.current = client
       setSessionMarkers(markers)
       const status = markerReadStatusRef.current
       const ownsFocus = Boolean(trigger?.isConnected && document.activeElement === trigger && status?.isConnected)
@@ -534,6 +603,8 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
       publish("ready", ownsFocus)
     } catch {
       if (isCurrent()) publish("failed")
+    } finally {
+      if (markerReadAbortRef.current === aborter) markerReadAbortRef.current = null
     }
   }, [markerSessionId, mediaItemId, storageScope, tauriRuntime])
 
@@ -593,14 +664,14 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
       migrationInFlightRef.current.add(item.key)
       const paragraphText = findParagraphText(sections, item.blockId) ?? item.text
       const textAnchor = item.textAnchor ?? buildArticleTextAnchor(paragraphText, item.text)
-      trackMarkerWrite(createMarker({
+      trackMarkerWrite(client => createMarker({
         mediaItemId,
         locator: articleMarkerLocator(item.blockId, 0, textAnchor),
         markerType: item.kind,
         title: null,
         excerpt: item.text,
         note: item.note,
-      }).then((marker) => {
+      }, client).then((marker) => {
         if (migrationGenerationRef.current !== generation || storageScopeRef.current !== requestScope) return
         migrationInFlightRef.current.delete(item.key)
         migrationCompletedRef.current.add(item.key)
@@ -831,14 +902,14 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
     setIsBookmarkPending(true)
     if (next) {
       const position = retryPosition ?? currentBookmarkPosition()
-      trackMarkerWrite(createMarker({
+      trackMarkerWrite(client => createMarker({
         mediaItemId,
         locator: articleMarkerLocator(position.blockId, position.progression),
         markerType: "bookmark",
         title: null,
         excerpt: null,
         note: null,
-      })
+      }, client)
         .then((marker) => {
           if (!requestIsCurrent()) return
           setSessionMarkers((current) => [...current.filter((item) => item.markerId !== marker.markerId), marker])
@@ -863,7 +934,7 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
     if (removingMarker) {
       const removing = removingMarker.markerId
       setSessionMarkers((current) => current.filter((marker) => marker.markerId !== removing))
-      trackMarkerWrite(deleteMarker(removing)
+      trackMarkerWrite(client => deleteMarker(removing, client)
         .then(() => {
           if (!requestIsCurrent()) return
           setFailedDeleteMarker(null)
@@ -1122,14 +1193,14 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
       setIsHighlightPending(true)
       setMarkerError(null)
       setMarkerRetryKind(null)
-      trackMarkerWrite(createMarker({
+      trackMarkerWrite(client => createMarker({
         mediaItemId,
         locator,
         markerType: "highlight",
         title: null,
         excerpt: text,
         note: null,
-      })
+      }, client)
         .then((marker) => {
           if (!requestIsCurrent()) return
           setSessionMarkers((current) => [...current.filter((item) => item.markerId !== marker.markerId), marker])
@@ -1183,7 +1254,7 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
       const generation = migrationGenerationRef.current
       const isCurrent = () => storageScopeRef.current === storageScope && migrationGenerationRef.current === generation
       setSessionMarkers((current) => current.filter((marker) => marker.markerId !== target.markerId))
-      trackMarkerWrite(deleteMarker(target.markerId).then(() => {
+      trackMarkerWrite(client => deleteMarker(target.markerId, client).then(() => {
         if (!isCurrent()) return
         setFailedDeleteMarker(null)
         setMarkerError(null)
@@ -1349,7 +1420,9 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
     setOutlineOpen(false)
   }
 
+  const markerReadUnavailable = currentMarkerRead?.stage === "failed" || currentMarkerRead?.stage === "blocked"
   const markerReadMessage = !tauriRuntime || !contentReady || !articleDocument ? null
+    : currentMarkerRead?.stage === "blocked" ? "上一次文章标记操作尚未确认，正文仍可阅读。"
     : currentMarkerRead?.stage === "failed" ? "暂时无法读取文章标记，正文仍可阅读。"
     : currentMarkerRead?.stage === "retrying" ? "正在重新读取文章标记…"
     : !markersLoaded ? "正在读取文章标记…"
@@ -1635,7 +1708,7 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
         <div ref={selectionToolbarRef} style={{ left: selectionPosition.x, top: selectionPosition.y }} className="fixed z-[70] flex -translate-x-1/2 -translate-y-full items-center gap-1 rounded-full border border-white/15 bg-[#1c1c1e]/95 px-[8px] py-1.5 text-xs font-semibold text-white shadow-2xl backdrop-blur-xl">
           <button type="button" onMouseDown={(event) => { if (event.button === 0) event.preventDefault() }}
             onFocus={(event) => restoreTabRange(event.currentTarget)}
-            onClick={addHighlight} disabled={isHighlightPending || !highlightSelection || (tauriRuntime && !markersLoaded)} className="flex items-center gap-1 rounded-full px-[10px] py-1.5 hover:bg-white/15 disabled:cursor-not-allowed disabled:opacity-45"><Highlighter className="h-3.5 w-3.5 text-amber-300" />{isHighlightPending ? "保存中" : currentMarkerRead?.stage === "failed" ? "划线暂不可用" : tauriRuntime && !markersLoaded ? "加载划线中" : "划线"}</button>
+            onClick={addHighlight} disabled={isHighlightPending || !highlightSelection || (tauriRuntime && !markersLoaded)} className="flex items-center gap-1 rounded-full px-[10px] py-1.5 hover:bg-white/15 disabled:cursor-not-allowed disabled:opacity-45"><Highlighter className="h-3.5 w-3.5 text-amber-300" />{isHighlightPending ? "保存中" : markerReadUnavailable ? "划线暂不可用" : tauriRuntime && !markersLoaded ? "加载划线中" : "划线"}</button>
           {demoRuntime && <button type="button" onClick={askAboutSelection} className="flex items-center gap-1 rounded-full px-[10px] py-1.5 text-amber-200 hover:bg-white/15"><Sparkles className="h-3.5 w-3.5" />问 AI</button>}
         </div>
       )}
@@ -1649,8 +1722,8 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
               className="rounded-sm focus:outline-2 focus:outline-offset-2 focus:outline-ring"
               onBlur={() => setMarkerRead(current => current?.showSuccess ? { ...current, showSuccess: false } : current)}
             >{markerReadMessage}</p>
-            {(currentMarkerRead?.stage === "failed" || currentMarkerRead?.stage === "retrying") && (
-              <button type="button" aria-disabled={currentMarkerRead.stage === "retrying"}
+            {(markerReadUnavailable || currentMarkerRead?.stage === "retrying") && (
+              <button type="button" aria-disabled={currentMarkerRead?.stage === "retrying"}
                 onClick={event => { void loadArticleMarkers(event.currentTarget) }}
                 className="shrink-0 rounded-lg bg-white/10 px-3 py-1.5 font-semibold hover:bg-white/20 aria-disabled:opacity-60"
               >重试读取文章标记</button>
@@ -1679,7 +1752,7 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
                   } else if (markerRetryKind === "delete" && failedDeleteMarker) {
                     const generation = migrationGenerationRef.current
                     const isCurrent = () => storageScopeRef.current === storageScope && migrationGenerationRef.current === generation
-                    trackMarkerWrite(deleteMarker(failedDeleteMarker.markerId)
+                    trackMarkerWrite(client => deleteMarker(failedDeleteMarker.markerId, client)
                       .then(() => {
                         if (!isCurrent()) return
                         setSessionMarkers((current) => current.filter((marker) => marker.markerId !== failedDeleteMarker.markerId))

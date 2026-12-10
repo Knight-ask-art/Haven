@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { MemoryRouter, Route, Routes } from "react-router"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { MarkerDto, MarkerCreateRequest } from "@/lib/ipc/generated/wire"
+import { getHavenClient } from "@/lib/ipc/runtime"
 import { ArticleReaderPage } from "./ArticleReaderPage"
 
 const ipc = vi.hoisted(() => ({ list: vi.fn(), create: vi.fn(), remove: vi.fn() }))
@@ -150,7 +151,7 @@ describe("article highlight interactions", () => {
     pressEnter(true)
     expect(ipc.remove).not.toHaveBeenCalled()
     pressEnter(false)
-    expect(ipc.remove).toHaveBeenCalledExactlyOnceWith("mark-id")
+    expect(ipc.remove).toHaveBeenCalledExactlyOnceWith("mark-id", getHavenClient())
     await waitFor(() => expect(view.container.querySelector(selector)).toBeNull())
     expect(screen.getByText("这行包括需要保存的关键字。")).toBeTruthy()
   })
