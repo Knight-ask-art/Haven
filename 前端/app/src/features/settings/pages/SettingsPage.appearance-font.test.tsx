@@ -112,6 +112,12 @@ function modeCard(label: string): HTMLButtonElement {
   return card as HTMLButtonElement
 }
 
+function serializedFontFamily(stack: string): string {
+  const style = document.createElement("span").style
+  style.fontFamily = stack
+  return style.fontFamily
+}
+
 describe("界面字体卡片", () => {
   it("渲染四张互斥卡片，并标出当前选中项", () => {
     renderAppearance(appearance({ interfaceFontMode: "serif" }))
@@ -175,7 +181,7 @@ describe("自定义选择", () => {
   it("列表行用该字体自己渲染", async () => {
     renderAppearance(appearance({ interfaceFontMode: "custom" }))
     const row = await screen.findByText("SimSun")
-    expect((row as HTMLElement).style.fontFamily.startsWith('"SimSun"')).toBe(true)
+    expect((row as HTMLElement).style.fontFamily.split(",")[0].trim()).toBe(serializedFontFamily('"SimSun"'))
     // 中文名作为副标题出现，且不改变行本身字体。
     expect(screen.getByText("宋体")).toBeTruthy()
   })
@@ -389,12 +395,12 @@ describe("预览", () => {
     const { rerender } = render(renderValue(appearance({ interfaceFontMode: "serif" })))
     const title = screen.getByTestId("interface-font-preview-title") as HTMLElement
     const sample = screen.getByTestId("interface-font-preview-sample") as HTMLElement
-    expect(title.style.fontFamily).toBe(INTERFACE_FONT_PRESET_STACKS.serif)
-    expect(sample.style.fontFamily).toBe(INTERFACE_FONT_PRESET_STACKS.serif)
+    expect(title.style.fontFamily).toBe(serializedFontFamily(INTERFACE_FONT_PRESET_STACKS.serif))
+    expect(sample.style.fontFamily).toBe(serializedFontFamily(INTERFACE_FONT_PRESET_STACKS.serif))
 
     rerender(renderValue(appearance({ interfaceFontMode: "sans" })))
-    expect(title.style.fontFamily).toBe(INTERFACE_FONT_PRESET_STACKS.sans)
-    expect(sample.style.fontFamily).toBe(INTERFACE_FONT_PRESET_STACKS.sans)
+    expect(title.style.fontFamily).toBe(serializedFontFamily(INTERFACE_FONT_PRESET_STACKS.sans))
+    expect(sample.style.fontFamily).toBe(serializedFontFamily(INTERFACE_FONT_PRESET_STACKS.sans))
   })
 
   it("引用已删除字体时明确说明已回退", async () => {

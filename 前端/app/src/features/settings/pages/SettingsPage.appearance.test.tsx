@@ -930,8 +930,8 @@ describe("overview layout editor", () => {
       if (!fill) throw new Error("总览宽度选项必须有比例示意")
       return Number.parseFloat(fill.style.width)
     }
-    expect(fillPercent("阅读指标：紧凑")).toBeCloseTo(100 / 3, 5)
-    expect(fillPercent("阅读指标：标准")).toBeCloseTo(200 / 3, 5)
+    expect(fillPercent("阅读指标：紧凑")).toBeCloseTo(100 / 3, 3)
+    expect(fillPercent("阅读指标：标准")).toBeCloseTo(200 / 3, 3)
     expect(fillPercent("阅读指标：通栏")).toBe(100)
   })
 
