@@ -10,7 +10,8 @@ import { recordHistory } from "@/lib/havenState"
 import { useMediaSession } from "@/features/session/useMediaSession"
 import { StoredSourcePicker } from "@/features/session/components/StoredSourcePicker"
 import { selectPlayerSessionView } from "../lib/player-session-view"
-import { clampVideoSeek, createVideoProgressController, restoreVideoProgress, type VideoProgressController } from "../lib/video-progress-controller"
+import { createVideoProgressController, restoreVideoProgress, type VideoProgressController } from "../lib/video-progress-controller"
+import { clampVideoSeek, readVideoTimeline, sameVideoTimeline, UNKNOWN_VIDEO_TIMELINE } from "../lib/video-timeline"
 import { captureVideoKeyframe } from "../lib/video-keyframe"
 import { videoSecondsToMilliseconds } from "../lib/video-marker-position"
 import { findVideoBookmark } from "../lib/video-marker-match"
@@ -242,7 +243,12 @@ export function PlayerPage() {
 
   const [isPlaying, setIsPlaying] = useState(true)
   const [currentTime, setCurrentTime] = useState(0)
-  const [duration, setDuration] = useState(0)
+  const [timeline, setTimeline] = useState(UNKNOWN_VIDEO_TIMELINE)
+  const updateTimeline = useCallback((video: HTMLVideoElement) => {
+    if (!metadataReadyRef.current || video.dataset.sessionSource !== activePlaybackSourceRef.current) return
+    const next = readVideoTimeline(video)
+    setTimeline((previous) => sameVideoTimeline(previous, next) ? previous : next)
+  }, [])
   const [volume, setVolume] = useState(0.8)
   const [isMuted, setIsMuted] = useState(false)
   const [playbackRate, setPlaybackRate] = useState(1.0)
@@ -412,6 +418,8 @@ export function PlayerPage() {
     })
     // buffered 轮询
     const bufferedTimer = window.setInterval(() => {
+      // A live window can move while paused without producing timeupdate.
+      if (video.duration === Infinity) updateTimeline(video)
       try {
         const ranges: Array<[number, number]> = []
         for (let i = 0; i < video.buffered.length; i++) {
@@ -424,7 +432,7 @@ export function PlayerPage() {
       stopHealth()
       window.clearInterval(bufferedTimer)
     }
-  }, [sessionContentUri, productionMode, mediaItemId])
+  }, [sessionContentUri, productionMode, mediaItemId, updateTimeline])
 
   // Clear media element state whenever the route or validated session changes.
   useLayoutEffect(() => {
@@ -446,7 +454,7 @@ export function PlayerPage() {
     setSessionMarkers([])
     setMarkersLoaded(false)
     setCurrentTime(0)
-    setDuration(0)
+    setTimeline(UNKNOWN_VIDEO_TIMELINE)
     setIsPlaying(false)
     setPlaybackError(null)
     videoRef.current?.pause()
@@ -775,10 +783,13 @@ export function PlayerPage() {
 
   // 进度跳转
   const handleSeek = (time: number) => {
-    if (!videoRef.current || sessionView.status !== "ready") return
+    const video = videoRef.current
+    if (!video || !metadataReadyRef.current || sessionView.status !== "ready") return
+    // Native ranges can move between render and activation (including shortcuts).
+    const nextTime = clampVideoSeek(time, readVideoTimeline(video).range)
+    if (nextTime === null) return
     cancelPendingAutoAdvance()
-    const nextTime = clampVideoSeek(time, videoRef.current.duration)
-    videoRef.current.currentTime = nextTime
+    video.currentTime = nextTime
     setCurrentTime(nextTime)
   }
 
@@ -1082,11 +1093,20 @@ export function PlayerPage() {
           preload="metadata"
           autoPlay
           playsInline
-          onTimeUpdate={() => {
-            if (metadataReadyRef.current && videoRef.current) {
-              setCurrentTime(videoRef.current.currentTime)
-              progressControllerRef.current?.timeupdate(videoRef.current.currentTime)
+          onTimeUpdate={(event) => {
+            const video = event.currentTarget
+            if (metadataReadyRef.current && video.dataset.sessionSource === activePlaybackSourceRef.current) {
+              setCurrentTime(video.currentTime)
+              if (video.duration === Infinity) updateTimeline(video)
+              progressControllerRef.current?.timeupdate(video.currentTime)
             }
+          }}
+          onProgress={(event) => updateTimeline(event.currentTarget)}
+          onDurationChange={(event) => {
+            const video = event.currentTarget
+            if (!metadataReadyRef.current || video.dataset.sessionSource !== activePlaybackSourceRef.current) return
+            updateTimeline(video)
+            restoreProgressIfAllowed()
           }}
           onLoadedMetadata={(event) => {
             const video = event.currentTarget
@@ -1101,7 +1121,7 @@ export function PlayerPage() {
               if ("webkitPreservesPitch" in v) v.webkitPreservesPitch = true
               v.playbackRate = playbackRate
             } catch { /* ignore */ }
-            setDuration(video.duration)
+            updateTimeline(video)
             restoreProgressIfAllowed()
             setPlaybackError(null)
           }}
@@ -1231,7 +1251,7 @@ export function PlayerPage() {
           subtitle={displaySubtitle}
           isPlaying={isPlaying}
           currentTime={currentTime}
-          duration={duration}
+          timeline={timeline}
           volume={volume}
           isMuted={isMuted}
           playbackRate={playbackRate}

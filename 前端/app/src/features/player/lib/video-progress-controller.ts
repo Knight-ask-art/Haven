@@ -24,14 +24,6 @@ export interface VideoProgressController {
   cleanup(): Promise<void>
 }
 
-/** Keep user/API seek requests inside the media element's finite timeline. */
-export function clampVideoSeek(positionSeconds: number, durationSeconds: number): number {
-  if (!Number.isFinite(positionSeconds)) return 0
-  const position = Math.max(0, positionSeconds)
-  if (!Number.isFinite(durationSeconds) || durationSeconds < 0) return position
-  return Math.min(position, durationSeconds)
-}
-
 export function createVideoProgressController(options: VideoProgressControllerOptions): VideoProgressController {
   const { session } = options
   const save = options.save ?? ((request) => saveProgress(request))
@@ -133,6 +125,9 @@ export function createVideoProgressController(options: VideoProgressControllerOp
 }
 
 export function restoreVideoProgress(video: Pick<HTMLVideoElement, "currentTime" | "duration">, session: SessionOpenResultDto, restored?: { current: string | null }, initial?: InitialPosition): boolean {
+  const duration = video.duration
+  // Stored VOD offsets and bookmarks are not positions on a moving live window.
+  if (!Number.isFinite(duration) || duration <= 0) return false
   const { locator, reset, identity, markRestored } = resolveRestorePosition(session, initial)
   if (locator?.kind !== "video") return false
   if (restored?.current === identity) return false
@@ -146,8 +141,7 @@ export function restoreVideoProgress(video: Pick<HTMLVideoElement, "currentTime"
   }
   const positionMs = locator.data.positionMs
   if (!Number.isFinite(positionMs) || positionMs < 0) return false
-  const duration = video.duration
-  video.currentTime = Number.isFinite(duration) && duration >= 0 ? Math.min(positionMs / 1000, duration) : positionMs / 1000
+  video.currentTime = Math.min(positionMs / 1000, duration)
   if (restored) restored.current = identity
   markRestored()
   return true

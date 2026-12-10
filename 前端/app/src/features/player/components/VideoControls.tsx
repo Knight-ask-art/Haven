@@ -5,13 +5,14 @@ import {
   Bookmark, Captions, Check
 } from "lucide-react"
 import { cn } from "@/lib/utils"
+import { clampVideoSeek, type VideoTimeline } from "../lib/video-timeline"
 
 interface VideoControlsProps {
   title: string
   subtitle?: string
   isPlaying: boolean
   currentTime: number
-  duration: number
+  timeline: VideoTimeline
   volume: number
   isMuted: boolean
   playbackRate: number
@@ -49,7 +50,7 @@ export interface VideoSubtitleOption {
 }
 
 function formatTime(seconds: number): string {
-  if (isNaN(seconds) || seconds < 0) return "00:00"
+  if (!Number.isFinite(seconds) || seconds < 0) return "--:--"
   const h = Math.floor(seconds / 3600)
   const m = Math.floor((seconds % 3600) / 60)
   const s = Math.floor(seconds % 60)
@@ -65,7 +66,7 @@ export function VideoControls({
   subtitle,
   isPlaying,
   currentTime,
-  duration,
+  timeline,
   volume,
   isMuted,
   playbackRate,
@@ -98,35 +99,29 @@ export function VideoControls({
   const [showSpeedMenu, setShowSpeedMenu] = useState(false)
   const [showQualityMenu, setShowQualityMenu] = useState(false)
   const [showSubtitleMenu, setShowSubtitleMenu] = useState(false)
-  const [isHoveringProgress, setIsHoveringProgress] = useState(false)
-  const [hoverTime, setHoverTime] = useState<number | null>(null)
-  const [hoverPosition, setHoverPosition] = useState<number>(0)
+  const [hoverFraction, setHoverFraction] = useState<number | null>(null)
+  const { kind, range } = timeline
+  const live = kind === "live"
+  const rangeStart = range?.[0] ?? 0
+  const rangeEnd = range?.[1] ?? 0
+  const span = rangeEnd - rangeStart
+  const timeInRange = clampVideoSeek(currentTime, range) ?? rangeStart
+  const fractionToTime = (fraction: number) => rangeStart + fraction * span
+  const progressPercent = range ? ((timeInRange - rangeStart) / span) * 100 : 0
+  const bufferedInRange = bufferedRanges.find(([start, end]) => start <= timeInRange && timeInRange <= end)
+  const bufferedEnd = bufferedInRange?.[1] ?? bufferedRanges.reduce((end, buffered) => Math.max(end, buffered[1]), 0)
+  // Only VOD draws the contiguous-looking buffer fill. Seekable is not buffered.
+  const bufferedPercent = kind === "vod" ? ((clampVideoSeek(bufferedEnd, range) ?? 0) / span) * 100 : 0
 
-  const progressPercent = duration > 0 ? (currentTime / duration) * 100 : 0
-  // 已缓冲区间（灰色底）— 取最接近当前时间的已缓冲段
-  const bufferedPercent = (() => {
-    if (!duration || bufferedRanges.length === 0) return 0
-    // 找到包含 currentTime 的区间或最近的已缓冲末端
-    let maxEnd = 0
-    for (const [start, end] of bufferedRanges) {
-      if (start <= currentTime && currentTime <= end) return (end / duration) * 100
-      if (end > maxEnd) maxEnd = end
-    }
-    return duration ? (maxEnd / duration) * 100 : 0
-  })()
-
-  const handleMouseMoveProgress = (e: React.MouseEvent<HTMLDivElement>) => {
-    const rect = e.currentTarget.getBoundingClientRect()
-    const pos = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width))
-    setHoverPosition(e.clientX - rect.left)
-    setHoverTime(pos * duration)
+  const pointerFraction = (event: React.MouseEvent<HTMLDivElement>) => {
+    const rect = event.currentTarget.getBoundingClientRect()
+    if (!Number.isFinite(rect.width) || rect.width <= 0) return null
+    const fraction = (event.clientX - rect.left) / rect.width
+    return Number.isFinite(fraction) ? Math.max(0, Math.min(1, fraction)) : null
   }
-
-  const handleProgressClick = (e: React.MouseEvent<HTMLDivElement>) => {
-    const rect = e.currentTarget.getBoundingClientRect()
-    const pos = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width))
-    onSeek(pos * duration)
-  }
+  // Native seekable bounds do not tell us the broadcaster's true live edge.
+  const playingWithinWindow = range !== null && rangeStart <= currentTime && currentTime <= rangeEnd
+  const timelineLabel = (time: number) => live ? formatTime(time - rangeStart) : formatTime(time)
 
   const rates = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0]
   const qualities = ["4K REMUX", "1080P 高清", "720P", "自动"]
@@ -208,35 +203,38 @@ export function VideoControls({
       <div className="flex flex-col gap-3 w-full pb-[8px]">
         
         {/* 交互进度条 (Interactive Progress Bar) */}
-        <div className="relative group/progress py-[8px] cursor-pointer">
+        {range && <div className="relative group/progress py-[8px] cursor-pointer">
           {/* 时间悬浮提示 */}
-          {isHoveringProgress && hoverTime !== null && (
+          {hoverFraction !== null && (
             <div 
               className="absolute bottom-[32px] -translate-x-1/2 px-[10px] py-1 rounded-lg bg-zinc-900/90 text-white text-xs font-bold shadow-xl border border-white/15 backdrop-blur-xl whitespace-nowrap pointer-events-none"
-              style={{ left: `${hoverPosition}px` }}
+              style={{ left: `${hoverFraction * 100}%` }}
             >
-              {formatTime(hoverTime)}
+              {timelineLabel(fractionToTime(hoverFraction))}
             </div>
           )}
 
           {/* 轨槽 */}
           <div 
-            onMouseEnter={() => setIsHoveringProgress(true)}
-            onMouseLeave={() => setIsHoveringProgress(false)}
-            onMouseMove={handleMouseMoveProgress}
-            onClick={handleProgressClick}
+            onMouseLeave={() => setHoverFraction(null)}
+            onMouseMove={(event) => setHoverFraction(pointerFraction(event))}
+            onClick={(event) => {
+              const fraction = pointerFraction(event)
+              if (fraction !== null) onSeek(fractionToTime(fraction))
+            }}
             className="relative w-full h-1.5 group-hover/progress:h-3 rounded-full bg-white/20 overflow-hidden transition-all duration-200"
             role="slider"
-            aria-label="播放进度"
+            aria-label={live ? "直播回看进度" : "播放进度"}
             aria-valuemin={0}
             aria-valuemax={100}
             aria-valuenow={Math.round(progressPercent)}
+            aria-valuetext={timelineLabel(timeInRange)}
             tabIndex={0}
             onKeyDown={(e) => {
-              if (e.key === "ArrowLeft") { e.preventDefault(); onSeek(Math.max(0, currentTime - 5)) }
-              if (e.key === "ArrowRight") { e.preventDefault(); onSeek(Math.min(duration, currentTime + 5)) }
-              if (e.key === "Home") { e.preventDefault(); onSeek(0) }
-              if (e.key === "End") { e.preventDefault(); onSeek(duration) }
+              if (e.key === "ArrowLeft") { e.preventDefault(); onSeek(Math.max(rangeStart, timeInRange - 5)) }
+              if (e.key === "ArrowRight") { e.preventDefault(); onSeek(Math.min(rangeEnd, timeInRange + 5)) }
+              if (e.key === "Home") { e.preventDefault(); onSeek(rangeStart) }
+              if (e.key === "End") { e.preventDefault(); onSeek(rangeEnd) }
             }}
           >
             {/* 已缓冲区间（灰色底） */}
@@ -249,7 +247,7 @@ export function VideoControls({
               <div className="absolute right-0 top-1/2 -translate-y-1/2 w-3.5 h-3.5 rounded-full bg-white shadow-md scale-0 group-hover/progress:scale-100 transition-transform" />
             </div>
           </div>
-        </div>
+        </div>}
 
         {/* 控制按键列 */}
         <div className="flex items-center justify-between w-full pt-1">
@@ -316,9 +314,18 @@ export function VideoControls({
 
             {/* 当前与总时间 */}
             <div className="text-xs font-medium tracking-wide text-white/90 pl-[8px]">
-              <span>{formatTime(currentTime)}</span>
-              <span className="mx-1.5 text-white/40">/</span>
-              <span className="text-white/60">{formatTime(duration)}</span>
+              {live ? <>
+                <span className="font-semibold text-red-300">直播</span>
+                <span className="ml-2 text-white/70">
+                  {!range ? "当前直播不可回看" : playingWithinWindow
+                    ? `可回看 · ${timelineLabel(timeInRange)} / ${formatTime(span)}`
+                    : "可回看"}
+                </span>
+              </> : <>
+                <span>{formatTime(currentTime)}</span>
+                <span className="mx-1.5 text-white/40">/</span>
+                <span className="text-white/60">{range ? formatTime(rangeEnd) : "--:--"}</span>
+              </>}
             </div>
           </div>
 
