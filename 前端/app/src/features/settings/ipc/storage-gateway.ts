@@ -120,10 +120,10 @@ export async function rebindLocalDirectory(locationId: string): Promise<void> {
 
 /** 移除位置：同一事务删除该位置的资源索引、**仅由其派生的内容链**与关联
  * 用户状态（选错目录可整体撤销）；共享内容保留；原始文件不受影响。 */
-export async function removeStorageLocation(locationId: string): Promise<void> {
+export async function removeStorageLocation(locationId: string, forgetLegacyHlsRecords = false): Promise<void> {
   if (!isTauriRuntime()) demoUnsupported("移除媒体库位置");
   try {
-    await invoke<void>("storage_location_remove", { storageLocationId: locationId });
+    await invoke<void>("storage_location_remove", { storageLocationId: locationId, forgetLegacyHlsRecords });
   } catch (error) {
     throw toHavenError(error);
   }

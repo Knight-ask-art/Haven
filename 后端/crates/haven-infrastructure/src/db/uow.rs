@@ -2175,8 +2175,13 @@ impl haven_application::services::storage_location::StorageTxPorts for SqliteSto
     fn purge_location_content(
         &self,
         storage_location_id: haven_domain::ids::StorageLocationId,
+        forget_legacy_hls_records: bool,
     ) -> Result<(), AppError> {
-        crate::db::storage_content::purge_location_content(self.tx, storage_location_id)
+        crate::db::storage_content::purge_location_content(
+            self.tx,
+            storage_location_id,
+            forget_legacy_hls_records,
+        )
     }
 
     fn delete_location(&self, id: haven_domain::ids::StorageLocationId) -> Result<bool, AppError> {

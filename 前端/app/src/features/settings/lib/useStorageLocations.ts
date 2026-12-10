@@ -69,12 +69,25 @@ export function useStorageLocations(showNotice: (message: string) => void) {
   })
 
   const removeDirectory = (location: StorageLocationWire) => action(async () => {
-    await removeStorageLocation(location.locationId)
+    let forgottenLegacyHls = false
+    try {
+      await removeStorageLocation(location.locationId)
+    } catch (failure) {
+      const error = toHavenError(failure)
+      if (error.code !== "STORAGE_LEGACY_HLS_RECORDS") throw error
+      if (!alive.current || !window.confirm(`${location.displayName}：${error.message}
+
+仍要移除这项绑定吗？`)) return
+      await removeStorageLocation(location.locationId, true)
+      forgottenLegacyHls = true
+    }
     removeTrackedScan(location.locationId)
     publishStorageLocationRemoved(location.locationId)
     if (!alive.current) return
     await reload()
-    showNotice(`已移除：${location.displayName}（应用内索引退出媒体库，原始文件保留）`)
+    showNotice(forgottenLegacyHls
+      ? `已移除：${location.displayName}（原文件和旧离线包保留，请手动整理旧离线包）`
+      : `已移除：${location.displayName}（应用内索引退出媒体库，原始文件保留）`)
   })
 
   const scanDirectory = (location: StorageLocationWire) => action(() => startTrackedScan(location.locationId))

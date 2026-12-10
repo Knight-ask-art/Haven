@@ -760,8 +760,9 @@ impl StorageLocationUoW for FailingResourceUoW {
                 fn purge_location_content(
                     &self,
                     id: haven_domain::ids::StorageLocationId,
+                    forget_legacy_hls_records: bool,
                 ) -> Result<(), AppError> {
-                    self.0.purge_location_content(id)
+                    self.0.purge_location_content(id, forget_legacy_hls_records)
                 }
                 fn delete_location(
                     &self,

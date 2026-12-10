@@ -227,7 +227,7 @@ pub(super) fn remove_folder(
         let location = location_id.to_string();
         // 1. 与本地 remove **同一算法**（同一份实现，非复制 SQL）：删除该位置 Resource 与仅由
         //    该位置派生的孤儿内容链及其用户状态；远端文件不受影响，共享内容完整保留。
-        crate::db::storage_content::purge_location_content(conn, location_id)?;
+        crate::db::storage_content::purge_location_content(conn, location_id, false)?;
         // 2. 该位置自己的下载批次（target_storage_id RESTRICT）随位置清理；其他位置的任务与
         //    批次保留不动。（下载任务已由 purge 的 RESTRICT 清理覆盖。）
         conn.execute(

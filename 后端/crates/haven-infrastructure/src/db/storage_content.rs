@@ -78,6 +78,7 @@ pub(crate) fn set_resources_availability_on_conn(
 pub(crate) fn purge_location_content(
     conn: &Connection,
     storage_location_id: StorageLocationId,
+    forget_legacy_hls_records: bool,
 ) -> Result<(), AppError> {
     let loc = storage_location_id.to_string();
     // Task rows own temporary files until the runner has cleaned them. This
@@ -109,15 +110,20 @@ pub(crate) fn purge_location_content(
     let owns_offline_copy: bool = conn
         .query_row(
             "SELECT EXISTS(
-                 SELECT 1 FROM resources
-                 WHERE storage_location_id = ?1 AND availability = 'offline_available'
+                 SELECT 1 FROM resources offline
+                 WHERE offline.storage_location_id = ?1 AND offline.availability = 'offline_available'
+                   AND NOT (offline.mime_type IS ?2
+                             AND offline.resource_type = 'local_file'
+                             AND offline.locator_kind = 'local_path'
+                             AND NOT EXISTS(SELECT 1 FROM download_tasks owner
+                                            WHERE owner.offline_resource_id = offline.id))
                  UNION ALL
                  SELECT 1 FROM download_tasks d
                  JOIN resources source ON source.id = d.source_resource_id
                  WHERE d.state = 'completed' AND d.offline_resource_id IS NOT NULL
                    AND (d.target_storage_id = ?1 OR source.storage_location_id = ?1)
              )",
-            rusqlite::params![&loc],
+            rusqlite::params![&loc, haven_common::hls::PACKAGE_MIME],
             |row| row.get(0),
         )
         .map_err(|e| tx_err("检查位置离线副本失败", e))?;
@@ -128,6 +134,29 @@ pub(crate) fn purge_location_content(
             "已保留目录绑定和离线副本。请先在下载中心或作品详情处理离线内容，再重试移除绑定。若存储设备已断开，请先接回。",
             false,
         ));
+    }
+
+    // Only taskless HLS records can reach this branch. Old builds allowed
+    // dropping the task even though the package was retained. There is no
+    // ownership proof for file operations; even after consent purge only
+    // removes index rows, with no filesystem access.
+    if !forget_legacy_hls_records {
+        let has_legacy_records: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM resources
+                 WHERE storage_location_id = ?1 AND availability = 'offline_available')",
+                rusqlite::params![&loc],
+                |row| row.get(0),
+            )
+            .map_err(|e| tx_err("检查旧版影视离线记录失败", e))?;
+        if has_legacy_records {
+            return Err(AppError::new(
+                "STORAGE_LEGACY_HLS_RECORDS",
+                ErrorKind::Conflict,
+                "此目录有失去下载任务的旧版影视离线记录。继续解绑只会移除应用内索引，原文件和旧离线包都留在磁盘上。解绑后，旧离线包需手动整理。",
+                false,
+            ));
+        }
     }
 
     let exec = |sql: &str| -> Result<(), AppError> {

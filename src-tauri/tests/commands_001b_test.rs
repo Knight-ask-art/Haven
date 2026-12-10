@@ -142,7 +142,9 @@ async fn storage_rebind_disconnect_remove_lifecycle() {
     assert_eq!(serialized["status"], "disconnected");
 
     // 移除
-    run_storage_location_remove(&state, id).await.unwrap();
+    run_storage_location_remove(&state, id, false)
+        .await
+        .unwrap();
     assert!(run_storage_location_list(&state).await.unwrap().is_empty());
     assert!(dir_b.path().exists(), "remove 不得删除用户原始目录");
 }
@@ -155,9 +157,10 @@ async fn storage_unknown_id_returns_invalid_id_or_not_found() {
         .expect_err("非法 ID");
     assert_error(&err, "INVALID_ID");
 
-    let err = run_storage_location_remove(&state, "0196f0d2-0000-7000-8000-0000000000ff".into())
-        .await
-        .expect_err("未知 ID");
+    let err =
+        run_storage_location_remove(&state, "0196f0d2-0000-7000-8000-0000000000ff".into(), false)
+            .await
+            .expect_err("未知 ID");
     assert_error(&err, "RESOURCE_NOT_FOUND");
 }
 

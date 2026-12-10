@@ -40,6 +40,7 @@ impl DownloadEventSink for Sink {
 struct Fixture {
     root: tempfile::TempDir,
     repos: Arc<SqliteRepositories>,
+    storage: StorageLocationService,
     service: DownloadService,
     original: PathBuf,
     package: PathBuf,
@@ -143,6 +144,7 @@ async fn completed_download() -> Fixture {
     Fixture {
         root,
         repos,
+        storage,
         service,
         original,
         package,
@@ -254,4 +256,47 @@ async fn positively_missing_package_can_be_forgotten_without_other_file_changes(
     );
     assert!(f.repos.resource.get(id).await.unwrap().is_none());
     assert!(f.original.is_file());
+}
+
+#[tokio::test]
+async fn legacy_taskless_hls_binding_can_only_be_detached_with_explicit_index_only_consent() {
+    let f = completed_download().await;
+    let resource_id = f.task.offline_resource_id.unwrap();
+    let target = f.task.target_storage_id;
+    let expected_bytes = std::fs::read(&f.package).unwrap();
+
+    // Even explicit legacy consent cannot bypass ownership of a real completed task.
+    let denied = f
+        .storage
+        .remove_with_legacy_hls_confirmation(target, true)
+        .await
+        .unwrap_err();
+    assert_eq!(denied.code().as_str(), "STORAGE_OFFLINE_COPY_PRESENT");
+
+    // Old versions discarded the terminal row while still retaining the copy.
+    assert!(f.repos.download.delete_terminal(f.task.id).await.unwrap());
+    let denied = f.storage.remove(target).await.unwrap_err();
+    assert_eq!(denied.code().as_str(), "STORAGE_LEGACY_HLS_RECORDS");
+    assert!(denied.user_message().contains("留在磁盘上"));
+    assert!(f.repos.resource.get(resource_id).await.unwrap().is_some());
+
+    // Still never authorize deletion of a legacy package without its owner.
+    let denied = f
+        .service
+        .delete_offline_resource(DownloadResourceActionRequest {
+            resource_id: resource_id.to_string(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(denied.code().as_str(), "DOWNLOAD_OFFLINE_PATH_INVALID");
+    assert_eq!(std::fs::read(&f.package).unwrap(), expected_bytes);
+
+    f.storage
+        .remove_with_legacy_hls_confirmation(target, true)
+        .await
+        .unwrap();
+    assert!(f.storage.list().await.unwrap().is_empty());
+    assert!(f.repos.resource.get(resource_id).await.unwrap().is_none());
+    assert_eq!(std::fs::read(&f.package).unwrap(), expected_bytes);
+    assert_eq!(std::fs::read(&f.original).unwrap(), b"original local media");
 }

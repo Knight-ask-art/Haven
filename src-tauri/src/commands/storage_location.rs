@@ -77,11 +77,12 @@ pub async fn run_storage_location_disconnect(
 pub async fn run_storage_location_remove(
     state: &AppState,
     storage_location_id: String,
+    forget_legacy_hls_records: bool,
 ) -> Result<(), ErrorDto> {
     let id = parse_location_id(&storage_location_id)?;
     state
         .storage_location
-        .remove(id)
+        .remove_with_legacy_hls_confirmation(id, forget_legacy_hls_records)
         .await
         .map_err(|e| to_error_dto(&e))
 }
@@ -207,11 +208,17 @@ pub async fn storage_location_remove<R: Runtime>(
     app: tauri::AppHandle<R>,
     state: State<'_, AppState>,
     storage_location_id: String,
+    forget_legacy_hls_records: Option<bool>,
 ) -> Result<(), ErrorDto> {
     let state = (*state.inner()).clone();
-    run_blocking(
-        move || async move { run_storage_location_remove(&state, storage_location_id).await },
-    )
+    run_blocking(move || async move {
+        run_storage_location_remove(
+            &state,
+            storage_location_id,
+            forget_legacy_hls_records.unwrap_or(false),
+        )
+        .await
+    })
     .await?;
 
     // Removal is a successful library mutation even when no scan task exists.

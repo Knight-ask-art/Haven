@@ -299,6 +299,7 @@ pub trait StorageTxPorts {
     fn purge_location_content(
         &self,
         storage_location_id: StorageLocationId,
+        forget_legacy_hls_records: bool,
     ) -> Result<(), AppError>;
     fn delete_location(&self, id: StorageLocationId) -> Result<bool, AppError>;
 }
@@ -540,11 +541,23 @@ impl StorageLocationService {
     /// 移除位置：删除应用内绑定与**全部派生索引**（资源 + 仅由该位置派生的孤儿内容链
     /// + 关联用户状态，**同一事务**，P0-5）；不触碰用户原始文件（选错目录可整体撤销）。
     pub async fn remove(&self, id: StorageLocationId) -> Result<(), AppError> {
+        self.remove_with_legacy_hls_confirmation(id, false).await
+    }
+
+    /// A second, explicit confirmation may discard the index of old HLS copies
+    /// whose task was previously removed. It never authorizes any disk action.
+    pub async fn remove_with_legacy_hls_confirmation(
+        &self,
+        id: StorageLocationId,
+        forget_legacy_hls_records: bool,
+    ) -> Result<(), AppError> {
         self.uow.run(&|tx| {
-            let Some(_) = tx.load_location(id)? else {
+            let Some(location) = tx.load_location(id)? else {
                 return Err(not_found());
             };
-            tx.purge_location_content(id)?;
+            let forget =
+                forget_legacy_hls_records && location.provider_type == StorageProviderType::Local;
+            tx.purge_location_content(id, forget)?;
             tx.delete_location(id)?;
             Ok(())
         })

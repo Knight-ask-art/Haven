@@ -327,6 +327,12 @@ async fn removing_task_does_not_allow_detach_to_orphan_retained_copy() {
 
     let denied = f.storage.remove(f.target_id).await.unwrap_err();
     assert_eq!(denied.code().as_str(), "STORAGE_OFFLINE_COPY_PRESENT");
+    let denied = f
+        .storage
+        .remove_with_legacy_hls_confirmation(f.target_id, true)
+        .await
+        .unwrap_err();
+    assert_eq!(denied.code().as_str(), "STORAGE_OFFLINE_COPY_PRESENT");
     assert!(
         f.repos
             .resource
