@@ -253,7 +253,11 @@ impl LocalLibraryScanner {
         let root_candidates: Vec<Resource> = snapshot
             .into_iter()
             .filter(|r| match &r.locator {
-                ResourceLocator::LocalPath { path } => in_scanned_scope(&root, Path::new(path)),
+                // Keep lexical candidates for comparison only. A blocked old
+                // path can defer a new identity, but can never be read/reused.
+                ResourceLocator::LocalPath { path } => {
+                    in_lexical_scan_scope(&root, Path::new(path))
+                }
                 _ => false,
             })
             .collect();
@@ -440,13 +444,59 @@ impl LocalLibraryScanner {
         // may still import unrelated paths, but must not turn a credible rename
         // into a permanent second identity before the next complete scan.
         let rename_plan = plan_rename_reuse(&root, &root_candidates, &deferred, &observed);
-        if scan_complete && rename_plan.iter().any(|entry| entry.reuse.is_some()) {
-            self.reverify_root(&root)?;
-        }
-        for (index, (path, prepared)) in deferred.iter().enumerate() {
+        // Ordinary writes can reveal a late file error. Finish them before
+        // changing any old identity, even if the filesystem enumerated a
+        // planned rename first. Within each group retain enumeration order.
+        let (rename_indices, ordinary_indices): (Vec<_>, Vec<_>) =
+            (0..deferred.len()).partition(|&index| rename_plan[index].reuse.is_some());
+        let first_rename = rename_indices.first().copied();
+        for index in ordinary_indices
+            .into_iter()
+            .chain(rename_indices.iter().copied())
+        {
+            let (path, prepared) = &deferred[index];
             if observer.is_some_and(|o| o.is_cancelled()) {
                 scan_complete = false;
                 break;
+            }
+            if scan_complete && Some(index) == first_rename {
+                self.reverify_root(&root)?;
+                // This is not an atomic filesystem snapshot. Recheck all
+                // planned destinations and origins before the first transfer,
+                // and again per write. If a prepared file changed, keep all
+                // old identities for a subsequent scan.
+                for &planned_index in &rename_indices {
+                    if observer.is_some_and(|o| o.is_cancelled()) {
+                        return Ok(report);
+                    }
+                    let (planned_path, planned_entry) = &deferred[planned_index];
+                    let old = rename_plan[planned_index]
+                        .reuse
+                        .and_then(|id| root_candidates.iter().find(|old| old.id == id));
+                    let origin_confirmed = old.is_some_and(|origin| {
+                        matches!(&origin.locator, ResourceLocator::LocalPath { path }
+                            if matches!(probe_local_scan_path(&root, Path::new(path)), ScanPathProbe::Missing))
+                    });
+                    let result = if origin_confirmed {
+                        verify_prepared_destination(Some(&root), planned_path, planned_entry)
+                    } else {
+                        Err(scan_stat_changed())
+                    };
+                    if let Err(error) = result {
+                        if !is_file_level_error(&error) {
+                            return Err(error);
+                        }
+                        report.errors += 1;
+                        scan_complete = false;
+                        if let Some(o) = observer {
+                            o.on_warning(
+                                format!("改名复核未完成，请重新扫描：{}", file_name(planned_path)),
+                                to_progress(&report, Some(planned_path)),
+                            );
+                        }
+                        break;
+                    }
+                }
             }
             if prepared
                 .episode
@@ -781,40 +831,7 @@ impl LocalLibraryScanner {
         let path_str = normalize_path(path);
         #[cfg(test)]
         self.run_before_write_hook();
-        // 准备与提交之间可能经过较长枚举；变化后的文件不能沿用旧指纹或承接旧身份。
-        let meta = std::fs::metadata(path).map_err(|e| {
-            AppError::new(
-                "SCAN_STAT_FAILED",
-                haven_common::ErrorKind::Io,
-                "提交索引前读取文件属性失败",
-                true,
-            )
-            .with_source(e)
-        })?;
-        let changed = if detected.resource_type == haven_domain::enums::ResourceType::ImageSequence
-        {
-            let current = directory_fingerprint(path, prepared.modified_ms)?;
-            !meta.is_dir()
-                || current.size != size
-                || current.first_chunk_sha256 != fingerprint.first_chunk_sha256
-                || current.last_chunk_sha256 != fingerprint.last_chunk_sha256
-        } else {
-            let current_modified = meta
-                .modified()
-                .ok()
-                .and_then(|value| value.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|value| value.as_millis() as u64)
-                .unwrap_or(0);
-            !meta.is_file() || meta.len() != size || current_modified != modified_ms
-        };
-        if changed {
-            return Err(AppError::new(
-                "SCAN_STAT_FAILED",
-                haven_common::ErrorKind::Io,
-                "文件在扫描期间发生变化，请重新扫描",
-                true,
-            ));
-        }
+        verify_prepared_destination(token.map(|t| Path::new(t.root_ref())), path, prepared)?;
         let existing = self
             .find_resource_by_local_path(&path_str, storage_id)
             .await?;
@@ -970,8 +987,19 @@ impl LocalLibraryScanner {
                 let old_still_absent = match &fresh.locator {
                     ResourceLocator::LocalPath { path } => {
                         let path = Path::new(path);
-                        token.is_none_or(|t| in_scanned_scope(Path::new(t.root_ref()), path))
-                            && is_positively_absent(path)
+                        token.map_or_else(
+                            || {
+                                std::fs::symlink_metadata(path).is_err_and(|error| {
+                                    error.kind() == std::io::ErrorKind::NotFound
+                                })
+                            },
+                            |t| {
+                                matches!(
+                                    probe_local_scan_path(Path::new(t.root_ref()), path),
+                                    ScanPathProbe::Missing
+                                )
+                            },
+                        )
                     }
                     _ => false,
                 };
@@ -1180,17 +1208,11 @@ impl LocalLibraryScanner {
             if observed.contains(&identity) {
                 continue;
             }
-            let Some(resolved) = resolve_under_root(root, Path::new(path)) else {
-                continue;
-            };
-            match std::fs::symlink_metadata(&resolved) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    absent.push(candidate.clone())
-                }
-                // 已存在（注释 9 的剪枝/符号链接子树等残余）：不是缺失证据。
-                Ok(_) => {}
+            match probe_local_scan_path(root, Path::new(path)) {
+                ScanPathProbe::Missing => absent.push(candidate.clone()),
+                ScanPathProbe::Present(_) | ScanPathProbe::Blocked => {}
                 // 权限/其它错误：无法证明不存在 → 整次协调放弃。
-                Err(_) => return Ok(()),
+                ScanPathProbe::Unavailable(_) => return Ok(()),
             }
         }
         if absent.is_empty() {
@@ -1235,10 +1257,10 @@ impl LocalLibraryScanner {
                 {
                     continue;
                 }
-                match std::fs::symlink_metadata(Path::new(fresh_path)) {
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => updates.push(fresh),
-                    Ok(_) => {}
-                    Err(_) => return Ok(()),
+                match probe_local_scan_path(root, Path::new(fresh_path)) {
+                    ScanPathProbe::Missing => updates.push(fresh),
+                    ScanPathProbe::Present(_) | ScanPathProbe::Blocked => {}
+                    ScanPathProbe::Unavailable(_) => return Ok(()),
                 }
             }
             if observer.is_some_and(|o| o.is_cancelled()) {
@@ -1837,29 +1859,117 @@ fn resolve_under_root(root: &Path, path: &Path) -> Option<PathBuf> {
     Some(path.to_path_buf())
 }
 
-fn in_scanned_scope(root: &Path, path: &Path) -> bool {
-    if resolve_under_root(root, path).is_none() {
-        return false;
-    }
-    let mut cursor = root.to_path_buf();
-    for part in path.components().skip(root.components().count()) {
-        if is_temporary(Path::new(part.as_os_str())) {
-            return false;
-        }
-        cursor.push(part.as_os_str());
-        if std::fs::symlink_metadata(&cursor).is_ok_and(|meta| meta.file_type().is_symlink()) {
-            return false;
-        }
-    }
-    true
+fn in_lexical_scan_scope(root: &Path, path: &Path) -> bool {
+    resolve_under_root(root, path).is_some()
+        && !path
+            .components()
+            .skip(root.components().count())
+            .any(|part| is_temporary(Path::new(part.as_os_str())))
 }
 
-/// D1：`symlink_metadata` 探测——仅 `NotFound` 视为"已不存在"。
-fn is_positively_absent(path: &Path) -> bool {
-    matches!(
-        std::fs::symlink_metadata(path),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+enum ScanPathProbe {
+    Present(std::fs::Metadata),
+    Missing,
+    Blocked,
+    Unavailable(std::io::Error),
+}
+
+fn non_followable(metadata: &std::fs::Metadata) -> bool {
+    if metadata.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Walk only lexical child components. Never probe a child after seeing a
+/// symlink/reparse point, a blocked ancestor, or an unavailable root. In
+/// particular, a missing leaf behind a non-followed link is NOT evidence of
+/// absence. The filesystem may still change between separate probes.
+fn probe_local_scan_path(root: &Path, path: &Path) -> ScanPathProbe {
+    if !in_lexical_scan_scope(root, path) {
+        return ScanPathProbe::Blocked;
+    }
+    match std::fs::symlink_metadata(root) {
+        Ok(meta) if meta.is_dir() && !non_followable(&meta) => {}
+        Ok(_) => return ScanPathProbe::Blocked,
+        Err(error) => return ScanPathProbe::Unavailable(error),
+    }
+    let mut cursor = root.to_path_buf();
+    let mut components = path.components().skip(root.components().count()).peekable();
+    while let Some(part) = components.next() {
+        cursor.push(part.as_os_str());
+        match std::fs::symlink_metadata(&cursor) {
+            Ok(meta) if non_followable(&meta) => return ScanPathProbe::Blocked,
+            Ok(meta) if components.peek().is_none() => return ScanPathProbe::Present(meta),
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return ScanPathProbe::Unavailable(std::io::ErrorKind::NotADirectory.into()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return ScanPathProbe::Missing;
+            }
+            Err(error) => return ScanPathProbe::Unavailable(error),
+        }
+    }
+    ScanPathProbe::Blocked
+}
+
+fn scan_stat_changed() -> AppError {
+    AppError::new(
+        "SCAN_STAT_FAILED",
+        haven_common::ErrorKind::Io,
+        "文件或目录在扫描期间发生变化，请重新扫描",
+        true,
     )
+}
+
+fn verify_prepared_destination(
+    root: Option<&Path>,
+    path: &Path,
+    prepared: &PreparedEntry,
+) -> Result<(), AppError> {
+    let meta = match root {
+        Some(root) => match probe_local_scan_path(root, path) {
+            ScanPathProbe::Present(meta) => Ok(meta),
+            ScanPathProbe::Missing | ScanPathProbe::Blocked => return Err(scan_stat_changed()),
+            ScanPathProbe::Unavailable(error) => Err(error),
+        },
+        None => std::fs::symlink_metadata(path),
+    }
+    .map_err(|error| scan_stat_changed().with_source(error))?;
+    let fingerprint = &prepared.fingerprint;
+    let unchanged =
+        if prepared.detected.resource_type == haven_domain::enums::ResourceType::ImageSequence {
+            if !meta.is_dir() || non_followable(&meta) {
+                return Err(scan_stat_changed());
+            }
+            let current = directory_fingerprint(path, prepared.modified_ms)?;
+            current.size == fingerprint.size
+                && current.first_chunk_sha256 == fingerprint.first_chunk_sha256
+                && current.last_chunk_sha256 == fingerprint.last_chunk_sha256
+        } else {
+            let current_modified = meta
+                .modified()
+                .ok()
+                .and_then(|value| value.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|value| value.as_millis() as u64)
+                .unwrap_or(0);
+            meta.is_file()
+                && !non_followable(&meta)
+                && meta.len() == fingerprint.size
+                && current_modified == prepared.modified_ms
+        };
+    if unchanged {
+        Ok(())
+    } else {
+        Err(scan_stat_changed())
+    }
 }
 
 /// D1：记录图片目录内直接页文件的路径身份（页文件绝不作为独立资源或缺失候选）。
@@ -1920,13 +2030,10 @@ fn rename_evidence(
     {
         return RenameEvidence::NoMatch;
     }
-    if !in_scanned_scope(root, old_path) {
-        return RenameEvidence::UncertainOrigin;
-    }
-    match std::fs::symlink_metadata(old_path) {
-        Ok(_) => RenameEvidence::NoMatch,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => RenameEvidence::MissingOrigin,
-        Err(_) => RenameEvidence::UncertainOrigin,
+    match probe_local_scan_path(root, old_path) {
+        ScanPathProbe::Present(_) => RenameEvidence::NoMatch,
+        ScanPathProbe::Missing => RenameEvidence::MissingOrigin,
+        ScanPathProbe::Blocked | ScanPathProbe::Unavailable(_) => RenameEvidence::UncertainOrigin,
     }
 }
 

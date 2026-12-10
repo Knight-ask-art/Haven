@@ -319,3 +319,158 @@ async fn ambiguous_origin_lookup_error_does_not_claim_old_identity() {
         Availability::Available
     );
 }
+
+struct ReplaceAfterPreparation {
+    old_bytes: PathBuf,
+    replacement: PathBuf,
+    fired: std::sync::atomic::AtomicBool,
+}
+
+impl haven_application::services::scan::ScanObserver for ReplaceAfterPreparation {
+    fn on_phase(&self, _: haven_application::wire::ScanPhase) {}
+
+    fn on_progress(&self, p: haven_application::services::scan::ScanProgress) {
+        if p.recognized == 2
+            && p.new == 0
+            && p.updated == 0
+            && p.errors == 0
+            && !self.fired.swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            std::fs::remove_file(&self.replacement).unwrap();
+            std::fs::rename(&self.old_bytes, &self.replacement).unwrap();
+        }
+    }
+
+    fn on_warning(&self, _: String, _: haven_application::services::scan::ScanProgress) {}
+    fn is_cancelled(&self) -> bool {
+        false
+    }
+}
+
+#[tokio::test]
+async fn a_late_error_in_an_ordinary_candidate_prevents_an_earlier_copy_from_claiming_progress() {
+    let f = Fixture::new().await;
+    let old = f.file("original.mkv", b"ordinary original");
+    assert_eq!(f.scan().await.new, 1);
+    let earlier = f.resource(&old).await.unwrap();
+    let progress = f.keep_progress(&earlier).await;
+    let parking = tempfile::tempdir().unwrap();
+    let physically_moved = parking.path().join("parked.mkv");
+    std::fs::rename(&old, &physically_moved).unwrap();
+    f.file("first.mkv", b"placeholder");
+    f.file("second.mkv", b"placeholder");
+    let order: Vec<_> = std::fs::read_dir(f.root.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    let copy = order[0].clone();
+    let actual = order[1].clone();
+    std::fs::write(&copy, b"ordinary original").unwrap();
+    std::fs::write(&actual, b"different content when prepared, then moved back").unwrap();
+
+    let change = ReplaceAfterPreparation {
+        old_bytes: physically_moved,
+        replacement: actual.clone(),
+        fired: Default::default(),
+    };
+    let target = f.storage.get_scan_target(f.id).await.unwrap();
+    let report = f
+        .scanner
+        .scan_target_observed(&target, &change)
+        .await
+        .unwrap();
+    assert!(change.fired.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!((report.errors, report.updated, report.new), (1, 0, 0));
+    assert!(f.resource(&actual).await.is_none());
+    assert!(f.resource(&copy).await.is_none());
+    assert_eq!(f.resource(&old).await.unwrap().id, earlier.id);
+
+    let clean = f.scan().await;
+    assert_eq!((clean.new, clean.updated), (2, 0));
+    for path in [&actual, &copy] {
+        assert_ne!(f.resource(path).await.unwrap().id, earlier.id);
+    }
+    assert_eq!(
+        f.repos
+            .progress
+            .get_for_media_item(earlier.media_item_id)
+            .await
+            .unwrap(),
+        Some(progress)
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_non_followed_former_folder_keeps_a_credible_rename_pending_until_access_is_clear() {
+    let f = Fixture::new().await;
+    let old = f.file("folder/original.mkv", b"ordinary local media");
+    assert_eq!(f.scan().await.new, 1);
+    let earlier = f.resource(&old).await.unwrap();
+    let moved = f.root.path().join("moved.mkv");
+    std::fs::rename(&old, &moved).unwrap();
+    let previous_folder = old.parent().unwrap();
+    std::fs::remove_dir(previous_folder).unwrap();
+    let link_target = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(link_target.path(), previous_folder).unwrap();
+    let malformed = f.file("other.epub", b"not an epub");
+
+    let report = f.scan().await;
+    assert_eq!((report.errors, report.updated, report.new), (1, 0, 0));
+    assert!(f.resource(&moved).await.is_none());
+    assert_eq!(f.resource(&old).await.unwrap().id, earlier.id);
+    assert_eq!(
+        f.resource(&old).await.unwrap().availability,
+        Availability::Available
+    );
+
+    // An otherwise complete scan still cannot use NotFound behind the link.
+    std::fs::remove_file(malformed).unwrap();
+    let blocked = f.scan().await;
+    assert_eq!((blocked.new, blocked.updated), (0, 0));
+    assert!(f.resource(&moved).await.is_none());
+    assert_eq!(
+        f.resource(&old).await.unwrap().availability,
+        Availability::Available
+    );
+
+    std::fs::remove_file(previous_folder).unwrap();
+    std::fs::create_dir(previous_folder).unwrap();
+    let clean = f.scan().await;
+    assert_eq!((clean.new, clean.updated), (0, 1));
+    assert_eq!(f.resource(&moved).await.unwrap().id, earlier.id);
+}
+
+#[tokio::test]
+async fn a_late_change_to_a_second_planned_rename_blocks_the_whole_rename_phase() {
+    let f = Fixture::new().await;
+    let old_first = f.file("old-first.mkv", b"content one");
+    let old_second = f.file("old-second.mkv", b"content two");
+    assert_eq!(f.scan().await.new, 2);
+    let first_id = f.resource(&old_first).await.unwrap().id;
+    let second_id = f.resource(&old_second).await.unwrap().id;
+    let possible_one = f.root.path().join("new-first.mkv");
+    let possible_two = f.root.path().join("new-second.mkv");
+    std::fs::rename(&old_first, &possible_one).unwrap();
+    std::fs::rename(&old_second, &possible_two).unwrap();
+    let parking = tempfile::tempdir().unwrap();
+    let substitute = parking.path().join("substitute.mkv");
+    std::fs::write(&substitute, b"updated content no longer matching").unwrap();
+    let change = ReplaceAfterPreparation {
+        old_bytes: substitute,
+        replacement: possible_two.clone(),
+        fired: Default::default(),
+    };
+    let target = f.storage.get_scan_target(f.id).await.unwrap();
+    let report = f
+        .scanner
+        .scan_target_observed(&target, &change)
+        .await
+        .unwrap();
+    assert!(change.fired.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!((report.errors, report.updated, report.new), (1, 0, 0));
+    assert!(f.resource(&possible_one).await.is_none());
+    assert!(f.resource(&possible_two).await.is_none());
+    assert_eq!(f.resource(&old_first).await.unwrap().id, first_id);
+    assert_eq!(f.resource(&old_second).await.unwrap().id, second_id);
+}
