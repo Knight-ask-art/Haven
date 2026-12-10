@@ -84,7 +84,7 @@ export function DownloadsPage() {
   const tasksRef = useRef<DownloadTaskDto[]>([])
   const listRequestRef = useRef(0)
   const visibleListRequestRef = useRef<number | null>(null)
-  const listRetryFocusRef = useRef<{ requestId: number; button: HTMLButtonElement } | null>(null)
+  const listRetryFocusRef = useRef<HTMLButtonElement | null>(null)
   const headingRef = useRef<HTMLHeadingElement>(null)
   const listFailedRef = useRef(false)
   const unknownRefreshPendingRef = useRef(false)
@@ -124,10 +124,11 @@ export function DownloadsPage() {
     if (runtimeState !== "ready") return
     const requestId = ++listRequestRef.current
     const isCurrent = () => requestId === listRequestRef.current
-    listRetryFocusRef.current = retryButton && retryButton.ownerDocument.activeElement === retryButton
-      ? { requestId, button: retryButton }
-      : null
-    // A newer reconciliation also owns the old visible request's indicator.
+    if (!silent) {
+      listRetryFocusRef.current = retryButton && retryButton.ownerDocument.activeElement === retryButton ? retryButton : null
+    }
+    // A newer reconciliation may inherit the visible read, but only the
+    // explicit retry can establish ownership of the focused button.
     if (!silent || visibleListRequestRef.current !== null) {
       visibleListRequestRef.current = requestId
       setLoading(true)
@@ -139,11 +140,11 @@ export function DownloadsPage() {
       tasksRef.current = merged
       listFailedRef.current = false
       setTasks(merged)
-      const focusOwner = listRetryFocusRef.current
-      // Move focus before removing its button, but never after the user tabs
-      // away or after a different request replaces this explicit reread.
-      if (read.kind === "complete" && focusOwner?.requestId === requestId
-        && focusOwner.button.ownerDocument.activeElement === focusOwner.button) {
+      const focusedRetry = listRetryFocusRef.current
+      // Hand off when the visible retry removes its focused button,
+      // including when a newer reconciliation took over the read.
+      if (read.kind === "complete" && visibleListRequestRef.current === requestId
+        && focusedRetry?.isConnected && focusedRetry.ownerDocument.activeElement === focusedRetry) {
         headingRef.current?.focus()
       }
       setListStatus(read.kind === "complete" ? { kind: "complete" }
@@ -158,8 +159,8 @@ export function DownloadsPage() {
         if (!silent) publishDownloadError(error, "无法加载下载任务", "downloads:list")
       }
     } finally {
-      if (listRetryFocusRef.current?.requestId === requestId) listRetryFocusRef.current = null
       if (visibleListRequestRef.current === requestId) {
+        listRetryFocusRef.current = null
         visibleListRequestRef.current = null
         setLoading(false)
       }
