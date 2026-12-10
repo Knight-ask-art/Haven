@@ -23,7 +23,7 @@ use haven_application::services::ports::{
 use haven_application::services::search_source::{SearchEventSink, SearchSourceParticipant};
 use haven_application::services::source_import::{
     FEED_SOURCE_KEY, ImportedWork, SourceCatalogEntry, SourceCatalogProvider, SourceImportService,
-    feed_entry_digest,
+    feed_candidate_handle, feed_entry_digest,
 };
 use haven_application::services::source_registry::SourceRegistryService;
 use haven_common::{AppError, ErrorKind};
@@ -1353,18 +1353,24 @@ async fn feed_sources_dispatch_to_the_feed_participant_not_the_custom_opds_parti
         .expect("订阅源参与者必须返回结果");
     assert_eq!(result.data.source_id.as_deref(), Some(source_id.as_str()));
     assert_eq!(result.data.works.len(), 2);
-    for (index, card) in result.data.works.iter().enumerate() {
-        // Display IDs are opaque; provider handles are available only through the
-        // operation receipt needed to import the selected feed article.
+    for (slot, card) in result.data.works.iter().enumerate() {
+        // The event exposes only the public operation/slot. Import still resolves
+        // that slot to the exact registered feed and entry on the backend.
         assert_eq!(
             card.work_id,
-            format!("candidate-{}-{index}", started.operation_id)
+            format!("candidate-{}-{slot}", started.operation_id)
         );
-        let handle = service
-            .candidate_external_id(&started.operation_id, index as u32)
-            .unwrap();
-        assert!(handle.starts_with("content-candidate-"));
-        assert!(!handle.contains("feeds.example.invalid"));
+        assert_eq!(card.source_importable, Some(true));
+        let entry_key = match card.title.as_str() {
+            "订阅第一篇" => FEED_ENTRY_ONE,
+            "订阅第二篇" => "post-2",
+            other => panic!("unexpected fixture title: {other}"),
+        };
+        let expected = feed_candidate_handle(&source_id, &feed_entry_digest(entry_key));
+        assert_eq!(
+            service.candidate_external_id(&started.operation_id, slot as u32),
+            Some(expected)
+        );
         assert!(!card.work_id.contains("feeds.example.invalid"));
         assert!(!card.work_id.contains("posts.example.invalid"));
     }
