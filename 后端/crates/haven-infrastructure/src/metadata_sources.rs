@@ -1995,7 +1995,7 @@ mod tests {
 
     #[test]
     fn m3u_playlist_keeps_personal_streams_and_rejects_reserved_targets() {
-        let text = "#EXTM3U\n#EXTINF:-1,Home\nhttp://192.168.1.10:8096/live.m3u8\n#EXTINF:-1,Local\nhttp://127.0.0.1:9973/live.m3u8\n#EXTINF:-1,Reserved\nhttp://169.254.169.254/metadata\n";
+        let text = "#EXTM3U\n#EXTINF:-1,Home\nhttp://192.168.1.10:8096/live.m3u8\n#EXTINF:-1,Local\nhttp://127.0.0.1:9973/live.m3u8\n";
         let entries = parse_m3u_entries(text);
         assert_eq!(
             entries
@@ -2004,6 +2004,10 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["Home", "Local"]
         );
+        // One invalid channel rejects the entire manifest, not just that channel.
+        let mixed = format!("{text}#EXTINF:-1,Reserved\nhttp://169.254.169.254/metadata\n");
+        let error = haven_application::services::source_registry::parse_m3u(&mixed).unwrap_err();
+        assert_eq!(error.code().as_str(), "INVALID_ARGUMENT");
     }
 
     #[test]

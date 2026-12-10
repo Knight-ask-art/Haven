@@ -116,7 +116,10 @@ impl MarkerRepository for SqliteMarkerRepository {
     }
 
     async fn list_all_page(
-        &self, limit: u32, offset: u32, kind: Option<haven_domain::enums::MarkerType>,
+        &self,
+        limit: u32,
+        offset: u32,
+        kind: Option<haven_domain::enums::MarkerType>,
     ) -> Result<Vec<Marker>, AppError> {
         let kind = kind.as_ref().map(enum_to_db_str).transpose()?;
         let conn = self.db.lock();
@@ -278,10 +281,19 @@ mod tests {
             highlight.created_at = haven_common::UtcMillis(2 + counter);
             repo.save(&highlight).await.unwrap();
         }
-        let only_bookmarks = repo.list_all_page(200, 0, Some(MarkerType::Bookmark)).await.unwrap();
+        let only_bookmarks = repo
+            .list_all_page(200, 0, Some(MarkerType::Bookmark))
+            .await
+            .unwrap();
         assert_eq!(only_bookmarks[0].id, bookmark.id);
         assert!(repo.soft_delete(bookmark.id).await.unwrap());
-        assert_eq!(repo.list_all_page(200, 0, Some(MarkerType::Highlight)).await.unwrap().len(), 200);
+        assert_eq!(
+            repo.list_all_page(200, 0, Some(MarkerType::Highlight))
+                .await
+                .unwrap()
+                .len(),
+            200
+        );
     }
 
     #[tokio::test]

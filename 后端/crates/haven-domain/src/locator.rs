@@ -200,7 +200,10 @@ pub fn locator_kind_compatible(media_type: crate::enums::MediaType, locator: &Lo
     match locator {
         Locator::Video(_) => expected_video,
         Locator::Book(_) => media_type == crate::enums::MediaType::Book,
-        Locator::Pdf(_) => matches!(media_type, crate::enums::MediaType::Document | crate::enums::MediaType::Article),
+        Locator::Pdf(_) => matches!(
+            media_type,
+            crate::enums::MediaType::Document | crate::enums::MediaType::Article
+        ),
         Locator::Comic(_) => media_type == crate::enums::MediaType::Comic,
         Locator::Article(_) => media_type == crate::enums::MediaType::Article,
         Locator::Generic(_) => false,

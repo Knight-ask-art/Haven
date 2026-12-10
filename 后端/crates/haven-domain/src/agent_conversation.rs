@@ -736,8 +736,11 @@ mod tests {
                 UtcMillis(1),
             )
             .unwrap();
-            assert!(derived[0].redacted(), "{secret} 必须被脱敏");
-            assert_eq!(derived[0].text(), AI_CONVERSATION_REDACTED_TEXT);
+            assert!(derived[0].redacted(), "检测到未标记为脱敏的测试样本");
+            assert!(
+                derived[0].text() == AI_CONVERSATION_REDACTED_TEXT,
+                "详情必须是脱敏占位符"
+            );
             assert!(!derived[0].text().contains(secret));
         }
         // 正常中文正文不受影响。

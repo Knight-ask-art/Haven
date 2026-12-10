@@ -130,9 +130,12 @@ impl ResourceService {
             && is_available
             && !requires_reauthorization
             && downloadable_locator(&resource, storage.as_ref());
-        let local_present = !is_local || if persisted_offline { !offline_file_missing } else {
-            local_locator_exists(&resource, storage.as_ref())
-        };
+        let local_present = !is_local
+            || if persisted_offline {
+                !offline_file_missing
+            } else {
+                local_locator_exists(&resource, storage.as_ref())
+            };
         let can_online_read = is_available
             && local_present
             && (online_readable_locator(&resource, media_type, storage.as_ref())

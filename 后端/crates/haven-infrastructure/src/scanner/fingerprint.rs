@@ -15,6 +15,10 @@ use haven_common::AppError;
 /// 快速指纹采样块大小。
 const CHUNK_SIZE: usize = 64 * 1024; // 64 KiB
 
+pub(crate) fn edge_hashes_cover_all_bytes(size: u64) -> bool {
+    size <= 2 * CHUNK_SIZE as u64
+}
+
 /// 文件指纹（§40/§42）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct FileFingerprint {
@@ -95,7 +99,8 @@ pub fn full_hash_sha256(path: &Path) -> Result<String, AppError> {
 }
 
 pub(crate) fn full_hash_sha256_cancellable(
-    path: &Path, cancelled: impl Fn() -> bool,
+    path: &Path,
+    cancelled: impl Fn() -> bool,
 ) -> Result<String, AppError> {
     let mut file = File::open(path).map_err(|e| {
         AppError::new(
@@ -110,7 +115,12 @@ pub(crate) fn full_hash_sha256_cancellable(
     let mut buf = vec![0u8; 1024 * 1024];
     loop {
         if cancelled() {
-            return Err(AppError::new("SCAN_HASH_CANCELLED", haven_common::ErrorKind::Conflict, "已取消文件指纹计算", true));
+            return Err(AppError::new(
+                "SCAN_HASH_CANCELLED",
+                haven_common::ErrorKind::Conflict,
+                "已取消文件指纹计算",
+                true,
+            ));
         }
         let n = file.read(&mut buf).map_err(io_err("读取文件失败"))?;
         if n == 0 {
@@ -175,7 +185,10 @@ mod tests {
     fn full_hash_observes_cancellation_between_chunks() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("data.bin");
-        File::create(&path).unwrap().set_len(2 * 1024 * 1024).unwrap();
+        File::create(&path)
+            .unwrap()
+            .set_len(2 * 1024 * 1024)
+            .unwrap();
         let checks = std::cell::Cell::new(0);
         let result = full_hash_sha256_cancellable(&path, || {
             checks.set(checks.get() + 1);

@@ -401,9 +401,20 @@ impl OfflineResourceFiles for LocalOfflineResourceFiles {
         resource: &Resource,
     ) -> Result<bool, AppError> {
         // A disconnected drive is not evidence that its offline file was deleted.
-        if !matches!(storage.status, haven_domain::enums::StorageStatus::Connected | haven_domain::enums::StorageStatus::ReadOnly)
-            || !fs::metadata(&storage.root_ref).await.is_ok_and(|metadata| metadata.is_dir()) {
-            return Err(AppError::new("DOWNLOAD_DIRECTORY_UNAVAILABLE", ErrorKind::Io, "离线存储暂不可访问", true));
+        if !matches!(
+            storage.status,
+            haven_domain::enums::StorageStatus::Connected
+                | haven_domain::enums::StorageStatus::ReadOnly
+        ) || !fs::metadata(&storage.root_ref)
+            .await
+            .is_ok_and(|metadata| metadata.is_dir())
+        {
+            return Err(AppError::new(
+                "DOWNLOAD_DIRECTORY_UNAVAILABLE",
+                ErrorKind::Io,
+                "离线存储暂不可访问",
+                true,
+            ));
         }
         match registered_offline_path(storage, resource).await {
             Ok(path) => {
@@ -417,7 +428,12 @@ impl OfflineResourceFiles for LocalOfflineResourceFiles {
                     .with_source(error)
                 })?;
                 if !metadata.is_file() || metadata.len() == 0 {
-                    return Err(AppError::new("DOWNLOAD_OFFLINE_FILE_CHECK_FAILED", ErrorKind::Io, "离线副本不是可读的非空文件", true));
+                    return Err(AppError::new(
+                        "DOWNLOAD_OFFLINE_FILE_CHECK_FAILED",
+                        ErrorKind::Io,
+                        "离线副本不是可读的非空文件",
+                        true,
+                    ));
                 }
                 Ok(true)
             }
@@ -2092,9 +2108,21 @@ async fn registered_offline_path(
     };
     let canonical_file = fs::canonicalize(path).await.map_err(|error| {
         AppError::new(
-            if error.kind() == std::io::ErrorKind::NotFound { "DOWNLOAD_OFFLINE_FILE_NOT_FOUND" } else { "DOWNLOAD_OFFLINE_FILE_CHECK_FAILED" },
-            if error.kind() == std::io::ErrorKind::NotFound { ErrorKind::NotFound } else { ErrorKind::Io },
-            if error.kind() == std::io::ErrorKind::NotFound { "离线文件不存在" } else { "无法访问离线文件" },
+            if error.kind() == std::io::ErrorKind::NotFound {
+                "DOWNLOAD_OFFLINE_FILE_NOT_FOUND"
+            } else {
+                "DOWNLOAD_OFFLINE_FILE_CHECK_FAILED"
+            },
+            if error.kind() == std::io::ErrorKind::NotFound {
+                ErrorKind::NotFound
+            } else {
+                ErrorKind::Io
+            },
+            if error.kind() == std::io::ErrorKind::NotFound {
+                "离线文件不存在"
+            } else {
+                "无法访问离线文件"
+            },
             error.kind() != std::io::ErrorKind::NotFound,
         )
         .with_source(error)

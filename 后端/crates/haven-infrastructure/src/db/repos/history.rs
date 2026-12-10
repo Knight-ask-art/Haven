@@ -229,7 +229,12 @@ mod tests {
         let (w, e, m) = seed_chain(&db);
         let first = sample_entry(w, e, m);
         repo.save(&first).await.unwrap();
-        db.lock().execute("INSERT INTO favorites(work_id, created_at) VALUES (?1,1)", [w.to_string()]).unwrap();
+        db.lock()
+            .execute(
+                "INSERT INTO favorites(work_id, created_at) VALUES (?1,1)",
+                [w.to_string()],
+            )
+            .unwrap();
         for counter in 0..200 {
             let (w, e, m) = seed_chain(&db);
             let mut other = sample_entry(w, e, m);
@@ -240,7 +245,12 @@ mod tests {
         assert_eq!(older[0].id, first.id);
         assert!(repo.delete(first.id).await.unwrap());
         assert_eq!(repo.recent_page(200, 0).await.unwrap().len(), 200);
-        assert_eq!(db.lock().query_row("SELECT COUNT(*) FROM favorites", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+        assert_eq!(
+            db.lock()
+                .query_row("SELECT COUNT(*) FROM favorites", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
     }
 
     #[tokio::test]

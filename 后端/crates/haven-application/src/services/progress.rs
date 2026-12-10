@@ -95,7 +95,8 @@ impl ProgressService {
             )
         })?;
         if !locator_kind_compatible(media_item.media_type, &locator)
-            || (media_item.media_type == MediaType::Article && matches!(&locator, Locator::Pdf(_))
+            || (media_item.media_type == MediaType::Article
+                && matches!(&locator, Locator::Pdf(_))
                 && !MediaItemRepository::has_pdf_resource(&*self.ports, media_item.id).await?)
         {
             return Err(AppError::new(
@@ -195,7 +196,8 @@ impl ProgressService {
             )
         })?;
         if !locator_kind_compatible(media_item.media_type, &locator)
-            || (media_item.media_type == MediaType::Article && matches!(&locator, Locator::Pdf(_))
+            || (media_item.media_type == MediaType::Article
+                && matches!(&locator, Locator::Pdf(_))
                 && !MediaItemRepository::has_pdf_resource(&*self.ports, media_item.id).await?)
         {
             return Err(AppError::new(

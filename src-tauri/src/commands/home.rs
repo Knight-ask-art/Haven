@@ -21,7 +21,14 @@ pub async fn home_get(state: State<'_, AppState>) -> Result<HomeDto, ErrorDto> {
 #[tauri::command]
 pub async fn home_continue(state: State<'_, AppState>) -> Result<Vec<ContinueItemDto>, ErrorDto> {
     let state = (*state.inner()).clone();
-    run_blocking(move || async move { state.home.build_continue_items().await.map_err(|e| to_error_dto(&e)) }).await
+    run_blocking(move || async move {
+        state
+            .home
+            .build_continue_items()
+            .await
+            .map_err(|e| to_error_dto(&e))
+    })
+    .await
 }
 
 #[cfg(test)]

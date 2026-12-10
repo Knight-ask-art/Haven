@@ -482,7 +482,10 @@ impl DownloadService {
         // Never infer loss from a disconnected drive or permission failure.
         if task.state == DownloadState::Completed && task.offline_resource_id.is_some() {
             if let Ok((_, resource, storage)) = self.offline_context(id).await {
-                if matches!(self.offline_files.is_available(&storage, &resource).await, Ok(false)) {
+                if matches!(
+                    self.offline_files.is_available(&storage, &resource).await,
+                    Ok(false)
+                ) {
                     self.ports.as_resource().delete(resource.id).await?;
                 }
             }
@@ -797,16 +800,24 @@ impl DownloadService {
             .bytes_total
             .filter(|total| *total > 0)
             .map(|total| (task.bytes_downloaded as f64 / total as f64).clamp(0.0, 1.0));
-        let offline_file_state = if task.state == DownloadState::Completed && task.offline_resource_id.is_some() {
-            Some(match self.offline_context(task.id).await {
-                Ok((_, resource, storage)) => match self.offline_files.is_available(&storage, &resource).await {
-                    Ok(true) => "available",
-                    Ok(false) => "missing",
-                    Err(_) => "unavailable",
-                },
-                Err(_) => "unavailable",
-            }.to_owned())
-        } else { None };
+        let offline_file_state =
+            if task.state == DownloadState::Completed && task.offline_resource_id.is_some() {
+                Some(
+                    match self.offline_context(task.id).await {
+                        Ok((_, resource, storage)) => {
+                            match self.offline_files.is_available(&storage, &resource).await {
+                                Ok(true) => "available",
+                                Ok(false) => "missing",
+                                Err(_) => "unavailable",
+                            }
+                        }
+                        Err(_) => "unavailable",
+                    }
+                    .to_owned(),
+                )
+            } else {
+                None
+            };
         Ok(DownloadTaskDto {
             schema_version: SCHEMA_VERSION,
             task_id: task.id.to_string(),
