@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from "react"
 import { useNavigate, useSearchParams } from "react-router"
 import { ArrowDownUp, RefreshCw, Search } from "lucide-react"
 
@@ -84,6 +84,8 @@ export function DownloadsPage() {
   const tasksRef = useRef<DownloadTaskDto[]>([])
   const listRequestRef = useRef(0)
   const visibleListRequestRef = useRef<number | null>(null)
+  const listRetryFocusRef = useRef<{ requestId: number; button: HTMLButtonElement } | null>(null)
+  const headingRef = useRef<HTMLHeadingElement>(null)
   const listFailedRef = useRef(false)
   const unknownRefreshPendingRef = useRef(false)
   const { push, confirm } = useNotice()
@@ -111,16 +113,20 @@ export function DownloadsPage() {
     !listFailedRef.current && tasksRef.current.some((task) => task.taskId === id), [])
   const invalidateListRequest = useCallback(() => {
     listRequestRef.current += 1
+    listRetryFocusRef.current = null
     if (visibleListRequestRef.current !== null) {
       visibleListRequestRef.current = null
       setLoading(false)
     }
   }, [])
 
-  const refresh = useCallback(async (silent = false) => {
+  const refresh = useCallback(async (silent = false, retryButton?: HTMLButtonElement) => {
     if (runtimeState !== "ready") return
     const requestId = ++listRequestRef.current
     const isCurrent = () => requestId === listRequestRef.current
+    listRetryFocusRef.current = retryButton && retryButton.ownerDocument.activeElement === retryButton
+      ? { requestId, button: retryButton }
+      : null
     // A newer reconciliation also owns the old visible request's indicator.
     if (!silent || visibleListRequestRef.current !== null) {
       visibleListRequestRef.current = requestId
@@ -133,6 +139,13 @@ export function DownloadsPage() {
       tasksRef.current = merged
       listFailedRef.current = false
       setTasks(merged)
+      const focusOwner = listRetryFocusRef.current
+      // Move focus before removing its button, but never after the user tabs
+      // away or after a different request replaces this explicit reread.
+      if (read.kind === "complete" && focusOwner?.requestId === requestId
+        && focusOwner.button.ownerDocument.activeElement === focusOwner.button) {
+        headingRef.current?.focus()
+      }
       setListStatus(read.kind === "complete" ? { kind: "complete" }
         : { kind: "partial", detail: userMessage(read.error, "后续下载任务暂时无法读取。") })
       setErrorMessage(null)
@@ -145,6 +158,7 @@ export function DownloadsPage() {
         if (!silent) publishDownloadError(error, "无法加载下载任务", "downloads:list")
       }
     } finally {
+      if (listRetryFocusRef.current?.requestId === requestId) listRetryFocusRef.current = null
       if (visibleListRequestRef.current === requestId) {
         visibleListRequestRef.current = null
         setLoading(false)
@@ -246,6 +260,7 @@ export function DownloadsPage() {
       mounted = false
       listRequestRef.current += 1
       visibleListRequestRef.current = null
+      listRetryFocusRef.current = null
       unknownRefreshPendingRef.current = false
       if (disposeSubscription) void disposeSubscription().catch(() => undefined)
     }
@@ -408,6 +423,9 @@ export function DownloadsPage() {
   )
   const visibleErrorMessage = errorMessage ?? subscriptionErrorMessage
   const retryRead = () => { if (visibleListRequestRef.current === null) void refresh() }
+  const retryIncompleteRead = (event: MouseEvent<HTMLButtonElement>) => {
+    if (visibleListRequestRef.current === null) void refresh(false, event.currentTarget)
+  }
   const retryVisibleError = () => {
     if (subscriptionErrorMessage) setSubscriptionRevision((current) => current + 1)
     else retryRead()
@@ -431,7 +449,7 @@ export function DownloadsPage() {
         <div className="flex flex-col gap-[18px] xl:flex-row xl:items-end xl:justify-between">
           <div>
             <div className="flex items-center gap-[10px]">
-              <h1 className="text-2xl font-bold">下载</h1>
+              <h1 ref={headingRef} tabIndex={-1} className="rounded-sm text-2xl font-bold focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-ring">下载</h1>
               <button
                 type="button"
                 onClick={retryRead}
@@ -526,7 +544,13 @@ export function DownloadsPage() {
             {listStatus.kind === "failed" && tasks.length > 0 && <p>仍显示上次读取的任务；重新读取成功前无法操作。</p>}
             <p className="text-xs text-muted-foreground">{listStatus.detail}</p>
           </div>
-          <button type="button" onClick={retryRead} disabled={loading} className="shrink-0 font-semibold underline disabled:opacity-50">
+          <button
+            type="button"
+            onClick={retryIncompleteRead}
+            onBlur={() => { listRetryFocusRef.current = null }}
+            aria-disabled={loading}
+            className="shrink-0 font-semibold underline aria-disabled:opacity-50"
+          >
             重新读取下载列表
           </button>
         </div>

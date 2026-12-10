@@ -78,21 +78,27 @@ export function mergeDownloadList(
   state: DownloadEventState,
 ): DownloadTaskDto[] {
   const currentByTaskId = new Map(current.map((task) => [task.taskId, task]))
-  return listed.map((listedTask) => {
-    const currentTask = currentByTaskId.get(listedTask.taskId)
-    const latestTask = currentTask && currentTask.updatedAt >= listedTask.updatedAt ? currentTask : listedTask
-    const task = applyLatestDownloadEvent(latestTask, state)
-    // Completion already has an association; FK deletion can clear it without
-    // changing updatedAt. A fresh full read of this terminal row is authoritative
-    // even over a cached completion event. A new download has a new task ID.
-    if (listedTask.state === "completed" && listedTask.offlineResourceId === null && task.state === "completed") {
-      state.offlineResourceRemovedTaskIds.add(task.taskId)
-      return clearRemovedOfflineResource(task, state)
-    }
-    return sameCompletedOfflineResource(task, listedTask.state, listedTask.offlineResourceId)
-      ? { ...task, offlineFileState: listedTask.offlineFileState }
-      : task
-  })
+  return listed.map((listedTask) => mergeListedDownloadTask(currentByTaskId.get(listedTask.taskId), listedTask, state))
+}
+
+/** Reconcile two observations of the same task, including fresh disk state. */
+export function mergeListedDownloadTask(
+  currentTask: DownloadTaskDto | undefined,
+  listedTask: DownloadTaskDto,
+  state: DownloadEventState,
+): DownloadTaskDto {
+  const latestTask = currentTask && currentTask.updatedAt >= listedTask.updatedAt ? currentTask : listedTask
+  const task = applyLatestDownloadEvent(latestTask, state)
+  // Completion already has an association; FK deletion can clear it without
+  // changing updatedAt. A fresh list observation of this terminal row is authoritative
+  // even over a cached completion event. A new download has a new task ID.
+  if (listedTask.state === "completed" && listedTask.offlineResourceId === null && task.state === "completed") {
+    state.offlineResourceRemovedTaskIds.add(task.taskId)
+    return clearRemovedOfflineResource(task, state)
+  }
+  return sameCompletedOfflineResource(task, listedTask.state, listedTask.offlineResourceId)
+    ? { ...task, offlineFileState: listedTask.offlineFileState }
+    : task
 }
 
 export function forgetDownloadEventsForTask(state: DownloadEventState, taskId: string): void {

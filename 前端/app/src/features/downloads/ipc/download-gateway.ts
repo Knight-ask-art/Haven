@@ -6,6 +6,7 @@ import type {
   ResourceListDto,
   ResourceSummaryDto,
 } from "@/lib/ipc/generated/wire"
+import { createDownloadEventState, mergeListedDownloadTask } from "../lib/download-event-state"
 
 /**
  * 作品级下载投影。
@@ -68,6 +69,9 @@ export async function readDownloadList(
   client = getHavenClient(),
 ): Promise<DownloadListRead> {
   const tasks = new Map<string, DownloadTaskDto>()
+  // Keep observations isolated to this read; the page applies newer live
+  // events and already-accepted deletions after checking its request owner.
+  const pageState = createDownloadEventState()
   try {
     // Offsets don't hold a snapshot. Each explicit retry starts at zero and
     // duplicates from a shifting offset never become duplicate actionable rows.
@@ -83,7 +87,7 @@ export async function readDownloadList(
       }
       const previousSize = tasks.size
       for (const task of page) {
-        if (!tasks.has(task.taskId)) tasks.set(task.taskId, task)
+        tasks.set(task.taskId, mergeListedDownloadTask(tasks.get(task.taskId), task, pageState))
       }
       if (page.length < DOWNLOAD_PAGE_SIZE) return { kind: "complete", tasks: [...tasks.values()] }
       if (previousSize === tasks.size) throw invalidDownloadPage()
