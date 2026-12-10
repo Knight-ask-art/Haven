@@ -433,16 +433,16 @@ impl LocalLibraryScanner {
             emit_progress(observer, &report, path);
         }
         if observer.is_some_and(|o| o.is_cancelled()) {
-            scan_complete = false;
+            return Ok(report);
         }
 
-        // D1 第二阶段：写入推迟条目。只有完整成功时，才用"整次扫描已知的全部新条目 +
-        // 全部旧候选"判定唯一改名候选；不完整时一律按新条目写入（不改任何旧身份）。
-        let reuse_plan = if scan_complete {
-            plan_rename_reuse(&root, &root_candidates, &deferred, &observed)
-        } else {
-            Vec::new()
-        };
+        // Only a complete scan can establish a unique rename. Incomplete scans
+        // may still import unrelated paths, but must not turn a credible rename
+        // into a permanent second identity before the next complete scan.
+        let rename_plan = plan_rename_reuse(&root, &root_candidates, &deferred, &observed);
+        if scan_complete && rename_plan.iter().any(|entry| entry.reuse.is_some()) {
+            self.reverify_root(&root)?;
+        }
         for (index, (path, prepared)) in deferred.iter().enumerate() {
             if observer.is_some_and(|o| o.is_cancelled()) {
                 scan_complete = false;
@@ -469,10 +469,29 @@ impl LocalLibraryScanner {
                 }
                 continue;
             }
-            let reuse = reuse_plan
-                .get(index)
-                .copied()
-                .flatten()
+            let rename = &rename_plan[index];
+            if prepared.episode.is_none()
+                && (rename.has_uncertain_origin || (!scan_complete && rename.has_unsettled_origin))
+                && self
+                    .find_resource_by_local_path(&normalize_path(path), storage_id)
+                    .await?
+                    .is_none()
+            {
+                report.skipped += 1;
+                if let Some(o) = observer {
+                    o.on_warning(
+                        format!(
+                            "暂不建立新条目：可能是已有文件改名，请修复扫描错误或恢复目录访问后重新扫描：{}",
+                            file_name(path)
+                        ),
+                        to_progress(&report, Some(path)),
+                    );
+                }
+                continue;
+            }
+            let reuse = rename
+                .reuse
+                .filter(|_| scan_complete)
                 .and_then(|old| root_candidates.iter().find(|r| r.id == old));
             match self
                 .write_entry(token, storage_id, path, prepared, reuse, observer)
@@ -743,8 +762,9 @@ impl LocalLibraryScanner {
     }
 
     /// D1：写入单个条目（Existing 更新 / 改名复用 / 四层新链），每笔写入事务内**先**校验 token。
-    /// `reuse=Some(old)` 表示已证明为改名：事务内重读旧行并全部复核，不复用则退回新链
-    /// （交由扫描结束后的 Missing 协调处理旧行，绝不猜测）。
+    /// `reuse=Some(old)` 表示完整扫描已建立候选：事务内重读旧行并全部复核。
+    /// 普通媒体证据后来有变则暂缓，不把待确认的改名固化为新条目。
+    /// 剧集另有稳定季集槽：换到另一集不会沿用旧进度，继续由剧集事务判定。
     async fn write_entry(
         &self,
         token: Option<&ScanTargetToken>,
@@ -948,7 +968,11 @@ impl LocalLibraryScanner {
                     _ => false,
                 };
                 let old_still_absent = match &fresh.locator {
-                    ResourceLocator::LocalPath { path } => is_positively_absent(Path::new(path)),
+                    ResourceLocator::LocalPath { path } => {
+                        let path = Path::new(path);
+                        token.is_none_or(|t| in_scanned_scope(Path::new(t.root_ref()), path))
+                            && is_positively_absent(path)
+                    }
                     _ => false,
                 };
                 if !still_same_identity
@@ -987,9 +1011,17 @@ impl LocalLibraryScanner {
             if reused {
                 return Ok(IndexOutcome::Updated);
             }
+            if prepared.episode.is_none() {
+                return Err(AppError::new(
+                    "SCAN_STAT_FAILED",
+                    haven_common::ErrorKind::Conflict,
+                    "改名候选在扫描期间变化，已保留旧记录，请重新扫描",
+                    true,
+                ));
+            }
         }
 
-        // 新文件：Fingerprint（大文件只做快速指纹，不做全量哈希 §42）。
+        // 新文件：Candidate → Index Write，保留已准备的完整内容哈希。
         // Candidate → Index Write（单事务，四层原子提交）。
         let now = haven_common::UtcMillis::now();
         let title = detected
@@ -1858,65 +1890,63 @@ fn read_resource_on_conn(
     .optional()
 }
 
-/// D1：单个旧候选与新条目是否具备**强改名证据**。
-///
-/// 全部满足：类型与 MIME 一致、size 精确相等、首末指纹相等（图片序列为目录清单摘要，
-/// 不含路径/目录名，因此路径无关）；小文件若旧行已有全量哈希，则新全量哈希必须相等；
-/// 大文件（无全量哈希）**不复用**（首末块碰撞风险，留作显式残余）；
-/// 旧路径正向 NotFound、根内、未被观察、非 `OfflineAvailable`（下载归属）。
-fn rename_evidence_matches(
+/// Only an exact recorded full hash and matching format/fingerprint can make a
+/// path a rename candidate. Anything other than a positively missing old path
+/// is never sufficient for reusing the existing ID.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RenameEvidence {
+    NoMatch,
+    MissingOrigin,
+    UncertainOrigin,
+}
+
+fn rename_evidence(
     root: &Path,
     old: &Resource,
     new_path: &Path,
     prepared: &PreparedEntry,
     observed: &std::collections::HashSet<String>,
-) -> bool {
+) -> RenameEvidence {
     if old.availability == Availability::OfflineAvailable {
-        return false;
+        return RenameEvidence::NoMatch;
     }
     let ResourceLocator::LocalPath { path: old_path } = &old.locator else {
-        return false;
+        return RenameEvidence::NoMatch;
     };
-    let Some(old_resolved) = resolve_under_root(root, Path::new(old_path)) else {
-        return false;
-    };
-    if old.resource_type != prepared.detected.resource_type
-        || old.mime_type.as_deref() != Some(prepared.detected.mime_type)
-        || old.size != Some(prepared.size())
-        || old.fingerprint_first.as_deref()
-            != Some(prepared.fingerprint.first_chunk_sha256.as_str())
-        || old.fingerprint_last.as_deref() != Some(prepared.fingerprint.last_chunk_sha256.as_str())
+    let old_path = Path::new(old_path);
+    if !same_rename_content(old, prepared)
+        || same_path_identity(old_path, new_path)
+        || observed.contains(&observation_key(old_path))
     {
-        return false;
+        return RenameEvidence::NoMatch;
     }
-    let hash_matches = match &prepared.full_hash {
-        Some(new_hash) => match &old.hash {
-            Some(stored) => {
-                stored.algorithm == haven_domain::enums::HashAlgorithm::Sha256
-                    && stored.digest == *new_hash
-            }
-            // 旧行无哈希（如旧版下载行）：指纹+size+类型仅为弱证据，不作为唯一依据时
-            // 仍由"唯一旧/唯一新"兜底；保守起见这里直接拒绝，不猜测。
-            None => false,
-        },
-        // 大文件没有全量哈希：宁可不复用，也不冒首末块碰撞风险。
-        None => false,
-    };
-    if !hash_matches {
-        return false;
+    if !in_scanned_scope(root, old_path) {
+        return RenameEvidence::UncertainOrigin;
     }
-    let identity = observation_key(&old_resolved);
-    if observed.contains(&identity) || same_path_identity(&old_resolved, new_path) {
-        return false;
+    match std::fs::symlink_metadata(old_path) {
+        Ok(_) => RenameEvidence::NoMatch,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => RenameEvidence::MissingOrigin,
+        Err(_) => RenameEvidence::UncertainOrigin,
     }
-    is_positively_absent(&old_resolved)
 }
 
-/// D1：整次扫描结束后计算改名复用计划（`plan[new_index] = Some(old_resource_id)`）。
-///
-/// 只有在"唯一旧候选 ↔ 唯一新条目"时复用；任一旧候选对应 ≥2 个新条目、或任一新条目
-/// 对应 ≥2 个旧候选 → 全部不复用（不任意配对）。调用方保证只有完整成功的扫描才调用，
-/// 因此 `deferred` 就是本次扫描的全部新条目清单。
+fn same_rename_content(old: &Resource, prepared: &PreparedEntry) -> bool {
+    old.resource_type == prepared.detected.resource_type
+        && old.mime_type.as_deref() == Some(prepared.detected.mime_type)
+        && old.size == Some(prepared.size())
+        && old.fingerprint_first.as_deref()
+            == Some(prepared.fingerprint.first_chunk_sha256.as_str())
+        && old.fingerprint_last.as_deref() == Some(prepared.fingerprint.last_chunk_sha256.as_str())
+        && old
+            .hash
+            .as_ref()
+            .zip(prepared.full_hash.as_ref())
+            .is_some_and(|(old_hash, new_hash)| {
+                old_hash.algorithm == haven_domain::enums::HashAlgorithm::Sha256
+                    && &old_hash.digest == new_hash
+            })
+}
+
 fn storage_identity_matches(old: &Resource, prepared: &PreparedEntry) -> bool {
     if old.resource_type != prepared.detected.resource_type || old.size != Some(prepared.size()) {
         return false;
@@ -1935,13 +1965,23 @@ fn storage_identity_matches(old: &Resource, prepared: &PreparedEntry) -> bool {
         && old.fingerprint_last.as_deref() == Some(prepared.fingerprint.last_chunk_sha256.as_str())
 }
 
+#[derive(Clone, Copy, Default)]
+struct RenamePlan {
+    reuse: Option<ResourceId>,
+    has_unsettled_origin: bool,
+    has_uncertain_origin: bool,
+}
+
+/// Keep a one-to-one reuse plan for complete scans. Also retain the middle
+/// state (strong content match, origin absent or unconfirmed) for incomplete
+/// scans rather than treating it as a definitely unrelated path.
 fn plan_rename_reuse(
     root: &Path,
     root_candidates: &[Resource],
     deferred: &[(PathBuf, PreparedEntry)],
     observed: &std::collections::HashSet<String>,
-) -> Vec<Option<ResourceId>> {
-    let mut plan = vec![None; deferred.len()];
+) -> Vec<RenamePlan> {
+    let mut plan = vec![RenamePlan::default(); deferred.len()];
     let mut by_hash: std::collections::HashMap<&str, Vec<&Resource>> =
         std::collections::HashMap::new();
     for old in root_candidates {
@@ -1955,6 +1995,9 @@ fn plan_rename_reuse(
         }
     }
     let mut uses = std::collections::HashMap::new();
+    // A library can have many identical copies. Probe each old path at most
+    // once during planning, even when many new paths share its content hash.
+    let mut origin_evidence = std::collections::HashMap::new();
     for (index, (path, prepared)) in deferred.iter().enumerate() {
         let Some(hash) = &prepared.full_hash else {
             continue;
@@ -1962,28 +2005,46 @@ fn plan_rename_reuse(
         let Some(candidates) = by_hash.get(hash.as_str()) else {
             continue;
         };
-        // 仍在原路径上的同内容副本也构成歧义，不能把缺失的另一个身份任意接过来。
-        let hits: Vec<&Resource> = candidates
+        // Count the matching old identities even if an original still exists;
+        // no arbitrary transfer between duplicate copies.
+        let mut hits = 0usize;
+        let mut missing = None;
+        for old in candidates
             .iter()
             .copied()
-            .filter(|old| {
-                old.resource_type == prepared.detected.resource_type
-                    && old.mime_type.as_deref() == Some(prepared.detected.mime_type)
-                    && old.size == Some(prepared.size())
-                    && old.fingerprint_first.as_deref()
-                        == Some(prepared.fingerprint.first_chunk_sha256.as_str())
-                    && old.fingerprint_last.as_deref()
-                        == Some(prepared.fingerprint.last_chunk_sha256.as_str())
-            })
-            .collect();
-        if hits.len() == 1 && rename_evidence_matches(root, hits[0], path, prepared, observed) {
-            plan[index] = Some(hits[0].id);
-            *uses.entry(hits[0].id).or_insert(0usize) += 1;
+            .filter(|old| same_rename_content(old, prepared))
+        {
+            hits += 1;
+            if let ResourceLocator::LocalPath { path: stored_path } = &old.locator
+                && same_path_identity(stored_path, path)
+            {
+                continue;
+            }
+            match *origin_evidence
+                .entry(old.id)
+                .or_insert_with(|| rename_evidence(root, old, path, prepared, observed))
+            {
+                RenameEvidence::MissingOrigin => {
+                    missing = Some(old.id);
+                    plan[index].has_unsettled_origin = true;
+                }
+                RenameEvidence::UncertainOrigin => {
+                    plan[index].has_unsettled_origin = true;
+                    plan[index].has_uncertain_origin = true;
+                }
+                RenameEvidence::NoMatch => {}
+            }
+        }
+        if hits == 1
+            && let Some(old) = missing
+        {
+            plan[index].reuse = Some(old);
+            *uses.entry(old).or_insert(0usize) += 1;
         }
     }
-    for id in &mut plan {
-        if id.is_some_and(|id| uses.get(&id) != Some(&1)) {
-            *id = None;
+    for entry in &mut plan {
+        if entry.reuse.is_some_and(|id| uses.get(&id) != Some(&1)) {
+            entry.reuse = None;
         }
     }
     plan
@@ -3498,37 +3559,43 @@ mod tests {
             full_hash: None,
         };
         let observed = std::collections::HashSet::new();
-        assert!(!rename_evidence_matches(
-            &root,
-            &old,
-            &root.join("new.mkv"),
-            &prepared,
-            &observed
-        ));
+        assert_eq!(
+            rename_evidence(&root, &old, &root.join("new.mkv"), &prepared, &observed),
+            RenameEvidence::NoMatch
+        );
         // 大文件（无全量哈希）：即便旧行已有哈希也不复用（首末块碰撞风险）。
-        assert!(!rename_evidence_matches(
-            &root,
-            &with_hash,
-            &root.join("new.mkv"),
-            &prepared,
-            &observed
-        ));
+        assert_eq!(
+            rename_evidence(
+                &root,
+                &with_hash,
+                &root.join("new.mkv"),
+                &prepared,
+                &observed
+            ),
+            RenameEvidence::NoMatch
+        );
         prepared.full_hash = Some("cc".into());
-        assert!(rename_evidence_matches(
-            &root,
-            &with_hash,
-            &root.join("new.mkv"),
-            &prepared,
-            &observed
-        ));
+        assert_eq!(
+            rename_evidence(
+                &root,
+                &with_hash,
+                &root.join("new.mkv"),
+                &prepared,
+                &observed
+            ),
+            RenameEvidence::MissingOrigin
+        );
         prepared.full_hash = Some("different".into());
-        assert!(!rename_evidence_matches(
-            &root,
-            &with_hash,
-            &root.join("new.mkv"),
-            &prepared,
-            &observed
-        ));
+        assert_eq!(
+            rename_evidence(
+                &root,
+                &with_hash,
+                &root.join("new.mkv"),
+                &prepared,
+                &observed
+            ),
+            RenameEvidence::NoMatch
+        );
     }
 
     #[tokio::test]
@@ -3736,6 +3803,44 @@ mod tests {
                 .id,
             old_id
         );
+    }
+
+    #[tokio::test]
+    async fn origin_returning_during_commit_waits_until_next_scan_to_import_the_copy() {
+        let dir = TempDir::new().unwrap();
+        let db = Arc::new(Db::open_in_memory().unwrap());
+        let storage = StorageLocationService::new(Arc::new(SqliteStorageUoW::new(db.clone())));
+        let storage_id = storage
+            .add_local("合成目录".into(), dir.path())
+            .await
+            .unwrap();
+        let target = storage.get_scan_target(storage_id).await.unwrap();
+        let scanner = LocalLibraryScanner::new(db.clone());
+        let old = write(target.root_path(), "old.txt", b"original");
+        assert_eq!(scanner.scan_target(&target).await.unwrap().new, 1);
+        let moved = target.root_path().join("moved.txt");
+        std::fs::rename(&old, &moved).unwrap();
+        let restored = old.clone();
+        scanner.set_before_write_hook(Box::new(move || {
+            // The origin was absent at classification time but returned at the
+            // transaction boundary; the stale rename plan must claim neither copy.
+            if !restored.exists() {
+                std::fs::write(&restored, b"original").unwrap();
+            }
+        }));
+
+        let interrupted = scanner.scan_target(&target).await.unwrap();
+        assert_eq!(
+            (interrupted.errors, interrupted.new, interrupted.updated),
+            (1, 0, 0)
+        );
+        assert_eq!(table_count(&db, "resources"), 1);
+        assert_eq!(availability_of(&db, &normalize_path(&old)).0, "available");
+
+        let clean = scanner.scan_target(&target).await.unwrap();
+        assert_eq!((clean.errors, clean.new), (0, 1));
+        assert_eq!(table_count(&db, "resources"), 2);
+        assert_eq!(availability_of(&db, &normalize_path(&old)).0, "available");
     }
 
     #[tokio::test]
