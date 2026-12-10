@@ -6,12 +6,11 @@ import { toHavenError } from "@/lib/ipc/errors"
 import { listStorageLocations, type StorageLocationWire } from "@/features/settings/ipc/storage-gateway"
 import { SettingsDialog } from "@/features/settings/components/SettingsDialog"
 import { cancelTrackedScan, type StorageScanState, useTrackedScans } from "@/features/settings/lib/scan-store"
-import { firstOpenSnapshot, subscribeFirstOpen, watchFirstOpen } from "./content-opened"
-import { claimFirstContentPrompt, pickFirstDirectory, readFirstLibraryItem, scanFirstDirectory, useFirstContentFlow } from "./first-content"
+import { firstOpenSnapshot, subscribeFirstOpen, watchFirstLibraryOpen } from "./content-opened"
+import { claimFirstContentPrompt, pickFirstDirectory, checkFirstLibraryEmpty, scanFirstDirectory, useFirstContentFlow } from "./first-content"
 import "./first-content.css"
 
 const SampleReader = lazy(() => import("./SampleReader").then(m => ({ default: m.SampleReader })))
-type Entry = Awaited<ReturnType<typeof readFirstLibraryItem>>
 function scanMessage(scan: StorageScanState) {
   if (scan.startError) return scan.startError.message
   if (scan.phaseCode === "cancelled") return "扫描已取消，已入库的内容会保留。"
@@ -38,26 +37,24 @@ function DesktopFirstContent({ libraryEmpty }: { libraryEmpty?: boolean }) {
   const [open, setOpen] = useState(false)
   const [sample, setSample] = useState(false)
   const [attempt, setAttempt] = useState(0)
-  const [lookup, setLookup] = useState<{ key: string; entry?: Entry; error?: string }>()
+  const [lookup, setLookup] = useState<{ key: number; empty?: boolean; error?: string }>()
   const [locations, setLocations] = useState<StorageLocationWire[]>([])
   const [actionError, setActionError] = useState<string | null>(null)
   const entryButton = useRef<HTMLButtonElement>(null)
   const viewButton = useRef<HTMLButtonElement>(null)
   const switchFocus = useRef(false)
   const needsResult = Boolean(scan?.countsFinal && (scan.recognized || scan.newItem || scan.updated))
-  const resultKey = needsResult && scan?.taskId ? `scan:${scan.taskId}` : null
-  const requestKey = (resultKey || libraryEmpty === undefined) ? `${resultKey ?? "home"}:${attempt}` : null
-  // A result belongs to its lookup key, so the old scan's CTA cannot flash during a retry.
+  const requestKey = libraryEmpty === undefined ? attempt : null
   const currentLookup = lookup?.key === requestKey ? lookup : undefined
-  const { entry, error } = currentLookup ?? {}
+  const error = currentLookup?.error
   useEffect(() => {
     if (requestKey === null) return
     let live = true
-    void readFirstLibraryItem().then(item => { if (live) setLookup({ key: requestKey, entry: item }) })
+    void checkFirstLibraryEmpty().then(empty => { if (live) setLookup({ key: requestKey, empty }) })
       .catch(cause => { if (live) setLookup({ key: requestKey, error: toHavenError(cause).message }) })
     return () => { live = false }
   }, [requestKey])
-  const empty = libraryEmpty ?? entry === null
+  const empty = libraryEmpty ?? currentLookup?.empty ?? false
   const show = empty || Boolean(flow.locationId) || flow.picking || Boolean(flow.error)
   useEffect(() => {
     if (!empty || opened || flow.offered) return
@@ -115,14 +112,12 @@ function DesktopFirstContent({ libraryEmpty }: { libraryEmpty?: boolean }) {
         </div>}
         {active && <p>可以先关闭指引，扫描会继续。稍后用「查看扫描进度」回到同一个任务。</p>}
         {(actionError || flow.error || error) && <p role="alert">{actionError || flow.error || error} {error && <button type="button" onClick={retry}>重新读取</button>}</p>}
-        {needsResult && !error && entry === undefined && <p role="status">正在读取入库结果…</p>}
-        {needsResult && !error && entry === null && <p>媒体库还没有可打开的条目。 <button type="button" onClick={retry}>刷新媒体库</button></p>}
         <div className="first-content-actions">
-          {needsResult && entry && <button type="button" className="first-content-primary" onClick={() => {
-            if (entry.mediaItemId) watchFirstOpen(entry.mediaItemId)
+          {needsResult && <button type="button" className="first-content-primary" onClick={() => {
+            watchFirstLibraryOpen()
             close()
-            navigate(entry.route)
-          }}>{entry.mediaItemId ? "打开" : "查看"}《{entry.title}》</button>}
+            navigate("/library")
+          }}>查看媒体库</button>}
           {active ? <button type="button" disabled={!scan?.taskId || scan.cancelling} onClick={() => {
             if (flow.locationId && scan?.taskId) {
               setActionError(null)

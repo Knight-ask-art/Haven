@@ -1,3 +1,4 @@
+import { publishStorageLocationRemoved } from "./storage-location-removal"
 import { useCallback, useEffect, useRef, useState } from "react"
 import { toHavenError, type HavenError } from "@/lib/ipc/errors"
 import {
@@ -62,12 +63,13 @@ export function useStorageLocations(showNotice: (message: string) => void) {
     await rebindLocalDirectory(location.locationId)
     if (!alive.current) return
     await reload()
-    showNotice(`已重新绑定：${location.displayName}`)
+    showNotice(`已重新绑定：${location.displayName}。请扫描新目录以检查文件与索引。`)
   })
 
   const removeDirectory = (location: StorageLocationWire) => action(async () => {
     await removeStorageLocation(location.locationId)
     removeTrackedScan(location.locationId)
+    publishStorageLocationRemoved(location.locationId)
     if (!alive.current) return
     await reload()
     showNotice(`已移除：${location.displayName}（应用内索引退出媒体库，原始文件保留）`)
