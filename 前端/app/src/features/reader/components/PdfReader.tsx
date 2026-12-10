@@ -509,15 +509,14 @@ export function PdfReader({ bytes, source, mediaItemId, restoreLocator, onLocato
     setState((current) => current.status === "ready" && current.document === state.document && requestedPage !== current.page
       ? { ...current, page: requestedPage }
       : current)
+    return requestedPage
   }
 
   const commitPageDraft = () => {
     const parsed = Number.parseInt(pageDraft, 10)
-    if (Number.isFinite(parsed) && parsed >= 1) {
-      setPage(parsed)
-    } else {
-      setPageDraft(String(state.page))
-    }
+    const page = Number.isFinite(parsed) && parsed >= 1 ? setPage(parsed) : state.page
+    // A clamped jump may leave state.page unchanged; still replace the draft.
+    if (page !== undefined) setPageDraft(String(page))
   }
 
   const runSearch = async () => {
@@ -617,10 +616,11 @@ export function PdfReader({ bytes, source, mediaItemId, restoreLocator, onLocato
           onChange={(event) => setPageDraft(event.target.value)}
           onBlur={commitPageDraft}
           onKeyDown={(event) => {
-            if (event.key === "Enter") {
-              event.currentTarget.blur()
-              commitPageDraft()
-            }
+            const { isComposing, keyCode } = event.nativeEvent
+            if (event.key !== "Enter" || isComposing || keyCode === 229) return
+            event.preventDefault()
+            // Blur is the single commit path for both keyboard and pointer input.
+            event.currentTarget.blur()
           }}
           aria-label="跳转到指定页"
           className="w-[54px] rounded-md border border-current/15 bg-transparent px-1 py-0.5 text-center tabular-nums outline-none focus:border-primary/50"

@@ -95,6 +95,12 @@ function loadOnePageDocument(renderCalls: RenderParams[]) {
   pdfDocument.loadPdfDocument.mockResolvedValue({ numPages: 1, getPage: async () => page })
 }
 
+function pageNumberInput(view: ReturnType<typeof render>): HTMLInputElement {
+  const field = view.getByRole("spinbutton", { name: "跳转到指定页" })
+  if (!(field instanceof HTMLInputElement)) throw new Error("Expected an input for the PDF page number")
+  return field
+}
+
 describe("PdfReader canvas rendering", () => {
   beforeEach(() => {
     pdfDocument.loadPdfDocument.mockReset()
@@ -131,6 +137,102 @@ describe("PdfReader canvas rendering", () => {
     expect(renderCalls[0].canvas).toBeNull()
     expect(renderCalls[0].canvasContext?.canvas).toBe(canvas)
     expect(renderCalls[0].viewport).toMatchObject({ width: 600, height: 800 })
+  })
+
+  it.each(["Enter", "blur"])("normalizes an oversized page draft committed by %s on the last page", async (commit) => {
+    const renderCalls: RenderParams[] = []
+    const page = createFakePage(renderCalls)
+    const onLocatorChange = vi.fn()
+    const onLocatorInvalidated = vi.fn()
+    pdfDocument.loadPdfDocument.mockResolvedValue({ numPages: 3, getPage: async () => page })
+    const view = render(<PdfReader bytes={new ArrayBuffer(8)} restoreLocator={() => ({ pageIndex: 2, zoom: 1 })}
+      onLocatorChange={onLocatorChange} onLocatorInvalidated={onLocatorInvalidated} />)
+
+    await waitFor(() => expect(onLocatorChange).toHaveBeenCalledWith(expect.objectContaining({ pageIndex: 2 })))
+    const input = pageNumberInput(view)
+    act(() => input.focus())
+    fireEvent.change(input, { target: { value: "999" } })
+    expect(input.value).toBe("999")
+
+    if (commit === "Enter") fireEvent.keyDown(input, { key: "Enter" })
+    else act(() => input.blur())
+
+    expect(document.activeElement).not.toBe(input)
+    expect(input.value).toBe("3")
+    expect(view.getByLabelText("PDF 第 3 页")).toBeTruthy()
+    expect(renderCalls).toHaveLength(1)
+    expect(onLocatorChange).toHaveBeenCalledTimes(1)
+    expect(onLocatorInvalidated).not.toHaveBeenCalled()
+  })
+
+  it("keeps Home and End in the field; valid Enter jumps once and empty or zero drafts restore the page", async () => {
+    const page = createFakePage([])
+    const onLocatorChange = vi.fn()
+    pdfDocument.loadPdfDocument.mockResolvedValue({ numPages: 3, getPage: async () => page })
+    const view = render(<PdfReader bytes={new ArrayBuffer(8)} onLocatorChange={onLocatorChange} />)
+    await waitFor(() => expect(onLocatorChange).toHaveBeenCalledTimes(1))
+    const input = pageNumberInput(view)
+
+    act(() => input.focus())
+    fireEvent.change(input, { target: { value: "02" } })
+    fireEvent.keyDown(input, { key: "Home" })
+    fireEvent.keyDown(input, { key: "End" })
+    expect(input.value).toBe("02")
+    expect(document.activeElement).toBe(input)
+    expect(onLocatorChange).toHaveBeenCalledTimes(1)
+    fireEvent.keyDown(input, { key: "Enter" })
+    await waitFor(() => expect(onLocatorChange).toHaveBeenLastCalledWith(expect.objectContaining({ pageIndex: 1 })))
+    expect(input.value).toBe("2")
+    expect(onLocatorChange).toHaveBeenCalledTimes(2)
+
+    for (const invalid of ["", "0"]) {
+      act(() => input.focus())
+      fireEvent.change(input, { target: { value: invalid } })
+      act(() => input.blur())
+      expect(input.value).toBe("2")
+    }
+    expect(onLocatorChange).toHaveBeenCalledTimes(2)
+  })
+
+  it.each([
+    ["native composition", { isComposing: true }],
+    ["legacy composition key", { keyCode: 229 }],
+  ] as const)("does not submit a page draft on %s Enter", async (_name, compositionKey) => {
+    const page = createFakePage([])
+    const onLocatorChange = vi.fn()
+    pdfDocument.loadPdfDocument.mockResolvedValue({ numPages: 3, getPage: async () => page })
+    const view = render(<PdfReader bytes={new ArrayBuffer(8)} onLocatorChange={onLocatorChange} />)
+    await waitFor(() => expect(onLocatorChange).toHaveBeenCalledTimes(1))
+    const input = pageNumberInput(view)
+
+    act(() => input.focus())
+    fireEvent.change(input, { target: { value: "2" } })
+    fireEvent.keyDown(input, { key: "Enter", ...compositionKey })
+    expect(document.activeElement).toBe(input)
+    expect(input.value).toBe("2")
+    expect(onLocatorChange).toHaveBeenCalledTimes(1)
+    fireEvent.keyDown(input, { key: "Enter" })
+    await waitFor(() => expect(onLocatorChange).toHaveBeenLastCalledWith(expect.objectContaining({ pageIndex: 1 })))
+    expect(onLocatorChange).toHaveBeenCalledTimes(2)
+  })
+
+  it("does not carry an uncommitted page draft into a newly opened PDF", async () => {
+    const page = createFakePage([])
+    const onLocatorChange = vi.fn()
+    pdfDocument.loadPdfDocument
+      .mockResolvedValueOnce({ numPages: 3, getPage: async () => page })
+      .mockResolvedValueOnce({ numPages: 2, getPage: async () => page })
+    const view = render(<PdfReader bytes={new ArrayBuffer(8)} mediaItemId="old" onLocatorChange={onLocatorChange} />)
+    await waitFor(() => expect(onLocatorChange).toHaveBeenCalledTimes(1))
+    const oldInput = pageNumberInput(view)
+    act(() => oldInput.focus())
+    fireEvent.change(oldInput, { target: { value: "999" } })
+
+    view.rerender(<PdfReader bytes={new ArrayBuffer(8)} mediaItemId="new" onLocatorChange={onLocatorChange} />)
+    await waitFor(() => expect(onLocatorChange).toHaveBeenLastCalledWith(expect.objectContaining({ pageIndex: 0, pageCount: 2 })))
+    const input = pageNumberInput(view)
+    expect(input.value).toBe("1")
+    expect(onLocatorChange).toHaveBeenCalledTimes(2)
   })
 
   it("retains the raster, page controls and locator if text extraction fails", async () => {
