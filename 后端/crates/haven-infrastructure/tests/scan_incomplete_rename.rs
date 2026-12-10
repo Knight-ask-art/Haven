@@ -202,10 +202,17 @@ async fn same_content_copy_with_original_still_present_can_be_indexed_on_incompl
     assert_eq!(f.scan().await.new, 1);
     let original = f.resource(&old).await.unwrap();
     let copy = f.file("copy.mkv", b"movie");
-    f.file("bad.epub", b"not a zip");
+    let broken = f.file("bad.epub", b"not a zip");
     let result = f.scan().await;
     assert_eq!((result.errors, result.new), (1, 1));
-    assert_ne!(f.resource(&copy).await.unwrap().id, original.id);
+    let copy_id = f.resource(&copy).await.unwrap().id;
+    assert_ne!(copy_id, original.id);
+    assert_eq!(f.resource(&old).await.unwrap().id, original.id);
+
+    std::fs::remove_file(broken).unwrap();
+    let clean = f.scan().await;
+    assert_eq!((clean.errors, clean.new, clean.updated), (0, 0, 0));
+    assert_eq!(f.resource(&copy).await.unwrap().id, copy_id);
     assert_eq!(f.resource(&old).await.unwrap().id, original.id);
 }
 
@@ -473,4 +480,62 @@ async fn a_late_change_to_a_second_planned_rename_blocks_the_whole_rename_phase(
     assert!(f.resource(&possible_two).await.is_none());
     assert_eq!(f.resource(&old_first).await.unwrap().id, first_id);
     assert_eq!(f.resource(&old_second).await.unwrap().id, second_id);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_non_followed_link_at_the_old_file_path_does_not_split_the_moved_media() {
+    let f = Fixture::new().await;
+    let old = f.file("original.mkv", b"ordinary local media");
+    assert_eq!(f.scan().await.new, 1);
+    let original = f.resource(&old).await.unwrap();
+    let progress = f.keep_progress(&original).await;
+    let moved = f.root.path().join("moved.mkv");
+    std::fs::rename(&old, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &old).unwrap();
+    let malformed = f.file("other.epub", b"not an epub");
+
+    let partial = f.scan().await;
+    assert_eq!((partial.errors, partial.updated, partial.new), (1, 0, 0));
+    assert!(f.resource(&moved).await.is_none());
+    assert_eq!(f.resource(&old).await.unwrap().id, original.id);
+
+    std::fs::remove_file(malformed).unwrap();
+    let still_blocked = f.scan().await;
+    assert_eq!(
+        (
+            still_blocked.errors,
+            still_blocked.updated,
+            still_blocked.new
+        ),
+        (0, 0, 0)
+    );
+    assert!(f.resource(&moved).await.is_none());
+    assert_eq!(
+        f.resource(&old).await.unwrap().availability,
+        Availability::Available
+    );
+    assert!(
+        std::fs::symlink_metadata(&old)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+
+    std::fs::remove_file(&old).unwrap();
+    let recovered = f.scan().await;
+    assert_eq!(
+        (recovered.errors, recovered.updated, recovered.new),
+        (0, 1, 0)
+    );
+    let restored = f.resource(&moved).await.unwrap();
+    assert_eq!(restored.id, original.id);
+    assert_eq!(
+        f.repos
+            .progress
+            .get_for_media_item(restored.media_item_id)
+            .await
+            .unwrap(),
+        Some(progress)
+    );
 }

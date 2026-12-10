@@ -2084,16 +2084,21 @@ fn rename_evidence(
         return RenameEvidence::NoMatch;
     };
     let old_path = Path::new(old_path);
-    if !same_rename_content(old, prepared)
-        || same_path_identity(old_path, new_path)
-        || observed.contains(&observation_key(old_path))
-    {
+    if !same_rename_content(old, prepared) || same_path_identity(old_path, new_path) {
         return RenameEvidence::NoMatch;
     }
+    // Enumeration records every seen pathname, including links we do not
+    // follow. Seeing the name does not prove a regular original still exists.
+    // Conversely, an origin seen then lost during this scan was not absent for
+    // the whole observation window, so do not transfer ownership this round.
     match probe_local_scan_path(root, old_path) {
         ScanPathProbe::Present(_) => RenameEvidence::NoMatch,
-        ScanPathProbe::Missing => RenameEvidence::MissingOrigin,
-        ScanPathProbe::Blocked | ScanPathProbe::Unavailable(_) => RenameEvidence::UncertainOrigin,
+        ScanPathProbe::Missing if !observed.contains(&observation_key(old_path)) => {
+            RenameEvidence::MissingOrigin
+        }
+        ScanPathProbe::Missing | ScanPathProbe::Blocked | ScanPathProbe::Unavailable(_) => {
+            RenameEvidence::UncertainOrigin
+        }
     }
 }
 
@@ -3725,7 +3730,7 @@ mod tests {
             modified_ms: 2,
             full_hash: None,
         };
-        let observed = std::collections::HashSet::new();
+        let mut observed = std::collections::HashSet::new();
         assert_eq!(
             rename_evidence(&root, &old, &root.join("new.mkv"), &prepared, &observed),
             RenameEvidence::NoMatch
@@ -3752,6 +3757,19 @@ mod tests {
             ),
             RenameEvidence::MissingOrigin
         );
+        observed.insert(observation_key(&root.join("old.mkv")));
+        assert_eq!(
+            rename_evidence(
+                &root,
+                &with_hash,
+                &root.join("new.mkv"),
+                &prepared,
+                &observed
+            ),
+            RenameEvidence::UncertainOrigin,
+            "a seen old path that disappeared during the scan is not positive rename evidence",
+        );
+        observed.clear();
         prepared.full_hash = Some("different".into());
         assert_eq!(
             rename_evidence(
