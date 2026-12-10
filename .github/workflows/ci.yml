@@ -217,15 +217,29 @@ jobs:
           $entry = Join-Path $env:GITHUB_WORKSPACE 'tools/haven.ps1'
           Push-Location -LiteralPath $env:RUNNER_TEMP
           try {
-            $report = (& $entry test smoke --profile low --json) | ConvertFrom-Json
-            if ($LASTEXITCODE -ne 0 -or $report.schemaVersion -ne 2 -or $report.summary.passed -ne 4) {
+            $smokeJson = & $entry test smoke --profile low --json
+            $smokeExit = $LASTEXITCODE
+            if ($smokeExit -ne 0 -or @($smokeJson).Count -ne 1) {
+              throw "PowerShell smoke must emit one JSON line and exit 0 (got $smokeExit)"
+            }
+            $report = ConvertFrom-Json -InputObject $smokeJson -ErrorAction Stop
+            if ($report.schemaVersion -ne 2 -or $report.status -ne 'passed' -or $report.exitCode -ne 0 -or $report.summary.passed -ne 4) {
               throw 'PowerShell smoke result did not match the CLI v2 contract'
             }
-            $bad = (& $entry test smoke --jobs 0 --json) | ConvertFrom-Json
-            if ($LASTEXITCODE -ne 2 -or $bad.error -ne 'invalid-arguments') {
-              throw 'PowerShell launcher did not preserve a nonzero child exit'
+            $badJson = & $entry test smoke --jobs 0 --json
+            $badExit = $LASTEXITCODE
+            if ($badExit -ne 2 -or @($badJson).Count -ne 1) {
+              throw "PowerShell launcher must emit one error JSON line and exit 2 (got $badExit)"
             }
+            $bad = ConvertFrom-Json -InputObject $badJson -ErrorAction Stop
+            if ($bad.schemaVersion -ne 2 -or $bad.status -ne 'invalid' -or $bad.error -ne 'invalid-arguments' -or $bad.exitCode -ne 2) {
+              throw 'PowerShell invalid-argument JSON did not match the CLI v2 contract'
+            }
+            Write-Host 'PowerShell CLI contract: smoke passed (4/4); invalid arguments returned exit 2 with JSON.'
           } finally { Pop-Location }
+          # The expected last native exit was 2. Do not let the Actions pwsh
+          # epilogue rethrow it after both assertions have passed.
+          exit 0
 
       - name: Test curated documentation checker
         run: python tools/docs/check.test.py
