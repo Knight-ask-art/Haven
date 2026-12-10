@@ -8,7 +8,7 @@
 export function downloadErrorMessage(code: string): string {
   switch (code) {
     case "DOWNLOAD_DISK_SPACE_LOW":
-      return "磁盘空间不足，下载已暂停。请清理空间或更换下载位置后重试。"
+      return "磁盘空间不足，下载失败。请清理空间后重试。"
     case "DOWNLOAD_DIRECTORY_UNAVAILABLE":
       return "下载目录不可用，请检查目录是否存在或重新绑定存储位置。"
     case "DOWNLOAD_PERMISSION_DENIED":
