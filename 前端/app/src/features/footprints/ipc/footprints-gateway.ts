@@ -34,29 +34,44 @@ import { getCatalogItems, getStoredFavoriteIds } from "@/lib/havenState"
 /** 首屏拉取上限：与 library gateway 一致，分页/游标随 IPC-FE-002 落地。 */
 const LIST_LIMIT = 200
 
-/** 拉取完整 WorkCard 投影 cursor 链（复用 library gateway 的 listRequest 形状）。
- *  返回原始 WorkCardDto（含 progress.mediaItemId，供继续/最近活动联查）。 */
-async function loadAllWorkCards(): Promise<WorkCardDto[]> {
-  const client = getHavenClient()
+type WorkCardRead =
+  | { items: WorkCardDto[]; kind: "complete" | "repeated_cursor" }
+  | { items: WorkCardDto[]; kind: "failed"; error: unknown }
+
+async function readWorkCards(): Promise<WorkCardRead> {
   const items: WorkCardDto[] = []
   const seen = new Set<string>()
   let cursor: string | null = null
-  for (;;) {
-    const page: PageDto<WorkCardDto> = await client.libraryList({
-      category: "all",
-      mediaTypes: null,
-      query: null,
-      sort: "recently_added",
-      cursor,
-      limit: LIST_LIMIT,
-    })
-    items.push(...page.items)
-    if (page.nextCursor === null) return items
-    if (seen.has(page.nextCursor)) return items // 循环 cursor 协议保护
-    seen.add(page.nextCursor)
-    cursor = page.nextCursor
+  try {
+    const client = getHavenClient()
+    for (;;) {
+      const page: PageDto<WorkCardDto> = await client.libraryList({
+        category: "all",
+        mediaTypes: null,
+        query: null,
+        sort: "recently_added",
+        cursor,
+        limit: LIST_LIMIT,
+      })
+      items.push(...page.items)
+      if (page.nextCursor === null) return { items, kind: "complete" }
+      if (seen.has(page.nextCursor)) return { items, kind: "repeated_cursor" }
+      seen.add(page.nextCursor)
+      cursor = page.nextCursor
+    }
+  } catch (error) {
+    return { items, kind: "failed", error }
   }
 }
+
+/** Favorites and Continue keep their existing all-or-error read contract. */
+async function loadAllWorkCards(): Promise<WorkCardDto[]> {
+  const read = await readWorkCards()
+  if (read.kind === "failed") throw read.error
+  return read.items
+}
+
+const UNREAD_WORK_TITLE = "作品标题暂未读取"
 
 const CATEGORY_LABELS: Record<string, string> = {
   video: "影视",
@@ -183,6 +198,7 @@ export type HistoryCardProps = MediaCardProps & {
 function historyToCard(
   entry: HistoryEntryDto,
   card: WorkCardDto | undefined,
+  incompleteMetadata: boolean,
 ): HistoryCardProps {
   // 浏览记录一律海报，不取关键帧（产品要求）
   const p = entry.progress
@@ -191,8 +207,8 @@ function historyToCard(
     workId: entry.workId,
     mediaItemId: entry.mediaItemId,
     primaryAction: entry.primaryAction,
-    title: card?.title.trim() || "未知标题的条目",
-    subtitle: card ? `最近活动 · ${categoryLabel(card)}` : "最近活动 · 元数据不可用",
+    title: card?.title.trim() || (!card && incompleteMetadata ? UNREAD_WORK_TITLE : "未知标题的条目"),
+    subtitle: card ? `最近活动 · ${categoryLabel(card)}` : incompleteMetadata ? "最近活动 · 作品信息未读全" : "最近活动 · 元数据不可用",
     typeBadge: card ? categoryLabel(card) : "媒体",
     layout: "landscape",
     progress:
@@ -235,16 +251,16 @@ export const HISTORY_PAGE_SIZE = LIST_LIMIT
 
 export async function getRecentActivityFootprintItems(offset = 0): Promise<HistoryCardProps[]> {
   if (getHavenClientMode() !== "tauri") return []
-  const [historyItems, cards] = await Promise.all([
+  const [historyItems, metadata] = await Promise.all([
     getHavenClient().historyList({ limit: HISTORY_PAGE_SIZE, ...(offset ? { offset } : {}) }),
-    loadAllWorkCards().catch(() => [] as WorkCardDto[]),
+    readWorkCards(),
   ])
-  const index = buildMediaItemIndex(cards)
+  const index = buildMediaItemIndex(metadata.items)
   return historyItems
     // WorkCard is display metadata only. HistoryEntry owns its exact MediaItem
     // action/progress, so a current card projection for another episode cannot
     // reroute a historical click or overwrite its percentage.
-    .map((entry) => historyToCard(entry, index.get(entry.workId)))
+    .map((entry) => historyToCard(entry, index.get(entry.workId), metadata.kind !== "complete"))
 }
 
 /** 清空历史（契约 §23.2：只清历史，不动 Progress/Favorite/Marker）。 */
@@ -318,13 +334,13 @@ export const MARKER_PAGE_SIZE = LIST_LIMIT
 
 export async function getMarkerFootprintCards(offset = 0): Promise<FootprintMarkerCard[]> {
   if (getHavenClientMode() !== "tauri") return []
-  const [markers, cards] = await Promise.all([
+  const [markers, metadata] = await Promise.all([
     getHavenClient().markerListAll({ limit: MARKER_PAGE_SIZE, markerType: "bookmark", ...(offset ? { offset } : {}) }),
-    loadAllWorkCards().catch(() => [] as WorkCardDto[]),
+    readWorkCards(),
   ])
   // marker.workId 直接匹配 WorkCard.workId（无需经 progress.mediaItemId 反查）。
   const workById = new Map<string, WorkCardDto>()
-  for (const card of cards) workById.set(card.workId, card)
+  for (const card of metadata.items) workById.set(card.workId, card)
   return markers.filter(marker => marker.markerType === "bookmark").map((marker) => {
     const mode = markerModeFromLocator(marker)
     const card = workById.get(marker.workId)
@@ -335,7 +351,7 @@ export async function getMarkerFootprintCards(offset = 0): Promise<FootprintMark
       mode,
       mediaItemId: marker.mediaItemId,
       locator: marker.locator,
-      title: card?.title ?? "媒体条目",
+      title: card?.title ?? (metadata.kind === "complete" ? "媒体条目" : UNREAD_WORK_TITLE),
       subtitle: marker.title ?? "在阅读 / 播放时标记的位置",
       type: MARKER_MODE_LABEL[mode] ?? "阅读",
       imageUrl,
