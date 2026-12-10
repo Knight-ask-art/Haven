@@ -376,10 +376,12 @@ export function PlayerPage() {
       restoreVideoProgress(video, sessionForProgress, restoredProgressRef, explicit)
       return
     }
-    // An unmatched cut can only use this source's own persisted progress.
+    // An ordinary reopen (including an unmatched cut) resumes unfinished
+    // playback only. Rewatch from the start without changing completed status.
     if (automaticResumeDecidedRef.current || playbackSettings.status === "loading") return
     automaticResumeDecidedRef.current = true
-    if (playbackSettings.status === "ready" && playbackSettings.autoResume && video.currentTime === 0) {
+    if (playbackSettings.status === "ready" && playbackSettings.autoResume && video.currentTime === 0
+      && sessionForProgress.progress?.completion !== "completed") {
       restoreVideoProgress(video, sessionForProgress, restoredProgressRef)
     }
   }, [initialPosition, switchedPosition, location.state, playbackSettings.autoResume, playbackSettings.status, readPlaybackTimeline, sessionForProgress, sessionView.status])

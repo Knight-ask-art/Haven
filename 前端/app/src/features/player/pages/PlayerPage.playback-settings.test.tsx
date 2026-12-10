@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { MemoryRouter, Route, Routes, useLocation } from "react-router"
 import { afterEach, beforeEach, expect, it, vi } from "vitest"
 
@@ -14,6 +14,7 @@ import { sourceSwitchNavigationState } from "../lib/source-switch-position"
 const ipc = vi.hoisted(() => ({
   items: [] as MediaItemSummaryDto[],
   states: new Map(),
+  priorProgress: new Map<string, { completion: "completed" | "in_progress" | "not_started"; positionMs: number }>(),
   retry: vi.fn(),
   barrier: vi.fn(),
   save: vi.fn<(request: ProgressSaveRequest) => Promise<ProgressSaveResult>>(),
@@ -25,13 +26,14 @@ const ipc = vi.hoisted(() => ({
 vi.mock("@/features/session/useMediaSession", () => ({
   useMediaSession: (mediaItemId: string) => {
     if (!ipc.states.has(mediaItemId)) {
+      const prior = ipc.priorProgress.get(mediaItemId) ?? { completion: "in_progress", positionMs: 30_000 }
       ipc.states.set(mediaItemId, { status: "ready", session: {
         schemaVersion: 1, sessionId: mediaItemId, mediaItemId, workId: "work", editionId: "edition",
         engine: "playback", resourceId: "resource",
         contentUri: `haven-resource://session/${mediaItemId}`, subtitleTracks: [],
         progress: {
-          mediaItemId, completion: "in_progress", progressRatio: null,
-          locator: { version: 1, kind: "video", data: { positionMs: 30_000 } },
+          mediaItemId, completion: prior.completion, progressRatio: null,
+          locator: { version: 1, kind: "video", data: { positionMs: prior.positionMs } },
           revision: "previous", updatedAt: "2026-12-10T00:00:00Z",
         },
       } })
@@ -115,6 +117,7 @@ function route() { return screen.getByTestId("route").textContent }
 
 beforeEach(() => {
   ipc.states.clear()
+  ipc.priorProgress.clear()
   ipc.push.mockClear()
   ipc.captureKeyframe.mockReset().mockResolvedValue(null)
   ipc.items = [episode("first", 1), episode("second", 2), episode("third", 3)]
@@ -514,4 +517,57 @@ it("does not resend a failed retry after leaving, but still sends newer ordinary
     ["first", { kind: "video", version: 1, data: { positionMs: 53_000 } }],
   ])
   expect(screen.queryByText("播放进度尚未保存，可继续播放。")).toBeNull()
+})
+
+it("replays an already-finished video from the start without clearing its completed status", async () => {
+  ipc.priorProgress.set("first", { completion: "completed", positionMs: 90_000 })
+  ipc.settingsGet.mockResolvedValue(preference(true, false))
+  const { container } = await show()
+  const video = loadMetadata(container)
+  expect(video.currentTime).toBe(0)
+  expect(route()).toBe("/player/first")
+  expect(ipc.save).not.toHaveBeenCalled()
+
+  // Regular rewatch remains a completed item and keeps the optimistic revision.
+  video.currentTime = 12
+  await act(async () => { fireEvent.pause(video) })
+  expect(ipc.save).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    mediaItemId: "first", completion: "completed", expectedRevision: "previous",
+    locator: { version: 1, kind: "video", data: { positionMs: 12_000 } },
+  }))
+})
+
+it("does not make late auto-resume preferences jump to the finish on a replay", async () => {
+  const read = pendingSettings()
+  ipc.priorProgress.set("first", { completion: "completed", positionMs: 89_000 })
+  ipc.settingsGet.mockImplementationOnce(() => read.promise).mockResolvedValue(preference(true, false))
+  const { container } = await show()
+  const video = loadMetadata(container)
+  expect(video.currentTime).toBe(0)
+  await act(async () => { read.resolve(preference(true, false)) })
+  expect(video.currentTime).toBe(0)
+  fireEvent.click(screen.getByTitle("S1:E2 second"))
+  expect(route()).toBe("/player/second")
+  const nextVideo = loadMetadata(container)
+  await waitFor(() => expect(nextVideo.currentTime).toBe(30))
+})
+
+it("still opens an explicitly requested bookmark on a completed video", async () => {
+  ipc.priorProgress.set("first", { completion: "completed", positionMs: 90_000 })
+  ipc.settingsGet.mockResolvedValue(preference(true, false))
+  const { container } = await show({ markerNavigation: {
+    markerId: "explicit-marker", mediaItemId: "first",
+    locator: { version: 1, kind: "video", data: { positionMs: 24_000 } },
+  } })
+  expect(loadMetadata(container).currentTime).toBe(24)
+})
+
+it.each([
+  { duration: 90, expected: 26 },
+  { duration: 50, expected: 0 },
+])("honors a completed item's explicit source switch only for matching duration ($duration)", async ({ duration, expected }) => {
+  ipc.priorProgress.set("first", { completion: "completed", positionMs: 89_000 })
+  ipc.settingsGet.mockResolvedValue(preference(true, false))
+  const { container } = await show(sourceSwitchNavigationState("first", 26, duration))
+  expect(loadMetadata(container).currentTime).toBe(expected)
 })
