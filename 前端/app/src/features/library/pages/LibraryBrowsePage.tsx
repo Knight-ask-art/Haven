@@ -331,7 +331,36 @@ export function LibraryBrowsePage() {
     }
     return result
   })
-  const [query, setQuery] = useState(() => searchParams.get("q") || "")
+  // URL 中的词是已提交值；输入框可以独立显示输入法的候选草稿。
+  const query = listQuery.query
+  const [queryDraft, setQueryDraft] = useState(query)
+  const composingQueryRef = useRef(false)
+  const compositionCommitRef = useRef<number | null>(null)
+  const lastSubmittedQueryRef = useRef(query)
+  const cancelQueryComposition = useCallback(() => {
+    composingQueryRef.current = false
+    if (compositionCommitRef.current !== null) window.clearTimeout(compositionCommitRef.current)
+    compositionCommitRef.current = null
+  }, [])
+  useEffect(() => cancelQueryComposition, [cancelQueryComposition])
+  useEffect(() => {
+    lastSubmittedQueryRef.current = query
+    if (!composingQueryRef.current && compositionCommitRef.current === null) setQueryDraft(query)
+  }, [query])
+
+  const submitQuery = (value: string) => {
+    setQueryDraft(value)
+    if (value === lastSubmittedQueryRef.current) return
+    lastSubmittedQueryRef.current = value
+    setSearchParams((prev) => {
+      const next = new URLSearchParams(prev)
+      if (value) next.set("q", value)
+      else next.delete("q")
+      return next
+    }, { replace: true })
+  }
+  const submitQueryRef = useRef(submitQuery)
+  submitQueryRef.current = submitQuery
   const [sortBy, setSortBy] = useState(() => searchParams.get("sort") || "最近添加")
   const [isFilterExpanded, setIsFilterExpanded] = useState(true)
   const previousCategoryRef = useRef(categoryKey)
@@ -341,7 +370,9 @@ export function LibraryBrowsePage() {
     if (previousCategoryRef.current !== categoryKey) {
       previousCategoryRef.current = categoryKey
       setFilters({})
-      setQuery("")
+      cancelQueryComposition()
+      lastSubmittedQueryRef.current = ""
+      setQueryDraft("")
       setSortBy("最近添加")
       setSearchParams((prev) => {
         const next = new URLSearchParams(prev)
@@ -351,7 +382,7 @@ export function LibraryBrowsePage() {
         return next
       }, { replace: true })
     }
-  }, [categoryKey, setSearchParams])
+  }, [cancelQueryComposition, categoryKey, setSearchParams])
 
   const syncParams = (nextFilters: Record<string, string>, nextQuery: string, nextSort: string) => {
     setSearchParams((prev) => {
@@ -493,7 +524,9 @@ export function LibraryBrowsePage() {
 
   const clearFilters = () => {
     setFilters({})
-    setQuery("")
+    cancelQueryComposition()
+    lastSubmittedQueryRef.current = ""
+    setQueryDraft("")
     setSortBy("最近添加")
     syncParams({}, "", "最近添加")
   }
@@ -547,22 +580,41 @@ export function LibraryBrowsePage() {
             <div className="flex h-11 w-full sm:w-[320px] md:w-[380px] items-center gap-[8px] rounded-full border border-black/10 dark:border-white/15 bg-black/5 dark:bg-white/5 px-[16px] backdrop-blur-xl shadow-sm transition-all focus-within:ring-2 focus-within:ring-primary/40 focus-within:bg-background">
               <Search size={18} className="shrink-0 text-muted-foreground" />
               <input
-                value={query}
+                value={queryDraft}
+                onCompositionStart={() => {
+                  cancelQueryComposition()
+                  composingQueryRef.current = true
+                }}
+                onCompositionEnd={(event) => {
+                  if (!composingQueryRef.current) return
+                  composingQueryRef.current = false
+                  const input = event.currentTarget
+                  // 某些输入事件的最终值在 compositionend 后才到达。若没有后续 input，
+                  // 下一轮直接读取已提交的 DOM 值；有则由 onChange 提交，并取消此回调。
+                  compositionCommitRef.current = window.setTimeout(() => {
+                    compositionCommitRef.current = null
+                    if (input.isConnected) submitQueryRef.current(input.value)
+                  }, 0)
+                }}
                 onChange={(event) => {
-                  const nextQuery = event.target.value
-                  setQuery(nextQuery)
-                  syncParams(filters, nextQuery, sortBy)
+                  const nextQuery = event.currentTarget.value
+                  if (composingQueryRef.current || (event.nativeEvent as InputEvent).isComposing) {
+                    setQueryDraft(nextQuery)
+                    return
+                  }
+                  cancelQueryComposition()
+                  submitQuery(nextQuery)
                 }}
                 placeholder={categoryConfig.searchPlaceholder}
                 aria-label={`搜索${categoryConfig.title}`}
                 className="min-w-0 flex-1 bg-transparent text-sm text-foreground outline-none placeholder:text-muted-foreground/70"
               />
-              {query && (
+              {queryDraft && (
                 <button
                   type="button"
                   onClick={() => {
-                    setQuery("")
-                    syncParams(filters, "", sortBy)
+                    cancelQueryComposition()
+                    submitQuery("")
                   }}
                   aria-label="清除搜索"
                   className="text-muted-foreground hover:text-foreground transition-colors"
