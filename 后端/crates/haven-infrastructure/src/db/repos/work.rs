@@ -287,16 +287,23 @@ fn build_filter(
                 params.len()
             ));
         } else {
-            let fts_query = tokens.into_iter()
+            let fts_query = tokens
+                .into_iter()
                 .map(|token| {
                     let phrase = haven_common::tokenizer::quote_fts_token(&token);
                     if token.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
                         format!("{phrase}*")
-                    } else { phrase }
+                    } else {
+                        phrase
+                    }
                 })
-                .collect::<Vec<_>>().join(" AND ");
+                .collect::<Vec<_>>()
+                .join(" AND ");
             params.push(fts_query);
-            let fts = format!("w.rowid IN (SELECT rowid FROM work_fts WHERE work_fts MATCH ?{})", params.len());
+            let fts = format!(
+                "w.rowid IN (SELECT rowid FROM work_fts WHERE work_fts MATCH ?{})",
+                params.len()
+            );
             if single_han_query(query) {
                 // Existing databases index Han bigrams. A literal title fallback
                 // also finds a single character in the middle/end, without rewriting the FTS index.
@@ -306,7 +313,6 @@ fn build_filter(
             } else {
                 conditions.push(fts);
             }
-
         }
     }
 
@@ -502,8 +508,16 @@ impl WorkRepository for SqliteWorkRepository {
     ) -> Result<Vec<(f64, Work)>, AppError> {
         let (mut where_sql, filter_params) = build_filter(category, media_types, Some(query))?;
         let literal = single_han_query(query);
-        let rank_sql = if literal { "0.0" } else { "bm25(work_fts, 10.0, 5.0, 1.0)" };
-        let join_sql = if literal { "" } else { "JOIN work_fts ON work_fts.rowid = w.rowid" };
+        let rank_sql = if literal {
+            "0.0"
+        } else {
+            "bm25(work_fts, 10.0, 5.0, 1.0)"
+        };
+        let join_sql = if literal {
+            ""
+        } else {
+            "JOIN work_fts ON work_fts.rowid = w.rowid"
+        };
         // 统一使用类型化参数：bm25 是 REAL，键集比较必须绑定 REAL，
         // 否则 SQLite 会把 REAL 与 TEXT 混型比较导致相等判断失败。
         let mut params: Vec<rusqlite::types::Value> = filter_params
@@ -1157,23 +1171,47 @@ mod tests {
     async fn short_title_queries_keep_count_filter_and_keyset_consistent() {
         let db = Arc::new(Db::open_in_memory().unwrap());
         let repo = SqliteWorkRepository::new(db.clone());
-        for (title, original) in [("三体", "Three Body"), ("流浪地球", "Wandering Earth"),
-            ("科幻电影", "Interstellar"), ("北京地铁", "Transit")] {
+        for (title, original) in [
+            ("三体", "Three Body"),
+            ("流浪地球", "Wandering Earth"),
+            ("科幻电影", "Interstellar"),
+            ("北京地铁", "Transit"),
+        ] {
             let mut work = sample_work();
             work.canonical_title = title.into();
             work.original_title = Some(original.into());
             seed_with_media(&db, &work, MediaType::Book);
         }
-        assert_eq!(repo.count_filtered(None, None, Some("三")).await.unwrap(), 1);
-        assert_eq!(repo.count_filtered(None, None, Some("inter")).await.unwrap(), 1);
-        let titles = repo.list_filtered_fts(None, None, "inter", None, None, 10).await.unwrap();
+        assert_eq!(
+            repo.count_filtered(None, None, Some("三")).await.unwrap(),
+            1
+        );
+        assert_eq!(
+            repo.count_filtered(None, None, Some("inter"))
+                .await
+                .unwrap(),
+            1
+        );
+        let titles = repo
+            .list_filtered_fts(None, None, "inter", None, None, 10)
+            .await
+            .unwrap();
         assert_eq!(titles[0].1.canonical_title, "科幻电影");
         let filter = Some(haven_domain::enums::ContentCategory::Book);
-        let first = repo.list_filtered_fts(filter, None, "地", None, None, 1).await.unwrap();
+        let first = repo
+            .list_filtered_fts(filter, None, "地", None, None, 1)
+            .await
+            .unwrap();
         let (rank, found) = &first[0];
-        let second = repo.list_filtered_fts(filter, None, "地", Some(*rank), Some(found.id), 1).await.unwrap();
+        let second = repo
+            .list_filtered_fts(filter, None, "地", Some(*rank), Some(found.id), 1)
+            .await
+            .unwrap();
         assert_ne!(found.id, second[0].1.id);
-        assert_eq!(repo.count_filtered(filter, None, Some("地")).await.unwrap(), 2);
+        assert_eq!(
+            repo.count_filtered(filter, None, Some("地")).await.unwrap(),
+            2
+        );
     }
 
     #[tokio::test]
@@ -1187,9 +1225,25 @@ mod tests {
              VALUES ('offline',?1,'publication_file','local_path','{}','offline_available',1,1)",
             [item.to_string()],
         ).unwrap();
-        assert_eq!(repo.remove_from_library(work.id).await.unwrap_err().code().as_str(), "LIBRARY_OFFLINE_COPY_PRESENT");
+        assert_eq!(
+            repo.remove_from_library(work.id)
+                .await
+                .unwrap_err()
+                .code()
+                .as_str(),
+            "LIBRARY_OFFLINE_COPY_PRESENT"
+        );
         assert!(repo.get(work.id).await.unwrap().is_some());
-        assert_eq!(db.lock().query_row("SELECT COUNT(*) FROM resources WHERE id='offline'", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+        assert_eq!(
+            db.lock()
+                .query_row(
+                    "SELECT COUNT(*) FROM resources WHERE id='offline'",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap(),
+            1
+        );
     }
 
     #[tokio::test]

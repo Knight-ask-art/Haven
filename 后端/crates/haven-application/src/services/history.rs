@@ -171,9 +171,16 @@ impl HistoryService {
         self.to_dtos(entries).await
     }
 
-    pub async fn recent_page(&self, limit: u32, offset: u32) -> Result<Vec<HistoryEntryDto>, AppError> {
-        let entries = self.ports.as_history()
-            .recent_page(limit.min(crate::services::library::MAX_LIMIT), offset).await?;
+    pub async fn recent_page(
+        &self,
+        limit: u32,
+        offset: u32,
+    ) -> Result<Vec<HistoryEntryDto>, AppError> {
+        let entries = self
+            .ports
+            .as_history()
+            .recent_page(limit.min(crate::services::library::MAX_LIMIT), offset)
+            .await?;
         self.to_dtos(entries).await
     }
 

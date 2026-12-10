@@ -383,7 +383,9 @@ pub trait ComicProgressSubjectRepository: Send + Sync {
 #[async_trait]
 pub trait MediaItemRepository: Send + Sync {
     /// True only where the catalog has a resource explicitly typed as PDF.
-    async fn has_pdf_resource(&self, _id: MediaItemId) -> Result<bool, AppError> { Ok(false) }
+    async fn has_pdf_resource(&self, _id: MediaItemId) -> Result<bool, AppError> {
+        Ok(false)
+    }
     async fn get(&self, id: MediaItemId) -> Result<Option<MediaItem>, AppError>;
     async fn save(&self, item: &MediaItem) -> Result<(), AppError>;
     async fn list_by_edition(&self, edition_id: EditionId) -> Result<Vec<MediaItem>, AppError>;
@@ -475,9 +477,21 @@ pub trait MarkerRepository: Send + Sync {
     /// 列出所有未软删除标记（足迹页聚合 Query，契约 §23.1）。
     /// 按 created_at 升序；limit 由调用方钳制。
     async fn list_all(&self, limit: u32) -> Result<Vec<Marker>, AppError>;
-    async fn list_all_page(&self, limit: u32, offset: u32, kind: Option<crate::enums::MarkerType>) -> Result<Vec<Marker>, AppError> {
-        if offset == 0 && kind.is_none() { return self.list_all(limit).await; }
-        Err(AppError::new("MARKER_PAGE_UNAVAILABLE", ErrorKind::Internal, "标记分页不可用", false))
+    async fn list_all_page(
+        &self,
+        limit: u32,
+        offset: u32,
+        kind: Option<crate::enums::MarkerType>,
+    ) -> Result<Vec<Marker>, AppError> {
+        if offset == 0 && kind.is_none() {
+            return self.list_all(limit).await;
+        }
+        Err(AppError::new(
+            "MARKER_PAGE_UNAVAILABLE",
+            ErrorKind::Internal,
+            "标记分页不可用",
+            false,
+        ))
     }
     async fn save(&self, marker: &Marker) -> Result<(), AppError>;
     /// 软删除（同步场景需要 tombstone，见 DOMAIN_MODEL §44）。
@@ -525,8 +539,15 @@ pub trait HistoryRepository: Send + Sync {
     /// 最近活跃历史（首页 Continue 的补充数据源）。
     async fn recent(&self, limit: u32) -> Result<Vec<HistoryEntry>, AppError>;
     async fn recent_page(&self, limit: u32, offset: u32) -> Result<Vec<HistoryEntry>, AppError> {
-        if offset == 0 { return self.recent(limit).await; }
-        Err(AppError::new("HISTORY_PAGE_UNAVAILABLE", ErrorKind::Internal, "历史分页不可用", false))
+        if offset == 0 {
+            return self.recent(limit).await;
+        }
+        Err(AppError::new(
+            "HISTORY_PAGE_UNAVAILABLE",
+            ErrorKind::Internal,
+            "历史分页不可用",
+            false,
+        ))
     }
     /// 清空全部历史（`history_clear`；单条 DELETE 语句原子，无 10k 上限问题）。
     async fn clear_all(&self) -> Result<(), AppError>;

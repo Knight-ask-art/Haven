@@ -49,7 +49,10 @@ pub async fn history_delete(
 ) -> Result<bool, ErrorDto> {
     let id = parse_canonical_history_id(&history_entry_id)?;
     let state = (*state.inner()).clone();
-    run_blocking(move || async move { state.history.delete(id).await.map_err(|e| to_error_dto(&e)) }).await
+    run_blocking(
+        move || async move { state.history.delete(id).await.map_err(|e| to_error_dto(&e)) },
+    )
+    .await
 }
 
 /// 解析并强制要求 canonical 文本，避免同一 ID 通过多种字符串形态进入 IPC。
@@ -79,9 +82,15 @@ mod tests {
         let state = AppState::new(Arc::new(
             haven_infrastructure::Db::open_in_memory().unwrap(),
         ));
-        let result = run_history_list(&state, HistoryListRequest { limit: None, offset: None })
-            .await
-            .unwrap();
+        let result = run_history_list(
+            &state,
+            HistoryListRequest {
+                limit: None,
+                offset: None,
+            },
+        )
+        .await
+        .unwrap();
         assert!(result.is_empty());
     }
 

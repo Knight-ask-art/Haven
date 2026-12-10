@@ -124,9 +124,16 @@ impl MarkerService {
     }
 
     pub async fn list_all_page(
-        &self, limit: u32, offset: u32, kind: Option<haven_domain::enums::MarkerType>,
+        &self,
+        limit: u32,
+        offset: u32,
+        kind: Option<haven_domain::enums::MarkerType>,
     ) -> Result<Vec<MarkerDto>, AppError> {
-        let markers = self.ports.as_marker().list_all_page(limit, offset, kind).await?;
+        let markers = self
+            .ports
+            .as_marker()
+            .list_all_page(limit, offset, kind)
+            .await?;
         markers.iter().map(to_dto).collect()
     }
 

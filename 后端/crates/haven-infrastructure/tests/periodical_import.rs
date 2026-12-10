@@ -1322,7 +1322,7 @@ async fn feed_sources_dispatch_to_the_feed_participant_not_the_custom_opds_parti
     let sink = FeedCaptureSink::new();
     let service = SearchSourceService::new(registry.clone(), participants, sink.clone());
 
-    service
+    let started = service
         .start(SearchSourceStartRequest {
             query: "订阅".to_owned(),
             category: None,
@@ -1353,8 +1353,18 @@ async fn feed_sources_dispatch_to_the_feed_participant_not_the_custom_opds_parti
         .expect("订阅源参与者必须返回结果");
     assert_eq!(result.data.source_id.as_deref(), Some(source_id.as_str()));
     assert_eq!(result.data.works.len(), 2);
-    for card in &result.data.works {
-        assert!(card.work_id.starts_with("content-candidate-"));
+    for (index, card) in result.data.works.iter().enumerate() {
+        // Display IDs are opaque; provider handles are available only through the
+        // operation receipt needed to import the selected feed article.
+        assert_eq!(
+            card.work_id,
+            format!("candidate-{}-{index}", started.operation_id)
+        );
+        let handle = service
+            .candidate_external_id(&started.operation_id, index as u32)
+            .unwrap();
+        assert!(handle.starts_with("content-candidate-"));
+        assert!(!handle.contains("feeds.example.invalid"));
         assert!(!card.work_id.contains("feeds.example.invalid"));
         assert!(!card.work_id.contains("posts.example.invalid"));
     }

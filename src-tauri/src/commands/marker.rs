@@ -58,7 +58,11 @@ pub async fn run_marker_list_all(
     let limit = request.limit.unwrap_or(DEFAULT_MARKER_LIST_ALL_LIMIT);
     state
         .marker
-        .list_all_page(limit, request.offset.unwrap_or_default(), request.marker_type.map(Into::into))
+        .list_all_page(
+            limit,
+            request.offset.unwrap_or_default(),
+            request.marker_type.map(Into::into),
+        )
         .await
         .map_err(|e| to_error_dto(&e))
 }
@@ -152,9 +156,16 @@ mod tests {
         let state = AppState::new(Arc::new(
             haven_infrastructure::Db::open_in_memory().unwrap(),
         ));
-        let result = run_marker_list_all(&state, MarkerListAllRequest { limit: None, offset: None, marker_type: None })
-            .await
-            .unwrap();
+        let result = run_marker_list_all(
+            &state,
+            MarkerListAllRequest {
+                limit: None,
+                offset: None,
+                marker_type: None,
+            },
+        )
+        .await
+        .unwrap();
         assert!(result.is_empty());
     }
 }
