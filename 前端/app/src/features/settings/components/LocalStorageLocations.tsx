@@ -3,7 +3,7 @@ import type { StorageScanState, useStorageLocations } from "../lib/useStorageLoc
 import { ManagementSection } from "./StorageSettingsLayout"
 
 const STATUS_LABELS: Record<string, string> = {
-  connected: "可用", read_only: "只读", disconnected: "已断开", missing: "需要重新绑定",
+  connected: "可用", read_only: "只读", disconnected: "已断开", missing: "暂不可访问",
   unavailable: "不可用", auth_expired: "需要重新授权", error: "错误", disabled: "已停用",
 }
 
@@ -30,11 +30,16 @@ export function LocalStorageLocations({ storage }: { storage: ReturnType<typeof 
       {locations.map(location => {
         const scan = storage.scans[location.locationId]
         const running = scan && !scan.terminal
+        const retryMissing = location.status === "missing"
+        const mayScan = location.status === "connected" || retryMissing
         const errorSummary = scan && scan.errors > 0 ? `${scan.errors} 个条目未能索引` : ""
         return <tr key={location.locationId}><td><strong>{location.displayName}</strong>{scan && <span className="storage-detail" role="status">{scan.phase} · {describeScanCounts(scan)}{errorSummary ? ` · ${errorSummary}` : ""}{scan.message && scan.message !== errorSummary ? ` · ${scan.message}` : ""}{scan.warning && scan.warning !== scan.message ? ` · 最近警告：${scan.warning}` : ""}</span>}</td>
-          <td>本地目录</td><td>{STATUS_LABELS[location.status] ?? location.status}</td><td><div className="storage-actions">
+          <td>本地目录</td><td>{STATUS_LABELS[location.status] ?? location.status}
+            {retryMissing && <span className="storage-detail">请检查设备连接和目录读取权限，再重试扫描已登记的目录。路径变更时，请使用「重新绑定」。</span>}
+          </td><td><div className="storage-actions">
             {running ? <button type="button" className="storage-action" disabled={storage.busy || !scan.taskId || scan.cancelling} onClick={() => void storage.cancelDirectoryScan(location, scan)}>{scan.cancelling ? "正在取消…" : "取消扫描"}</button>
-              : <button type="button" className="storage-action" disabled={storage.busy || location.status !== "connected"} onClick={() => void storage.scanDirectory(location)}>扫描</button>}
+              : <button type="button" className="storage-action" disabled={storage.busy || !mayScan || (retryMissing && storage.isLoading)}
+                  onClick={() => void storage.scanDirectory(location)}>{retryMissing ? "重试扫描" : "扫描"}</button>}
             <details className="storage-row-menu"><summary aria-label={`${location.displayName}的更多操作`}>···</summary><div>
               <button type="button" className="storage-action" disabled={storage.busy || Boolean(running)} onClick={() => void storage.rebindDirectory(location)}>重新绑定</button>
               <button type="button" className="storage-action storage-action-danger" disabled={storage.busy || Boolean(running)} onClick={() => setConfirmId(location.locationId)}>移除绑定</button>

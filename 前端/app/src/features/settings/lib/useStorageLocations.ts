@@ -90,7 +90,20 @@ export function useStorageLocations(showNotice: (message: string) => void) {
       : `已移除：${location.displayName}（应用内索引退出媒体库，原始文件保留）`)
   })
 
-  const scanDirectory = (location: StorageLocationWire) => action(() => startTrackedScan(location.locationId))
+  const scanDirectory = (location: StorageLocationWire) => action(async () => {
+    let refreshLocation = location.status === "missing"
+    try {
+      await startTrackedScan(location.locationId)
+    } catch (failure) {
+      // The scan preflight may also mark a previously connected location missing.
+      refreshLocation ||= toHavenError(failure).code === "RESOURCE_UNAVAILABLE"
+      throw failure
+    } finally {
+      // Only the authoritative list can confirm the new location state.
+      // A slow list refresh must not hold the scan's cancel control busy.
+      if (alive.current && refreshLocation) void reload()
+    }
+  })
 
   const cancelDirectoryScan = (location: StorageLocationWire, scan: StorageScanState) =>
     action(() => cancelTrackedScan(location.locationId, scan.taskId))
