@@ -11,7 +11,7 @@ import { useMediaSession } from "@/features/session/useMediaSession"
 import { StoredSourcePicker } from "@/features/session/components/StoredSourcePicker"
 import { selectPlayerSessionView } from "../lib/player-session-view"
 import { createVideoProgressController, restoreVideoProgress, type VideoProgressController } from "../lib/video-progress-controller"
-import { clampVideoSeek, readVideoTimeline, sameVideoTimeline, UNKNOWN_VIDEO_TIMELINE } from "../lib/video-timeline"
+import { clampVideoSeek, readVideoTimeline, sameVideoTimeline, UNKNOWN_VIDEO_TIMELINE, type HlsPlaylistTimeline } from "../lib/video-timeline"
 import { captureVideoKeyframe } from "../lib/video-keyframe"
 import { videoSecondsToMilliseconds } from "../lib/video-marker-position"
 import { findVideoBookmark } from "../lib/video-marker-match"
@@ -244,11 +244,6 @@ export function PlayerPage() {
   const [isPlaying, setIsPlaying] = useState(true)
   const [currentTime, setCurrentTime] = useState(0)
   const [timeline, setTimeline] = useState(UNKNOWN_VIDEO_TIMELINE)
-  const updateTimeline = useCallback((video: HTMLVideoElement) => {
-    if (!metadataReadyRef.current || video.dataset.sessionSource !== activePlaybackSourceRef.current) return
-    const next = readVideoTimeline(video)
-    setTimeline((previous) => sameVideoTimeline(previous, next) ? previous : next)
-  }, [])
   const [volume, setVolume] = useState(0.8)
   const [isMuted, setIsMuted] = useState(false)
   const [playbackRate, setPlaybackRate] = useState(1.0)
@@ -284,6 +279,21 @@ export function PlayerPage() {
   const subtitleRuntimeRef = useRef<SubtitleTrackRuntime | null>(null)
   const selectedSubtitleIdRef = useRef<string | null>(null)
   const hlsRef = useRef<import("hls.js").default | null>(null)
+  const hlsTimelines = useRef(new WeakMap<HTMLVideoElement, HlsPlaylistTimeline>())
+  const readPlaybackTimeline = useCallback((video: HTMLVideoElement) => (
+    readVideoTimeline(video, hlsTimelines.current.get(video))
+  ), [])
+  const updateTimeline = useCallback((video: HTMLVideoElement) => {
+    if (!metadataReadyRef.current || videoRef.current !== video
+      || video.dataset.sessionSource !== activePlaybackSourceRef.current) return
+    const next = readPlaybackTimeline(video)
+    if (next.kind !== "vod") progressControllerRef.current?.discardPending()
+    setTimeline((previous) => sameVideoTimeline(previous, next) ? previous : next)
+  }, [readPlaybackTimeline])
+  const vodPosition = useCallback((video: HTMLVideoElement | null) => (
+    video && videoRef.current === video && metadataReadyRef.current && readPlaybackTimeline(video).kind === "vod"
+      ? video.currentTime : undefined
+  ), [readPlaybackTimeline])
   // 持久化播放偏好（localStorage，仅 UI 偏好，符合 AGENTS 约束）
   const PLAYBACK_PREFS_KEY = "haven:ui:playback-prefs"
 
@@ -348,7 +358,8 @@ export function PlayerPage() {
       (!(sessionForProgress && initialPositionForSession(sessionForProgress, initialPosition))
         && (playbackSettings.status === "loading" || !playbackSettings.autoResume)) ||
       sessionView.status !== "ready" ||
-      sessionForProgress === null
+      sessionForProgress === null ||
+      readPlaybackTimeline(video).kind !== "vod"
     ) return
     const timelineMatches = !switchedPosition || initialPosition !== switchedPosition
       || comparableVideoDuration(sourceSwitchDuration(location.state) ?? NaN, video.duration)
@@ -356,11 +367,11 @@ export function PlayerPage() {
     // the target’s own resume settings and never seeks to the prior version.
     if (!timelineMatches && (playbackSettings.status === "loading" || !playbackSettings.autoResume)) return
     restoreVideoProgress(video, sessionForProgress, restoredProgressRef, timelineMatches ? initialPosition : undefined)
-  }, [initialPosition, switchedPosition, location.state, playbackSettings.autoResume, playbackSettings.status, sessionForProgress, sessionView.status])
+  }, [initialPosition, switchedPosition, location.state, playbackSettings.autoResume, playbackSettings.status, readPlaybackTimeline, sessionForProgress, sessionView.status])
 
   useEffect(() => {
     restoreProgressIfAllowed()
-  }, [restoreProgressIfAllowed])
+  }, [restoreProgressIfAllowed, timeline.kind])
 
   // 鼠标无动作 3 秒自动隐藏 HUD
   const resetHideTimer = () => {
@@ -419,7 +430,7 @@ export function PlayerPage() {
     // buffered 轮询
     const bufferedTimer = window.setInterval(() => {
       // A live window can move while paused without producing timeupdate.
-      if (video.duration === Infinity) updateTimeline(video)
+      if (video.duration === Infinity || hlsTimelines.current.has(video)) updateTimeline(video)
       try {
         const ranges: Array<[number, number]> = []
         for (let i = 0; i < video.buffered.length; i++) {
@@ -457,9 +468,12 @@ export function PlayerPage() {
     setTimeline(UNKNOWN_VIDEO_TIMELINE)
     setIsPlaying(false)
     setPlaybackError(null)
-    videoRef.current?.pause()
-    videoRef.current?.load()
-  }, [mediaItemId, sessionContentUri])
+    const video = videoRef.current
+    if (video && streamKind === "hls") hlsTimelines.current.set(video, "pending")
+    else if (video) hlsTimelines.current.delete(video)
+    video?.pause()
+    video?.load()
+  }, [mediaItemId, sessionContentUri, streamKind])
 
   useEffect(() => {
     autoTriedItem.current = null
@@ -481,14 +495,15 @@ export function PlayerPage() {
       autoTriedItem.current = mediaItemId
       const controller = progressControllerRef.current
       if (!controller) return
-      if (metadataReadyRef.current && videoRef.current) controller.timeupdate(videoRef.current.currentTime)
+      const position = vodPosition(videoRef.current)
+      if (position !== undefined) controller.timeupdate(position)
       await controller.flushStrict()
       if (!current()) return
       setRecoveryNote("该集的在线片源失败，已尝试本集唯一的本地离线副本。")
       setSourceChoice({ mediaItemId, resourceId: alternative })
     })().catch(() => { if (current()) setRecoveryNote("无法安全切换，已保留当前来源。可手动选择其他片源。") })
     return () => { active = false }
-  }, [productionMode, playbackError, mediaItemId, state])
+  }, [productionMode, playbackError, mediaItemId, state, vodPosition])
 
   const switchEdition = async (target: string) => {
     const generation = ++switchGeneration.current
@@ -497,13 +512,14 @@ export function PlayerPage() {
     try {
       if (!controller) throw new Error("进度不可用")
       const video = videoRef.current
-      const position = metadataReadyRef.current ? video?.currentTime : undefined
+      const position = vodPosition(video)
       const oldDuration = video?.duration
       if (position !== undefined) controller.timeupdate(position)
       await controller.flushStrict()
       if (generation !== switchGeneration.current) return
       cancelPendingAutoAdvance()
-      navigate(`/player/${target}`, { state: position === undefined ? undefined : sourceSwitchNavigationState(target, position, oldDuration) })
+      const keepPosition = position !== undefined && vodPosition(video) !== undefined
+      navigate(`/player/${target}`, { state: keepPosition ? sourceSwitchNavigationState(target, position, oldDuration) : undefined })
     } catch {
       if (generation === switchGeneration.current) setRecoveryNote("当前进度未保存，已保留原片源。请重试切源。")
     }
@@ -607,6 +623,15 @@ export function PlayerPage() {
           hls.on(Hls.Events.LEVEL_LOADED, () => {
             if (!destroyed && hlsRef.current === hls) setHlsStage(stage => stage === "manifest" ? "fragment" : stage)
           })
+          // The buffer controller also consumes this accepted, aligned main
+          // playlist event. The browser may still report a finite duration.
+          hls.on(Hls.Events.LEVEL_UPDATED, (_event, { details }) => {
+            if (destroyed || hlsRef.current !== hls || videoRef.current !== video) return
+            hlsTimelines.current.set(video, !details.fragments.length ? "pending" : details.live
+              ? { live: true, start: details.fragmentStart, end: details.edge }
+              : { live: false })
+            updateTimeline(video)
+          })
           hls.on(Hls.Events.FRAG_LOADED, (_e, data) => {
             if (!destroyed && hlsRef.current === hls && data.frag.type === "main"
               && typeof data.frag.sn === "number" && data.payload.byteLength > 0)
@@ -677,6 +702,7 @@ export function PlayerPage() {
         } else {
           // 原生 HLS 不公开分段事件，不猜测后端读取阶段。
           setHlsStage("native")
+          hlsTimelines.current.delete(video)
           video.src = sessionContentUri
         }
       })
@@ -695,7 +721,7 @@ export function PlayerPage() {
       if (hlsRef.current === hls) hlsRef.current = null
       hls?.destroy()
     }
-  }, [sessionContentUri, streamKind])
+  }, [sessionContentUri, streamKind, updateTimeline])
 
   useEffect(() => {
     const requestId = ++markerListRequestRef.current
@@ -752,20 +778,24 @@ export function PlayerPage() {
 
   useEffect(() => {
     progressControllerRef.current = null
-    if (sessionView.status !== "ready" || state.status !== "ready") return
+    const video = videoRef.current
+    if (sessionView.status !== "ready" || state.status !== "ready" || !video) return
+    const isVod = () => readPlaybackTimeline(video).kind === "vod"
+    let releaseIsVod: boolean | undefined
     const controller = createVideoProgressController({
       session: state.session,
       retry,
-      captureKeyframe: async () => {
-        const v = videoRef.current
-        if (!v) return null
-        return captureVideoKeyframe(v)
-      },
+      canPersist: () => releaseIsVod ?? isVod(),
+      captureKeyframe: () => captureVideoKeyframe(video),
     })
     progressControllerRef.current = controller
-    registerReleaseBarrier(() => controller.cleanup())
+    registerReleaseBarrier(() => {
+      // Teardown may erase metadata while a verified VOD flush is in flight.
+      releaseIsVod = isVod()
+      return controller.cleanup()
+    })
     return () => { progressControllerRef.current = null; registerReleaseBarrier(null) }
-  }, [mediaItemId, sessionContentUri, sessionView.status, state, retry, registerReleaseBarrier])
+  }, [mediaItemId, readPlaybackTimeline, sessionContentUri, sessionView.status, state, retry, registerReleaseBarrier])
 
   // 播放 / 暂停切换
   const togglePlay = () => {
@@ -782,11 +812,13 @@ export function PlayerPage() {
   }
 
   // 进度跳转
-  const handleSeek = (time: number) => {
+  const handleSeek = (time: number, renderedKind: "vod" | "live") => {
     const video = videoRef.current
     if (!video || !metadataReadyRef.current || sessionView.status !== "ready") return
     // Native ranges can move between render and activation (including shortcuts).
-    const nextTime = clampVideoSeek(time, readVideoTimeline(video).range)
+    const actual = readPlaybackTimeline(video)
+    if (actual.kind !== renderedKind) return
+    const nextTime = clampVideoSeek(time, actual.range)
     if (nextTime === null) return
     cancelPendingAutoAdvance()
     video.currentTime = nextTime
@@ -955,17 +987,16 @@ export function PlayerPage() {
       advanceToNextEpisode()
     }
     setIsPlaying(false)
-    const positionSeconds = videoRef.current?.currentTime
-    const completion = positionSeconds === undefined
-      ? undefined
-      : progressControllerRef.current?.ended(positionSeconds)
+    const positionSeconds = vodPosition(videoRef.current)
+    if (positionSeconds === undefined) return
+    const completion = progressControllerRef.current?.ended(positionSeconds)
     if (!completion) {
       advanceIfCurrent()
       return
     }
     // 先提交完成进度，再切换到下一项；写入失败也不能把用户卡在结束画面。
     void completion.then(advanceIfCurrent, advanceIfCurrent)
-  }, [advanceToNextEpisode, cancelPendingAutoAdvance])
+  }, [advanceToNextEpisode, cancelPendingAutoAdvance, vodPosition])
 
   const showScreenshotNotice = useCallback((
     message: string,
@@ -1060,20 +1091,21 @@ export function PlayerPage() {
         if (ownsKey(e.target)) return
         e.preventDefault()
         toggleFullscreen()
-      } else if (e.code === "ArrowRight") {
-        if (ownsKey(e.target)) return
-        if (videoRef.current) handleSeek(videoRef.current.currentTime + 5)
-        resetHideTimer()
-      } else if (e.code === "ArrowLeft") {
-        if (ownsKey(e.target)) return
-        if (videoRef.current) handleSeek(videoRef.current.currentTime - 5)
+      } else if (e.code === "ArrowRight" || e.code === "ArrowLeft") {
+        const video = videoRef.current
+        if (ownsKey(e.target) || !video) return
+        const actual = readPlaybackTimeline(video)
+        if (actual.kind === "unknown" || !actual.range) return
+        const time = video.currentTime
+        if (actual.kind === "live" && (time < actual.range[0] || time > actual.range[1])) return
+        handleSeek(time + (e.code === "ArrowRight" ? 5 : -5), actual.kind)
         resetHideTimer()
       }
     }
 
     window.addEventListener("keydown", handleKeyDown)
     return () => window.removeEventListener("keydown", handleKeyDown)
-  }, [isPlaying, sessionView.status])
+  }, [isPlaying, readPlaybackTimeline, sessionView.status])
 
   return (
     <div 
@@ -1097,8 +1129,9 @@ export function PlayerPage() {
             const video = event.currentTarget
             if (metadataReadyRef.current && video.dataset.sessionSource === activePlaybackSourceRef.current) {
               setCurrentTime(video.currentTime)
-              if (video.duration === Infinity) updateTimeline(video)
-              progressControllerRef.current?.timeupdate(video.currentTime)
+              if (video.duration === Infinity || hlsTimelines.current.has(video)) updateTimeline(video)
+              const position = vodPosition(video)
+              if (position !== undefined) progressControllerRef.current?.timeupdate(position)
             }
           }}
           onProgress={(event) => updateTimeline(event.currentTarget)}
@@ -1126,8 +1159,15 @@ export function PlayerPage() {
             setPlaybackError(null)
           }}
           onPlay={() => setIsPlaying(true)}
-          onPause={() => { setIsPlaying(false); if (metadataReadyRef.current && videoRef.current) void progressControllerRef.current?.pause(videoRef.current.currentTime) }}
-          onSeeked={() => { if (metadataReadyRef.current && videoRef.current) void progressControllerRef.current?.seeked(videoRef.current.currentTime) }}
+          onPause={(event) => {
+            setIsPlaying(false)
+            const position = vodPosition(event.currentTarget)
+            if (position !== undefined) void progressControllerRef.current?.pause(position)
+          }}
+          onSeeked={(event) => {
+            const position = vodPosition(event.currentTarget)
+            if (position !== undefined) void progressControllerRef.current?.seeked(position)
+          }}
           onEnded={handleVideoEnded}
           onError={(event) => {
             if (sessionView.status !== "ready") return
@@ -1226,7 +1266,8 @@ export function PlayerPage() {
           autoTriedItem.current = mediaItemId ?? null
           const controller = progressControllerRef.current
           if (!controller) throw new Error("播放进度尚未就绪")
-          if (metadataReadyRef.current && videoRef.current) controller.timeupdate(videoRef.current.currentTime)
+          const position = vodPosition(videoRef.current)
+          if (position !== undefined) controller.timeupdate(position)
           await controller.flushStrict()
         }} onSelect={(target, resourceId) => { switchGeneration.current += 1; autoTriedItem.current = target; setSourceChoice({ mediaItemId: target, resourceId }) }} /></div>}
         {productionMode && (videoSources.sources.length > 1 || videoSources.error) && <div className="absolute right-5 top-5 z-40 max-w-[min(320px,70vw)] rounded-xl bg-black/80 p-3 text-sm text-white">

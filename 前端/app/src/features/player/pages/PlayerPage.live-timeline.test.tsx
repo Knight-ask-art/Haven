@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { MemoryRouter, Route, Routes } from "react-router"
 import { afterEach, beforeEach, expect, it, vi } from "vitest"
 import type { SessionOpenResultDto } from "@/lib/ipc/generated/wire"
@@ -11,6 +11,9 @@ const fixtures = vi.hoisted(() => ({
     engine: "playback", progress: null, resourceId: "resource",
     contentUri: "haven-resource://session/timeline", subtitleTracks: [],
   } as SessionOpenResultDto,
+  state: { status: "ready" } as { status: "ready"; session: SessionOpenResultDto },
+  hlsHandlers: new Map<string, (event: string, data: unknown) => void>(),
+  hlsAttach: vi.fn(),
   retry: vi.fn(),
   barrier: vi.fn(),
   save: vi.fn(),
@@ -18,10 +21,24 @@ const fixtures = vi.hoisted(() => ({
 
 vi.mock("@/features/session/useMediaSession", () => ({
   useMediaSession: () => ({
-    state: { status: "ready", session: fixtures.session },
+    state: fixtures.state,
     retry: fixtures.retry,
     registerReleaseBarrier: fixtures.barrier,
   }),
+}))
+vi.mock("hls.js", () => ({
+  default: class {
+    static isSupported = () => true
+    static Events = {
+      SUBTITLE_TRACKS_UPDATED: "subtitleTracksUpdated", SUBTITLE_TRACKS_CLEARED: "subtitleTracksCleared",
+      SUBTITLE_TRACK_LOADED: "subtitleTrackLoaded", LEVEL_LOADED: "levelLoaded",
+      LEVEL_UPDATED: "levelUpdated", FRAG_LOADED: "fragLoaded", ERROR: "error",
+    }
+    on(event: string, handler: (event: string, data: unknown) => void) { fixtures.hlsHandlers.set(event, handler) }
+    loadSource() {}
+    attachMedia(video: HTMLVideoElement) { fixtures.hlsAttach(video) }
+    destroy() {}
+  },
 }))
 vi.mock("@/lib/ipc/runtime", async (original) => ({
   ...await original<typeof import("@/lib/ipc/runtime")>(), getHavenClientMode: () => "tauri",
@@ -58,6 +75,7 @@ async function open(duration: number, currentTime: number, ranges: Array<[number
     duration: { get: () => media.duration },
     seekable: { get: () => timeRanges(media.ranges) },
   })
+  if (fixtures.session.streamKind === "hls") await waitFor(() => expect(fixtures.hlsAttach).toHaveBeenCalledWith(video))
   video.currentTime = currentTime
   await act(async () => {
     fireEvent.loadedMetadata(video)
@@ -75,6 +93,11 @@ function clickMiddle(slider: HTMLElement) {
 
 beforeEach(() => {
   fixtures.session.progress = null
+  delete fixtures.session.streamKind
+  fixtures.state.session = fixtures.session
+  fixtures.barrier.mockClear()
+  fixtures.hlsHandlers.clear()
+  fixtures.hlsAttach.mockClear()
   fixtures.save.mockReset().mockResolvedValue({ revision: "next" })
   vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {})
   vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => {})
@@ -133,6 +156,7 @@ it("does not invent a timeline before duration is available, then supports ordin
   fireEvent.keyDown(slider, { key: "End", code: "End" })
   expect(video.currentTime).toBe(120)
   media.duration = Infinity
+  media.ranges = [[200, 320]]
   // The existing slider can be stale until React receives durationchange.
   clickMiddle(slider)
   expect(video.currentTime).toBe(120)
@@ -166,4 +190,83 @@ it("waits for a finite timeline before restoring a saved VOD position once", asy
   media.duration = 100
   fireEvent.durationChange(video)
   expect(video.currentTime).toBe(35)
+})
+
+function acceptPlaylist(live: boolean, fragmentStart = 0, edge = 240) {
+  const handler = fixtures.hlsHandlers.get("levelUpdated")
+  expect(handler).toBeDefined()
+  act(() => { handler?.("levelUpdated", { details: { live, fragmentStart, edge, fragments: [{}] } }) })
+}
+
+function useSavedProgress() {
+  fixtures.session.progress = {
+    mediaItemId: "ep", completion: "in_progress", progressRatio: null,
+    locator: { version: 1, kind: "video", data: { positionMs: 12_000 } },
+    updatedAt: "2026-12-10T00:00:00Z", revision: "previous",
+  }
+}
+
+async function releasePlayer() {
+  const release = fixtures.barrier.mock.lastCall?.[0] as (() => Promise<void>) | undefined
+  expect(release).toBeTypeOf("function")
+  await act(async () => { await release?.() })
+}
+
+it("requires accepted playlist facts before using finite HLS, then clamps live to the actual fragment window and never saves it", async () => {
+  fixtures.session.streamKind = "hls"
+  useSavedProgress()
+  const { video } = await open(250, 185, [[0, 250]])
+  expect(video.currentTime).toBe(185)
+  expect(screen.queryByRole("slider", { name: "播放进度" })).toBeNull()
+  acceptPlaylist(true, 150, 230)
+  const slider = screen.getByRole("slider", { name: "直播回看进度" })
+  clickMiddle(slider)
+  expect(video.currentTime).toBe(190)
+  fireEvent.keyDown(slider, { key: "Home", code: "Home" })
+  expect(video.currentTime).toBe(150)
+  await act(async () => {
+    fireEvent.timeUpdate(video)
+    fireEvent.pause(video)
+    fireEvent.seeked(video)
+    fireEvent.ended(video)
+  })
+  await releasePlayer()
+  expect(fixtures.save).not.toHaveBeenCalled()
+})
+
+it("allows confirmed finite HLS VOD to restore and flush the latest position on close", async () => {
+  fixtures.session.streamKind = "hls"
+  useSavedProgress()
+  const { video } = await open(240, 0)
+  expect(video.currentTime).toBe(0)
+  acceptPlaylist(false)
+  expect(video.currentTime).toBe(12)
+  clickMiddle(screen.getByRole("slider", { name: "播放进度" }))
+  expect(video.currentTime).toBe(120)
+  fireEvent.timeUpdate(video)
+  await releasePlayer()
+  expect(fixtures.save).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    locator: expect.objectContaining({ data: { positionMs: 120_000 } }),
+    expectedRevision: "previous",
+  }))
+})
+
+it("drops queued VOD progress after the accepted playlist changes to live", async () => {
+  fixtures.session.streamKind = "hls"
+  const { video } = await open(250, 0, [[0, 250]])
+  acceptPlaylist(false)
+  video.currentTime = 42
+  fireEvent.timeUpdate(video)
+  acceptPlaylist(true, 150, 230)
+  video.currentTime = 185
+  fireEvent.timeUpdate(video)
+  await releasePlayer()
+  expect(fixtures.save).not.toHaveBeenCalled()
+})
+
+it("never moves forward for ArrowLeft when the live playhead is between two windows", async () => {
+  const { video } = await open(Infinity, 140, [[100, 120], [160, 200]])
+  expect(screen.queryByRole("slider", { name: "直播回看进度" })).toBeNull()
+  fireEvent.keyDown(window, { key: "ArrowLeft", code: "ArrowLeft" })
+  expect(video.currentTime).toBe(140)
 })

@@ -29,7 +29,7 @@ interface VideoControlsProps {
   subtitleLoading?: boolean
   subtitleError?: string | null
   onPlayPause: () => void
-  onSeek: (time: number) => void
+  onSeek: (time: number, renderedKind: "vod" | "live") => void
   onVolumeChange: (vol: number) => void
   onToggleMute: () => void
   onRateChange: (rate: number) => void
@@ -122,6 +122,7 @@ export function VideoControls({
   // Native seekable bounds do not tell us the broadcaster's true live edge.
   const playingWithinWindow = range !== null && rangeStart <= currentTime && currentTime <= rangeEnd
   const timelineLabel = (time: number) => live ? formatTime(time - rangeStart) : formatTime(time)
+  const requestSeek = (time: number) => { if (kind !== "unknown") onSeek(time, kind) }
 
   const rates = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0]
   const qualities = ["4K REMUX", "1080P 高清", "720P", "自动"]
@@ -220,7 +221,7 @@ export function VideoControls({
             onMouseMove={(event) => setHoverFraction(pointerFraction(event))}
             onClick={(event) => {
               const fraction = pointerFraction(event)
-              if (fraction !== null) onSeek(fractionToTime(fraction))
+              if (fraction !== null) requestSeek(fractionToTime(fraction))
             }}
             className="relative w-full h-1.5 group-hover/progress:h-3 rounded-full bg-white/20 overflow-hidden transition-all duration-200"
             role="slider"
@@ -231,10 +232,12 @@ export function VideoControls({
             aria-valuetext={timelineLabel(timeInRange)}
             tabIndex={0}
             onKeyDown={(e) => {
-              if (e.key === "ArrowLeft") { e.preventDefault(); onSeek(Math.max(rangeStart, timeInRange - 5)) }
-              if (e.key === "ArrowRight") { e.preventDefault(); onSeek(Math.min(rangeEnd, timeInRange + 5)) }
-              if (e.key === "Home") { e.preventDefault(); onSeek(rangeStart) }
-              if (e.key === "End") { e.preventDefault(); onSeek(rangeEnd) }
+              if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+                e.preventDefault()
+                if (!live || playingWithinWindow) requestSeek(timeInRange + (e.key === "ArrowLeft" ? -5 : 5))
+              }
+              if (e.key === "Home") { e.preventDefault(); requestSeek(rangeStart) }
+              if (e.key === "End") { e.preventDefault(); requestSeek(rangeEnd) }
             }}
           >
             {/* 已缓冲区间（灰色底） */}

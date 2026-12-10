@@ -95,7 +95,12 @@ it("continues within the current season, then advances seasons and stops after t
   await screen.findByTitle("S1:E1 s1e1")
   fireEvent.click(screen.getByRole("button", { name: "正序" }))
   for (const next of ["s1e2", "s2e1", "s2e2", "s2e2"]) {
-    await act(async () => { fireEvent.ended(container.querySelector("video")!) })
+    const video = container.querySelector("video")!
+    Object.defineProperty(video, "duration", { value: 90, configurable: true })
+    await act(async () => {
+      fireEvent.loadedMetadata(video)
+      fireEvent.ended(video)
+    })
     expect(screen.getByTestId("route").textContent).toBe(`/player/${next}`)
   }
   expect(fixtures.save).toHaveBeenCalledTimes(4)

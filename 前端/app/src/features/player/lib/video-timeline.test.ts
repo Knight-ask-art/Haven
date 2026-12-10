@@ -16,9 +16,17 @@ describe("native video timeline", () => {
   it("never joins discontinuous live seekable ranges and ignores empty or nonfinite ranges", () => {
     const ranges: Array<[number, number]> = [[100, 120], [130, 150], [152, 152], [160, Infinity]]
     expect(readVideoTimeline(media(Infinity, 115, ranges))).toEqual({ kind: "live", range: [100, 120] })
-    expect(readVideoTimeline(media(Infinity, 125, ranges))).toEqual({ kind: "live", range: [130, 150] })
+    expect(readVideoTimeline(media(Infinity, 125, ranges))).toEqual({ kind: "live", range: null })
     expect(readVideoTimeline(media(Infinity, 153, [[-5, 10], [152, 152], [160, Infinity]])))
       .toEqual({ kind: "live", range: null })
+  })
+
+  it("uses accepted HLS playlist facts instead of inferring VOD from the finite MSE duration", () => {
+    const finiteMse = media(250, 185, [[0, 250]])
+    expect(readVideoTimeline(finiteMse, "pending")).toEqual({ kind: "unknown", range: null })
+    expect(readVideoTimeline(finiteMse, { live: true, start: 150, end: 230 })).toEqual({ kind: "live", range: [150, 230] })
+    expect(readVideoTimeline(finiteMse, { live: false })).toEqual({ kind: "vod", range: [0, 250] })
+    expect(readVideoTimeline(media(250, 185), { live: true, start: 150, end: 230 })).toEqual({ kind: "live", range: null })
   })
 
   it("rejects invalid targets with no seek and clamps valid time to the native interval", () => {

@@ -9,6 +9,8 @@ export interface VideoProgressControllerOptions {
   onRevisionConflict?: () => void
   retry?: () => void
   throttleMs?: number
+  /** Absolute progress belongs only to a currently verified VOD timeline. */
+  canPersist?: () => boolean
   /** 截取当前帧，成功返回 data:image/jpeg;base64 否则 null */
   captureKeyframe?: () => Promise<string | null>
 }
@@ -22,6 +24,7 @@ export interface VideoProgressController {
   flush(): Promise<void>
   flushStrict(): Promise<void>
   cleanup(): Promise<void>
+  discardPending(): void
 }
 
 export function createVideoProgressController(options: VideoProgressControllerOptions): VideoProgressController {
@@ -34,6 +37,8 @@ export function createVideoProgressController(options: VideoProgressControllerOp
   // 与 book/pdf/comic 控制器一致：继承 Session 的已完成状态。否则重新打开一部
   // 已看完的作品后，一次普通的暂停/拖动就会把进度从 completed 改回 in_progress。
   let completed = session.progress?.completion === "completed"
+  let persistedCompleted = completed
+  let generation = 0
   let latestCompletion: ProgressSaveRequest["completion"] = completed ? "completed" : "in_progress"
   let timer: ReturnType<typeof setTimeout> | undefined
   let drainPromise: Promise<boolean> | undefined
@@ -43,6 +48,19 @@ export function createVideoProgressController(options: VideoProgressControllerOp
   let conflictNotified = false
 
   const clear = () => { if (timer) clearTimeout(timer); timer = undefined }
+  const canPersist = options.canPersist ?? (() => true)
+  const discardPending = () => {
+    generation += 1
+    clear()
+    latest = undefined
+    lastFailure = undefined
+    completed = persistedCompleted
+  }
+  const isPersistable = () => {
+    if (canPersist()) return true
+    discardPending()
+    return false
+  }
   const conflict = (error: unknown): boolean => {
     if (!(error instanceof HavenError) || error.code !== "REVISION_CONFLICT") return false
     stopped = true; clear(); latest = undefined
@@ -53,7 +71,8 @@ export function createVideoProgressController(options: VideoProgressControllerOp
   const drain = (): Promise<boolean> => {
     if (drainPromise) return drainPromise
     const work = (async (): Promise<boolean> => {
-      while (!stopped && !closed && latest !== undefined) {
+      while (!stopped && !closed && latest !== undefined && isPersistable()) {
+        const writeGeneration = generation
         const position = latest
         const completion = latestCompletion
         latest = undefined
@@ -65,6 +84,7 @@ export function createVideoProgressController(options: VideoProgressControllerOp
             keyframe = null
           }
         }
+        if (!isPersistable() || generation !== writeGeneration) continue
         const request: ProgressSaveRequest = {
           mediaItemId: session.mediaItemId,
           locator: { version: 1, kind: "video", data: { positionMs: Math.max(0, Math.round(position * 1000)) } },
@@ -75,8 +95,13 @@ export function createVideoProgressController(options: VideoProgressControllerOp
         try {
           const result = await save(request)
           revision = result.revision
-          lastFailure = undefined
+          persistedCompleted = completion === "completed"
+          completed ||= persistedCompleted
+          if (generation === writeGeneration) lastFailure = undefined
         } catch (error: unknown) {
+          // An issued VOD write can settle after a live transition. Neither
+          // retry its old position nor restart the now-live session on conflict.
+          if (generation !== writeGeneration || !isPersistable()) continue
           lastFailure = error
           // Ordinary failures retain the latest position for a later flush but
           // must not spin a tight retry loop; conflicts stop saving entirely.
@@ -98,7 +123,7 @@ export function createVideoProgressController(options: VideoProgressControllerOp
     } while (!stopped && !closed && !failed && latest !== undefined)
   }
   const update = (positionSeconds: number, completion: ProgressSaveRequest["completion"] = "in_progress") => {
-    if (stopped || closed || !Number.isFinite(positionSeconds) || positionSeconds < 0) return
+    if (stopped || closed || !Number.isFinite(positionSeconds) || positionSeconds < 0 || !isPersistable()) return
     latest = positionSeconds; latestCompletion = completed ? "completed" : completion
     if (!drainPromise && !timer) timer = setTimeout(() => { timer = undefined; void drain() }, throttleMs)
   }
@@ -107,11 +132,15 @@ export function createVideoProgressController(options: VideoProgressControllerOp
     timeupdate: (position) => update(position),
     pause: (position) => { if (position !== undefined) update(position); return flush() },
     seeked: (position) => { update(position); return flush() },
-    ended: (position) => { completed = true; update(position, "completed"); latestCompletion = "completed"; return flush() },
+    ended: (position) => {
+      if (isPersistable()) { completed = true; update(position, "completed"); latestCompletion = "completed" }
+      return flush()
+    },
+    discardPending,
     flush,
     flushStrict: async () => {
       await flush()
-      if (stopped || lastFailure !== undefined) throw lastFailure ?? new Error("进度保存已停止")
+      if (canPersist() && (stopped || lastFailure !== undefined)) throw lastFailure ?? new Error("进度保存已停止")
     },
     cleanup: async () => {
       try {
