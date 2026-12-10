@@ -38,9 +38,9 @@ $LASTEXITCODE
 
 **诊断边界**：检查源码中的脚本/锁文件、关键依赖标记及工具实际版本，给出对应修复提示。Windows 启动器按 PATH 中真实的 Python 3.11+ 程序/已安装 launcher 选用，跳过 Store 占位路径；npm 顶层通过 node.exe 和 npm-cli.js 启动，不拼接 cmd 命令字符串。编译器/shell PATH 提示不等于验证了 Windows SDK、完整离线 crate 缓存或 WebView。建议先手动准备仓库锁定的 Node、Rust 和所需 npm 包；CLI 只读上述受控信息，不枚举个人文件、注册表或凭据。子进程只获准继承系统/工具链/缓存等必要环境和有效的资源设置，不传递个人 Haven 环境变量、令牌或任意 preload。底层构建仍会使用其配置和依赖缓存、产生正常的测试/构建输出；日志可能包含本机路径。
 
-**自动化与退出码**：`--json` 的 stdout 只是一份 JSON，底层测试输出在 stderr。`schemaVersion: 2` 与 `cliVersion: 2` 标识报告。`doctor` 的 `ready` 只表示必要前置检查通过；`plan` 的 `planned` 不表示测试通过。测试报告包含固定顺序的全部 `results`、只含未开始项的 `notRun`、按状态的 `summary`、`resources` 和执行时的 `baseCommit`（仅 HEAD，不保证工作树干净）。每一步区分 `passed`、`failed`、`blocked`、`interrupted`、`not-run`。没有启动的命令无原始退出码。
+**自动化与退出码**：`--json` 的 stdout 只是一份 JSON，底层测试输出在 stderr。显式 `--help` 始终显示普通帮助文本（与 `--json` 共用时也是如此）。`schemaVersion: 2` 与 `cliVersion: 2` 标识报告。`doctor` 的 `ready` 只表示必要前置检查通过；`plan` 的 `planned` 不表示测试通过。测试报告包含固定顺序的全部 `results`、只含未开始项的 `notRun`、按状态的 `summary`、`resources` 和执行时的 `baseCommit`（仅 HEAD，不保证工作树干净）。每一步区分 `passed`、`failed`、`blocked`、`interrupted`、`not-run`。没有启动的命令无原始退出码。
 
-默认先检查完整套件，缺必要条件不启动；测试遇错即停。`--keep-going` 遇到失败或缺条件仍运行其他独立步骤，但收到中断必停。总体结果优先级为中断、失败、阻塞、通过。成功 0，参数错误 2，依赖或启动阻塞 3，失败透传首个失败子进程的退出码（即使也是 3，状态仍为 failed）；Ctrl-C 通常 130、POSIX SIGTERM 143。不要仅从非零数字猜原因：同时看 `status`、`phase` 及 `results[].reason/rawExitCode/signal`。无法捕获的 OS 强杀、断电、Python 无法启动等情形不能承诺报告。
+默认先检查完整套件，缺必要条件不启动；测试遇错即停。`--keep-going` 遇到失败或缺条件仍运行其他独立步骤，但收到中断必停。总体结果优先级为中断、失败、阻塞、通过。成功 0，参数错误 2，依赖或启动阻塞 3，失败透传首个失败子进程的退出码（即使也是 3，状态仍为 failed）；Ctrl-C 通常 130、POSIX SIGTERM 143。不要仅从非零数字猜原因：同时看 `status`、`phase` 及 `results[].reason/rawExitCode/signal`。POSIX 支持无回收等待时会清理 CLI 启动的整组子进程（不包括自行脱离组的进程）；Windows 控制台中断只尽力清理后代。无法捕获的 OS 强杀、断电、Python 无法启动等情形不能承诺报告。
 
 ## 代码与架构边界
 

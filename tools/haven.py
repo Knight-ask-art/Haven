@@ -239,22 +239,53 @@ def run_child(argv, directory, env, as_json):
     options = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name=="nt" else {"start_new_session": True})
     proc=subprocess.Popen(argv, cwd=directory, env=env, stdin=subprocess.DEVNULL,
                           stdout=sys.stderr if as_json else None, **options)
+    can_pin_group = os.name != "nt" and all(
+        hasattr(os, name) for name in ("waitid", "P_PID", "WEXITED", "WNOWAIT", "WNOHANG")
+    )
     try:
+        if can_pin_group:
+            # Wait without reaping the group leader. Keeping its child PID
+            # reserved through cancellation also prevents accidental PGID reuse.
+            os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT)
         return proc.wait()
     except KeyboardInterrupt:
-        # Stop children we own, not unrelated processes. POSIX uses an isolated
-        # group; Windows console BREAK is best-effort for descendants.
-        try:
-            if os.name=="nt": proc.send_signal(signal.CTRL_BREAK_EVENT)
-            else: os.killpg(proc.pid,signal.SIGTERM)
-        except OSError: pass
-        try: proc.wait(timeout=1)
-        except subprocess.TimeoutExpired:
+        if can_pin_group:
             try:
-                if os.name=="nt": proc.kill()
-                else: os.killpg(proc.pid,signal.SIGKILL)
-            except OSError: pass
-            proc.wait()
+                if proc.returncode is None:
+                    os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
+                    if os.getpgid(proc.pid) == proc.pid:
+                        try:
+                            os.killpg(proc.pid, signal.SIGTERM)
+                            # A leader may exit earlier than its descendants.
+                            # Do not reap it until the entire owned group has
+                            # had its grace period and escalation.
+                            time.sleep(1)
+                        finally:
+                            try:
+                                os.killpg(proc.pid, signal.SIGKILL)
+                            except ProcessLookupError:
+                                pass
+            except (ChildProcessError, ProcessLookupError):
+                # Already reaped / no longer ours: never signal a guessed PGID.
+                pass
+            finally:
+                proc.wait()
+        else:
+            # Windows handles stay tied to this child. Console BREAK is best
+            # effort for its group. On other platforms only stop our child
+            # rather than signaling a group without a pinned leader.
+            try:
+                if os.name == "nt":
+                    proc.send_signal(signal.CTRL_BREAK_EVENT)
+                else:
+                    proc.terminate()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
         raise
 
 

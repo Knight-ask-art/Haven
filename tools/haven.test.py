@@ -251,6 +251,63 @@ class CliV2Tests(unittest.TestCase):
             data=json.loads(stdout)
             self.assertEqual((proc.returncode,data["status"],data["phase"]),(130,"interrupted","preflight"))
 
+    def test_explicit_help_remains_human_text_even_with_json(self):
+        p = invoke("test", "--help", "--json")
+        self.assertEqual(p.returncode, 0)
+        self.assertIn("usage:", p.stdout)
+        self.assertEqual(p.stderr, "")
+
+    @unittest.skipUnless(os.name != "nt" and all(
+        hasattr(os, name) for name in ("waitid", "P_PID", "WEXITED", "WNOWAIT", "WNOHANG")
+    ), "requires owned POSIX group and non-reaping wait")
+    def test_ctrl_c_reaps_group_after_leader_exits_before_term_resistant_grandchild(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = Path(tmp) / "grandchild-ready"
+            # This benign child holds the inherited stderr handle until it exits.
+            # Self-exit even on a broken runner instead of leaking a fixture.
+            grandchild = (
+                "import pathlib,signal,sys;"
+                "signal.signal(signal.SIGTERM,signal.SIG_IGN);signal.alarm(12);"
+                "pathlib.Path(sys.argv[1]).touch();signal.pause()"
+            )
+            helper = Path(tmp) / "probe.py"
+            helper.write_text(
+                "import subprocess,sys,signal\nsubprocess.Popen([sys.executable,'-c',"
+                + repr(grandchild) + "," + repr(str(marker)) + "])\nsignal.pause()\n",
+                encoding="utf-8",
+            )
+            caller = textwrap.dedent("""\
+                import sys
+                from pathlib import Path
+                sys.path.insert(0,sys.argv[1])
+                import haven
+                root=Path(sys.argv[2])
+                haven.SUITES["probe"]=("fixture",("probe",))
+                haven.STEPS["probe"]=(".","python","probe.py")
+                haven.pins=lambda _:{"haven":"0.1.1"}
+                haven.preflight=lambda *_:[]
+                raise SystemExit(haven.main(["test","probe","--json"],root=root))
+            """)
+            with subprocess.Popen(
+                [sys.executable,"-c",caller,str(SCRIPT.parent),tmp],
+                stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,
+            ) as proc:
+                try:
+                    deadline=time.monotonic()+8
+                    while not marker.exists() and proc.poll() is None and time.monotonic()<deadline:
+                        time.sleep(.02)
+                    self.assertTrue(marker.exists(),"grandchild did not enter signal wait")
+                    proc.send_signal(signal.SIGINT)
+                    # EOF on the inherited stderr proves the grandchild is gone.
+                    stdout,_=proc.communicate(timeout=5)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait()
+            report=json.loads(stdout)
+            self.assertEqual((proc.returncode,report["status"],report["phase"]),(130,"interrupted","execution"))
+            self.assertEqual(report["results"][0]["reason"],"parent-interrupt")
+
     def test_windows_alias_precedence_ctrl_c_and_safe_launcher_shape(self):
         self.assertTrue(haven.windows_store_alias(r"C:\Users\example\AppData\Local\Microsoft\WindowsApps\python.exe"))
         self.assertFalse(haven.windows_store_alias(r"C:\Python Tools\python.exe"))
