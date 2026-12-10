@@ -545,7 +545,19 @@ impl OfflineResourceFiles for LocalOfflineResourceFiles {
         storage: &haven_domain::entities::StorageLocation,
         resource: &Resource,
     ) -> Result<(), AppError> {
-        let path = self.registered_path(storage, resource).await?;
+        let path = match self.registered_path(storage, resource).await {
+            Ok(path) => path,
+            Err(error) if error.code().as_str() == "DOWNLOAD_OFFLINE_FILE_NOT_FOUND" => {
+                // This explicit cleanup action can forget an already absent
+                // copy, but not if its drive/path is temporarily unavailable.
+                return match self.is_available(storage, resource).await {
+                    Ok(false) => Ok(()),
+                    Ok(true) => Err(error),
+                    Err(unavailable) => Err(unavailable),
+                };
+            }
+            Err(error) => return Err(error),
+        };
         fs::remove_file(&path).await.map_err(|error| {
             AppError::new(
                 "DOWNLOAD_OFFLINE_DELETE_FAILED",
@@ -2226,15 +2238,9 @@ async fn registered_offline_path(
     if !contained {
         return Err(invalid_offline_path());
     }
-    let metadata = fs::metadata(&canonical_file).await.map_err(|error| {
-        AppError::new(
-            "DOWNLOAD_OFFLINE_FILE_NOT_FOUND",
-            ErrorKind::NotFound,
-            "离线文件不存在",
-            false,
-        )
-        .with_source(error)
-    })?;
+    let metadata = fs::metadata(&canonical_file)
+        .await
+        .map_err(offline_file_lookup_error)?;
     if !metadata.is_file() {
         return Err(invalid_offline_path());
     }
@@ -2242,27 +2248,27 @@ async fn registered_offline_path(
 }
 
 async fn canonicalize_offline_file(path: &Path) -> Result<PathBuf, AppError> {
-    fs::canonicalize(path).await.map_err(|error| {
-        AppError::new(
-            if error.kind() == std::io::ErrorKind::NotFound {
-                "DOWNLOAD_OFFLINE_FILE_NOT_FOUND"
-            } else {
-                "DOWNLOAD_OFFLINE_FILE_CHECK_FAILED"
-            },
-            if error.kind() == std::io::ErrorKind::NotFound {
-                ErrorKind::NotFound
-            } else {
-                ErrorKind::Io
-            },
-            if error.kind() == std::io::ErrorKind::NotFound {
-                "离线文件不存在"
-            } else {
-                "无法访问离线文件"
-            },
-            error.kind() != std::io::ErrorKind::NotFound,
+    fs::canonicalize(path)
+        .await
+        .map_err(offline_file_lookup_error)
+}
+
+fn offline_file_lookup_error(error: std::io::Error) -> AppError {
+    let missing = error.kind() == std::io::ErrorKind::NotFound;
+    let (code, kind, message) = if missing {
+        (
+            "DOWNLOAD_OFFLINE_FILE_NOT_FOUND",
+            ErrorKind::NotFound,
+            "离线文件不存在",
         )
-        .with_source(error)
-    })
+    } else {
+        (
+            "DOWNLOAD_OFFLINE_FILE_CHECK_FAILED",
+            ErrorKind::Io,
+            "无法访问离线文件",
+        )
+    };
+    AppError::new(code, kind, message, !missing).with_source(error)
 }
 
 fn invalid_offline_path() -> AppError {

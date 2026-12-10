@@ -101,6 +101,35 @@ pub(crate) fn purge_location_content(
             true,
         ));
     }
+    // A finished copy still needs its managed resource, and may outlive its
+    // download record. Also retain a completed task if removing its source or
+    // target would erase the task's link to a copy kept at another location.
+    // No filesystem probing/deletion in this transaction: a temporarily missing
+    // drive is not evidence that the owner explicitly cleaned the copy.
+    let owns_offline_copy: bool = conn
+        .query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM resources
+                 WHERE storage_location_id = ?1 AND availability = 'offline_available'
+                 UNION ALL
+                 SELECT 1 FROM download_tasks d
+                 JOIN resources source ON source.id = d.source_resource_id
+                 WHERE d.state = 'completed' AND d.offline_resource_id IS NOT NULL
+                   AND (d.target_storage_id = ?1 OR source.storage_location_id = ?1)
+             )",
+            rusqlite::params![&loc],
+            |row| row.get(0),
+        )
+        .map_err(|e| tx_err("检查位置离线副本失败", e))?;
+    if owns_offline_copy {
+        return Err(AppError::new(
+            "STORAGE_OFFLINE_COPY_PRESENT",
+            ErrorKind::Conflict,
+            "已保留目录绑定和离线副本。请先在下载中心或作品详情处理离线内容，再重试移除绑定。若存储设备已断开，请先接回。",
+            false,
+        ));
+    }
+
     let exec = |sql: &str| -> Result<(), AppError> {
         conn.execute(sql, [])
             .map_err(|e| tx_err("位置内容清理失败", e))?;
