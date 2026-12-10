@@ -1874,16 +1874,72 @@ enum ScanPathProbe {
     Unavailable(std::io::Error),
 }
 
-fn non_followable(metadata: &std::fs::Metadata) -> bool {
+#[cfg(any(windows, test))]
+fn is_known_nonredirecting_reparse_tag(tag: u32, is_dir: bool) -> bool {
+    // Microsoft MS-FSCC 2.1.2.1: Cloud Files has sixteen exact tag variants;
+    // WOF is a file content transform. Do not treat every tag without the
+    // name-surrogate bit as known safe (e.g. application links, vendor tags).
+    const NAME_SURROGATE: u32 = 0x2000_0000;
+    const CLOUD: u32 = 0x9000_001A;
+    const CLOUD_VARIANT_MASK: u32 = 0x0000_F000;
+    const WOF: u32 = 0x8000_0017;
+    tag & NAME_SURROGATE == 0 && ((tag & !CLOUD_VARIANT_MASK) == CLOUD || (!is_dir && tag == WOF))
+}
+
+#[cfg(windows)]
+fn windows_scan_attribute_tag(
+    path: &Path,
+) -> std::io::Result<windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_TAG_INFO> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_READ_ATTRIBUTES, FileAttributeTagInfo, GetFileInformationByHandleEx,
+    };
+
+    // Ask only for attributes, not file contents. OPEN_REPARSE_POINT does not
+    // follow the final node; callers check every ancestor first.
+    // BACKUP_SEMANTICS also permits opening a directory.
+    let file = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    let mut info = FILE_ATTRIBUTE_TAG_INFO {
+        FileAttributes: 0,
+        ReparseTag: 0,
+    };
+    // SAFETY: file provides a live Windows handle, and info is writable,
+    // correctly sized storage for FileAttributeTagInfo until this call returns.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileAttributeTagInfo,
+            std::ptr::from_mut(&mut info).cast(),
+            std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(info)
+    }
+}
+
+fn non_followable(_path: &Path, metadata: &std::fs::Metadata) -> bool {
     if metadata.file_type().is_symlink() {
         return true;
     }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        };
         if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return true;
+            return !windows_scan_attribute_tag(_path).is_ok_and(|info| {
+                info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+                    && (info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0) == metadata.is_dir()
+                    && is_known_nonredirecting_reparse_tag(info.ReparseTag, metadata.is_dir())
+            });
         }
     }
     false
@@ -1898,7 +1954,7 @@ fn probe_local_scan_path(root: &Path, path: &Path) -> ScanPathProbe {
         return ScanPathProbe::Blocked;
     }
     match std::fs::symlink_metadata(root) {
-        Ok(meta) if meta.is_dir() && !non_followable(&meta) => {}
+        Ok(meta) if meta.is_dir() && !non_followable(root, &meta) => {}
         Ok(_) => return ScanPathProbe::Blocked,
         Err(error) => return ScanPathProbe::Unavailable(error),
     }
@@ -1907,7 +1963,7 @@ fn probe_local_scan_path(root: &Path, path: &Path) -> ScanPathProbe {
     while let Some(part) = components.next() {
         cursor.push(part.as_os_str());
         match std::fs::symlink_metadata(&cursor) {
-            Ok(meta) if non_followable(&meta) => return ScanPathProbe::Blocked,
+            Ok(meta) if non_followable(&cursor, &meta) => return ScanPathProbe::Blocked,
             Ok(meta) if components.peek().is_none() => return ScanPathProbe::Present(meta),
             Ok(meta) if meta.is_dir() => {}
             Ok(_) => return ScanPathProbe::Unavailable(std::io::ErrorKind::NotADirectory.into()),
@@ -1940,31 +1996,35 @@ fn verify_prepared_destination(
             ScanPathProbe::Missing | ScanPathProbe::Blocked => return Err(scan_stat_changed()),
             ScanPathProbe::Unavailable(error) => Err(error),
         },
-        None => std::fs::symlink_metadata(path),
+        None => std::fs::symlink_metadata(path).and_then(|meta| {
+            if non_followable(path, &meta) {
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            } else {
+                Ok(meta)
+            }
+        }),
     }
     .map_err(|error| scan_stat_changed().with_source(error))?;
     let fingerprint = &prepared.fingerprint;
-    let unchanged =
-        if prepared.detected.resource_type == haven_domain::enums::ResourceType::ImageSequence {
-            if !meta.is_dir() || non_followable(&meta) {
-                return Err(scan_stat_changed());
-            }
-            let current = directory_fingerprint(path, prepared.modified_ms)?;
-            current.size == fingerprint.size
-                && current.first_chunk_sha256 == fingerprint.first_chunk_sha256
-                && current.last_chunk_sha256 == fingerprint.last_chunk_sha256
-        } else {
-            let current_modified = meta
-                .modified()
-                .ok()
-                .and_then(|value| value.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|value| value.as_millis() as u64)
-                .unwrap_or(0);
-            meta.is_file()
-                && !non_followable(&meta)
-                && meta.len() == fingerprint.size
-                && current_modified == prepared.modified_ms
-        };
+    let unchanged = if prepared.detected.resource_type
+        == haven_domain::enums::ResourceType::ImageSequence
+    {
+        if !meta.is_dir() {
+            return Err(scan_stat_changed());
+        }
+        let current = directory_fingerprint(path, prepared.modified_ms)?;
+        current.size == fingerprint.size
+            && current.first_chunk_sha256 == fingerprint.first_chunk_sha256
+            && current.last_chunk_sha256 == fingerprint.last_chunk_sha256
+    } else {
+        let current_modified = meta
+            .modified()
+            .ok()
+            .and_then(|value| value.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|value| value.as_millis() as u64)
+            .unwrap_or(0);
+        meta.is_file() && meta.len() == fingerprint.size && current_modified == prepared.modified_ms
+    };
     if unchanged {
         Ok(())
     } else {
@@ -3910,6 +3970,66 @@ mod tests {
                 .id,
             old_id
         );
+    }
+
+    #[test]
+    fn windows_tag_policy_accepts_only_named_content_transforms() {
+        for variant in 0..=15u32 {
+            let tag = 0x9000_001A | (variant << 12);
+            assert!(is_known_nonredirecting_reparse_tag(tag, false));
+            assert!(is_known_nonredirecting_reparse_tag(tag, true));
+            // A tag with similar bits changing the named entity is not Cloud.
+            assert!(!is_known_nonredirecting_reparse_tag(
+                tag | 0x2000_0000,
+                true
+            ));
+        }
+        assert!(is_known_nonredirecting_reparse_tag(0x8000_0017, false)); // WOF file
+        assert!(!is_known_nonredirecting_reparse_tag(0x8000_0017, true));
+        for tag in [
+            0,           // a missing/unavailable tag is not positive proof
+            0xA000_0003, // junction / volume mount point
+            0xA000_000C, // symbolic link
+            0x8000_001B, // application link; no name-surrogate bit
+            0x0000_0042, // vendor/unclassified
+            0x9001_001A, // outside Microsoft Cloud Files' exact variant bits
+        ] {
+            assert!(!is_known_nonredirecting_reparse_tag(tag, false));
+            assert!(!is_known_nonredirecting_reparse_tag(tag, true));
+        }
+    }
+
+    #[test]
+    fn ordinary_children_are_probed_without_widening_lexical_scope() {
+        let dir = TempDir::new().unwrap();
+        let other = TempDir::new().unwrap();
+        let root = strip_verbatim(&std::fs::canonicalize(dir.path()).unwrap());
+        let file = write(&root, "sample.txt", b"sample");
+        let outside = write(other.path(), "sample.txt", b"outside");
+        assert!(matches!(
+            probe_local_scan_path(&root, &file),
+            ScanPathProbe::Present(_)
+        ));
+        assert!(matches!(
+            probe_local_scan_path(&root, &root.join("missing.txt")),
+            ScanPathProbe::Missing
+        ));
+        assert!(matches!(
+            probe_local_scan_path(&root, &outside),
+            ScanPathProbe::Blocked
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_attribute_tag_api_reads_an_ordinary_file_and_directory() {
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
+        let dir = TempDir::new().unwrap();
+        let file = write(dir.path(), "sample.txt", b"sample");
+        let file_info = windows_scan_attribute_tag(&file).unwrap();
+        let directory_info = windows_scan_attribute_tag(dir.path()).unwrap();
+        assert_eq!(file_info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY, 0);
+        assert_ne!(directory_info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY, 0);
     }
 
     #[tokio::test]
