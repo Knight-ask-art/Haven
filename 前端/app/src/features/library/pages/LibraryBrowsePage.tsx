@@ -202,7 +202,7 @@ function getCategoryKey(value?: string): BrowseCategory {
 }
 
 interface QueryComposition {
-  owner: string
+  owner: string | null
   original: string
   prefix: string
   suffix: string
@@ -366,7 +366,8 @@ export function LibraryBrowsePage() {
   }, [])
   const cancelQueryComposition = useCallback(() => {
     clearCompositionCommit()
-    composingQueryRef.current = null
+    // 保留已取消的组合身份，直到浏览器送完晚到的 compositionend / input。
+    if (composingQueryRef.current) composingQueryRef.current.owner = null
     if (endedCompositionRef.current) endedCompositionRef.current.owner = null
   }, [clearCompositionCommit])
   useLayoutEffect(() => {
@@ -648,25 +649,28 @@ export function LibraryBrowsePage() {
                   const nativeEvent = event.nativeEvent as InputEvent
                   const composition = composingQueryRef.current
                   const ended = endedCompositionRef.current
-                  if (composition?.owner === queryOwner || nativeEvent.isComposing) {
-                    const inputOwner = composition ? composition.owner : ended ? ended.owner : queryOwner
-                    setQueryDraft(inputOwner === queryOwner ? nextQuery : query)
+                  const isIntermediateInput = nativeEvent.isComposing
+                    || nativeEvent.inputType === "insertCompositionText"
+                    || nativeEvent.inputType === "deleteCompositionText"
+                  if (composition?.owner === queryOwner || isIntermediateInput) {
+                    // 组合事件可能晚到，且 isComposing 已被浏览器置回 false。
+                    // 过期草稿不覆盖当前词，也不消费仍在等待确认的提交。
+                    if (composition ? composition.owner === queryOwner : !ended) setQueryDraft(nextQuery)
+                    else if (composition || ended?.owner !== queryOwner) setQueryDraft(query)
                     return
                   }
-                  const isCompositionInput = nativeEvent.inputType === "insertCompositionText"
-                    || nativeEvent.inputType === "insertFromComposition"
-                    || nativeEvent.inputType === "deleteCompositionText"
-                  const isOldFinalInput = ended && ended.owner !== queryOwner
-                    && (isCompositionInput
-                      || (nativeEvent.inputType === "insertText" && nativeEvent.data === ended.data)
-                      || (!nativeEvent.inputType && (nextQuery === ended.text || nextQuery === ended.data)))
-                  endedCompositionRef.current = null
-                  composingQueryRef.current = null
-                  clearCompositionCommit()
-                  if (isOldFinalInput || (composition && isCompositionInput) || (ended?.data === "" && isCompositionInput)) {
+                  const isConfirmedInput = nativeEvent.inputType === "insertFromComposition"
+                  const isStaleFinalInput = isConfirmedInput
+                    ? !ended || ended.owner !== queryOwner || !ended.data
+                    : ended && ended.owner !== queryOwner && !nativeEvent.inputType && nextQuery === ended.text
+                  // 普通 insertText 即使与刚确认的候选文字相同，也是新的输入。
+                  if (isStaleFinalInput) {
                     setQueryDraft(query)
                     return
                   }
+                  endedCompositionRef.current = null
+                  composingQueryRef.current = null
+                  clearCompositionCommit()
                   submitQuery(nextQuery)
                 }}
                 placeholder={categoryConfig.searchPlaceholder}

@@ -169,3 +169,53 @@ it("ignores late final input from a composition superseded by an external route"
   expect(await screen.findByText("结果：fresh")).toBeTruthy()
   expect(asked()).toEqual(["prior", "navigated", "fresh"])
 })
+it("independent: entering the same ASCII character after a committed IME result is a new keystroke", async () => {
+  const field = await openLibrary()
+  field.select()
+  fireEvent.compositionStart(field)
+  fireEvent.change(field, { target: { value: "romaji" } })
+  fireEvent.compositionEnd(field, { data: "a", target: { value: "a" } })
+  expect(await screen.findByText("结果：a")).toBeTruthy()
+
+  fireEvent.input(field, { inputType: "insertText", data: "a", target: { value: "aa" } })
+  await act(async () => {})
+  expect(asked()).toEqual(["prior", "a", "aa"])
+  expect(field.value).toBe("aa")
+  expect(screen.getByTestId("q").textContent).toBe("aa")
+})
+
+it("independent: clearing an active composition wins over its late native final input", async () => {
+  const field = await openLibrary()
+  field.select()
+  fireEvent.compositionStart(field)
+  fireEvent.input(field, {
+    isComposing: true, inputType: "insertCompositionText", data: "san ti",
+    target: { value: "san ti" },
+  })
+  fireEvent.click(screen.getByRole("button", { name: "清除搜索" }))
+  expect(await screen.findByText("结果：全部")).toBeTruthy()
+  fireEvent.compositionEnd(field, { data: "三体" })
+  fireEvent.input(field, { inputType: "insertFromComposition", data: "三体", target: { value: "三体" } })
+  await act(async () => {})
+  expect(asked()).toEqual(["prior", null])
+  expect(field.value).toBe("")
+  expect(screen.getByTestId("q").textContent).toBe("")
+})
+
+it("independent: a queued composition-text event cannot publish a phonetic draft after confirmation", async () => {
+  const field = await openLibrary()
+  field.select()
+  fireEvent.compositionStart(field)
+  fireEvent.change(field, { target: { value: "san ti" } })
+  act(() => {
+    fireEvent.compositionEnd(field, { data: "三体" })
+    fireEvent.input(field, {
+      isComposing: false, inputType: "insertCompositionText", data: "san ti modified",
+      target: { value: "san ti modified" },
+    })
+  })
+  await act(async () => new Promise((resolve) => setTimeout(resolve, 15)))
+  fireEvent.input(field, { inputType: "insertFromComposition", data: "三体", target: { value: "三体" } })
+  expect(await screen.findByText("结果：三体")).toBeTruthy()
+  expect(asked()).toEqual(["prior", "三体"])
+})
