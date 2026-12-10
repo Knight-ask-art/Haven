@@ -14,9 +14,9 @@ type StorageView = { kind: "overview" } | { kind: "connect"; accountId?: string 
 
 /** 本地 / 云盘两个大列表；列表、授权与目录状态都由真实后端读回。 */
 export function StorageSettings({ showNotice }: { showNotice: (message: string) => void }) {
-  const local = useStorageLocations(showNotice)
-  const cloud = useCloudStorageRegistry(local.locations)
   const [view, setView] = useState<StorageView>({ kind: "overview" })
+  const local = useStorageLocations(showNotice, view.kind === "overview")
+  const cloud = useCloudStorageRegistry(local.locations)
   const [confirmAccount, setConfirmAccount] = useState<string | null>(null)
   const [confirmFolder, setConfirmFolder] = useState<string | null>(null)
   const [removing, setRemoving] = useState(false)

@@ -4,12 +4,14 @@ import { toHavenError, type HavenError } from "@/lib/ipc/errors"
 import {
   listStorageLocations, pickLocalDirectory, rebindLocalDirectory, removeStorageLocation, type StorageLocationWire,
 } from "../ipc/storage-gateway"
-import { cancelTrackedScan, removeTrackedScan, startTrackedScan, useTrackedScans, type StorageScanState } from "./scan-store"
+import {
+  cancelTrackedScan, captureTrackedLocationReadbacks, removeTrackedScan, startTrackedScan, useTrackedScans, type StorageScanState,
+} from "./scan-store"
 
 export type { StorageScanState } from "./scan-store"
 
 /** 权威位置读回、原生目录动作与扫描状态；过期请求不覆盖更新的目录列表。 */
-export function useStorageLocations(showNotice: (message: string) => void) {
+export function useStorageLocations(showNotice: (message: string) => void, localListVisible = true) {
   const [locations, setLocations] = useState<StorageLocationWire[]>([])
   const scans = useTrackedScans()
   const [isLoading, setIsLoading] = useState(true)
@@ -18,9 +20,11 @@ export function useStorageLocations(showNotice: (message: string) => void) {
   const epoch = useRef(0)
   const alive = useRef(false)
   const actionLock = useRef(false)
+  const readbacksCovered = useRef<ReadonlySet<symbol>>(new Set())
 
   const reload = useCallback(async () => {
     const current = ++epoch.current
+    readbacksCovered.current = captureTrackedLocationReadbacks()
     setIsLoading(true)
     setError(null)
     try {
@@ -38,6 +42,18 @@ export function useStorageLocations(showNotice: (message: string) => void) {
     void reload()
     return () => { alive.current = false; epoch.current++ }
   }, [reload])
+
+  useEffect(() => {
+    if (!localListVisible) return
+    const needed = locations.some(location => {
+      if (location.providerType !== "local" || location.status !== "missing") return false
+      const receipt = scans[location.locationId]?.locationReadback
+      return receipt !== undefined && !readbacksCovered.current.has(receipt)
+    })
+    // The visible owner may be a new instance after navigation. A newer list
+    // covers these receipts once; only the returned list may change statuses.
+    if (needed) void reload()
+  }, [localListVisible, locations, scans, reload])
 
   const action = async (work: () => Promise<void>) => {
     if (actionLock.current) return
@@ -91,17 +107,13 @@ export function useStorageLocations(showNotice: (message: string) => void) {
   })
 
   const scanDirectory = (location: StorageLocationWire) => action(async () => {
-    let refreshLocation = location.status === "missing"
+    const retryMissing = location.status === "missing"
     try {
-      await startTrackedScan(location.locationId)
+      await startTrackedScan(location.locationId, retryMissing ? "retry-missing" : undefined)
     } catch (failure) {
       // The scan preflight may also mark a previously connected location missing.
-      refreshLocation ||= toHavenError(failure).code === "RESOURCE_UNAVAILABLE"
+      if (!retryMissing && alive.current && toHavenError(failure).code === "RESOURCE_UNAVAILABLE") void reload()
       throw failure
-    } finally {
-      // Only the authoritative list can confirm the new location state.
-      // A slow list refresh must not hold the scan's cancel control busy.
-      if (alive.current && refreshLocation) void reload()
     }
   })
 

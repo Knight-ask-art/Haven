@@ -22,6 +22,8 @@ export interface StorageScanState {
   terminal: boolean
   cancelling: boolean
   startError: HavenError | null
+  /** A settled, explicitly requested retry of a missing local binding. Never a location status. */
+  locationReadback?: symbol
 }
 
 type Snapshot = Readonly<Record<string, StorageScanState>>
@@ -49,6 +51,15 @@ export function useTrackedScans(): Snapshot {
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
 }
 
+/** An authoritative list request covers retries that have already settled when it starts. */
+export function captureTrackedLocationReadbacks(): ReadonlySet<symbol> {
+  const covered = new Set<symbol>()
+  for (const scan of Object.values(scans)) {
+    if (scan.locationReadback !== undefined) covered.add(scan.locationReadback)
+  }
+  return covered
+}
+
 const TERMINAL_PHASES = new Set(["completed", "cancelled", "failed"])
 // TaskObserver::on_phase sends default/empty ScanProgress for these lifecycle signals.
 const PHASE_MARKERS = new Set(["started", "enumerating", "detecting", "fingerprinting", "indexing"])
@@ -58,13 +69,14 @@ function boundedWarning(message: string | null): string | null {
   return message.length > WARNING_LIMIT ? `${message.slice(0, WARNING_LIMIT - 1)}…` : message
 }
 
-export function startTrackedScan(locationId: string): Promise<void> {
+export function startTrackedScan(locationId: string, intent?: "retry-missing"): Promise<void> {
   const pending = pendingStarts.get(locationId)
   if (pending) return pending
   if (scans[locationId] && !scans[locationId].terminal) return Promise.resolve()
 
   const route = Symbol()
   routes.set(locationId, route)
+  const locationReadback = intent === "retry-missing" ? route : undefined
   const starting: StorageScanState = {
     taskId: null, phaseCode: "starting", phase: "正在启动",
     filesSeen: 0, recognized: 0, newItem: 0, updated: 0, skipped: 0, errors: 0,
@@ -106,18 +118,24 @@ export function startTrackedScan(locationId: string): Promise<void> {
           countsFinal: terminal, incompleteTerminalCounts, terminal, cancelling,
           message: terminal ? event.data.message : null,
           warning: event.kind === "warning" ? (boundedWarning(event.data.message) ?? current.warning) : current.warning,
-          startError: null,
+          startError: null, locationReadback: current.locationReadback,
         })
       })
+      const current = scans[locationId]
       // 很小的目录可能先发出进度甚至终态，后返回启动响应。不能把它改回“已启动”。
-      if (routes.get(locationId) === route && scans[locationId].taskId === null) {
-        publish(locationId, { ...starting, taskId: result.taskId, phaseCode: "started", phase: SCAN_PHASE_LABELS.started })
+      if (routes.get(locationId) === route && current?.taskId === null) {
+        publish(locationId, { ...starting, taskId: result.taskId, phaseCode: "started", phase: SCAN_PHASE_LABELS.started, locationReadback })
+      } else if (locationReadback !== undefined && pendingStarts.get(locationId) === request && current?.taskId === result.taskId) {
+        // A terminal Channel packet may already have retired the route. The
+        // still-owned invocation and its matching task can request readback,
+        // but removal/replacement or a different task cannot.
+        publish(locationId, { ...current, locationReadback })
       }
     } catch (failure) {
       const error = toHavenError(failure)
       if (routes.get(locationId) === route && scans[locationId].taskId === null) {
         routes.delete(locationId)
-        publish(locationId, { ...starting, phaseCode: "start_failed", phase: "未能启动扫描", message: error.message, terminal: true, startError: error })
+        publish(locationId, { ...starting, phaseCode: "start_failed", phase: "未能启动扫描", message: error.message, terminal: true, startError: error, locationReadback })
       }
       throw error
     } finally {

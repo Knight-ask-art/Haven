@@ -22,6 +22,7 @@ type Raw = { index: number; message: LibraryScanEvent }
 const callbacks = new Map<number, (message: Raw) => void>()
 let scanCallbackId: number | null
 let pendingProbe: Promise<void> | undefined
+let pendingAck: Promise<void> | undefined
 let readback: Promise<StorageLocationDto[]> | undefined
 const notice = vi.fn()
 const network = vi.fn(async () => { throw new Error("provider and network disabled in B04") })
@@ -43,6 +44,7 @@ const invoke = vi.fn(async (command: string, parameters?: { request?: { storageL
     // Missing are valid inputs; the accepted probe for this bound ID recovers it.
     persistedStatus = "connected"
     scanCallbackId = parameters.onEvent.id
+    if (pendingAck) await pendingAck
     return { schemaVersion: 1, operationId: taskId, taskId, alreadyRunning: false }
   }
   if (command === "scan_cancel" && parameters?.taskId === taskId) return { taskId, alreadyTerminal: false, phase: "cancelled" }
@@ -80,6 +82,7 @@ beforeEach(() => {
   persistedStatus = "connected"
   scanCallbackId = null
   pendingProbe = undefined
+  pendingAck = undefined
   readback = undefined
   callbacks.clear()
   vi.stubGlobal("fetch", network)
@@ -240,4 +243,65 @@ it("keeps cancellation usable before authority responds and ignores the old view
   expect(row().queryByText("可用")).toBeNull()
   expect(row().getByRole<HTMLButtonElement>("button", { name: "扫描" }).disabled).toBe(true)
   expect(attempts()).toEqual([{ storageLocationId: registered.locationId }])
+})
+
+
+const listReads = () => invoke.mock.calls.filter(([command]) => command === "storage_location_list").length
+
+it("reads back once in the returned view when the owning terminal Channel event arrives before its start ACK", async () => {
+  persistedStatus = "missing"
+  const probe = deferred<void>()
+  const ack = deferred<void>()
+  pendingProbe = probe.promise
+  pendingAck = ack.promise
+  const first = render(<StorageSettings showNotice={notice} />)
+  await screen.findByText(registered.displayName)
+  fireEvent.click(retry())
+  await waitFor(() => expect(attempts()).toEqual([{ storageLocationId: registered.locationId }]))
+  first.unmount()
+  const returned = render(<StorageSettings showNotice={notice} />)
+  await screen.findByText(registered.displayName)
+  expect(listReads()).toBe(2)
+  expect(row().getByText("暂不可访问")).toBeTruthy()
+
+  await act(async () => probe.resolve(undefined))
+  await waitFor(() => expect(scanCallbackId).not.toBeNull())
+  complete()
+  expect(await row().findByText(/扫描完成/)).toBeTruthy()
+  expect(row().queryByText("可用")).toBeNull()
+  expect(listReads()).toBe(2)
+  await act(async () => ack.resolve(undefined))
+  expect(await row().findByText("可用")).toBeTruthy()
+  expect(listReads()).toBe(3)
+  expect(attempts()).toEqual([{ storageLocationId: registered.locationId }])
+  returned.unmount()
+
+  render(<StorageSettings showNotice={notice} />)
+  await screen.findByText(registered.displayName)
+  expect(row().getByText("可用")).toBeTruthy()
+  expect(listReads()).toBe(4)
+})
+
+it("does not read back with the storage view closed or add a second read to a later fresh visit", async () => {
+  persistedStatus = "missing"
+  const probe = deferred<void>()
+  pendingProbe = probe.promise
+  const view = render(<StorageSettings showNotice={notice} />)
+  await screen.findByText(registered.displayName)
+  fireEvent.click(retry())
+  await waitFor(() => expect(attempts()).toHaveLength(1))
+  view.unmount()
+  await act(async () => probe.resolve(undefined))
+  await waitFor(() => expect(scanCallbackId).not.toBeNull())
+  complete()
+  expect(listReads()).toBe(1)
+
+  // The next authoritative list may legitimately say the directory is missing
+  // again. An old receipt must not trigger a duplicate read or pickup scan.
+  persistedStatus = "missing"
+  render(<StorageSettings showNotice={notice} />)
+  await screen.findByText(registered.displayName)
+  expect(row().getByText("暂不可访问")).toBeTruthy()
+  expect(listReads()).toBe(2)
+  expect(attempts()).toHaveLength(1)
 })
