@@ -10,7 +10,7 @@ afterEach(cleanup)
 function renderNav(path: string) {
   return render(
     <MemoryRouter initialEntries={[path]}>
-      <HavenBottomNav />
+      <HavenBottomNav onSearch={() => {}} />
     </MemoryRouter>,
   )
 }

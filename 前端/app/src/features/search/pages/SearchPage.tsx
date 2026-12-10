@@ -1,6 +1,7 @@
 import { useEffect, useState, useRef, type FocusEvent } from "react"
-import { useNavigate, useSearchParams } from "react-router"
+import { useNavigate, useSearchParams, useOutletContext } from "react-router"
 import { ArrowDownWideNarrow, ChevronRight, Library, Star, RefreshCw, Search, SearchX } from "lucide-react"
+import type { ShellSearchOutlet } from "@/app/layouts/AppShell"
 import { SearchBar } from "../components/SearchBar"
 import { SearchHistory } from "../components/SearchHistory"
 import { TrendingBoard } from "../components/TrendingBoard"
@@ -45,6 +46,7 @@ type LocalSearchStatus = "idle" | "loading" | "success" | "error"
 
 export function SearchPage() {
   const navigate = useNavigate()
+  const shell = useOutletContext<ShellSearchOutlet | null>()
   const [searchParams, setSearchParams] = useSearchParams()
   const clientMode = getHavenClientMode()
   const queryParam = searchParams.get("q") ?? ""
@@ -323,6 +325,7 @@ export function SearchPage() {
         onBlurCapture={handleSearchControlsBlur}
       >
         <SearchBar
+          inputRef={shell?.searchInputRef}
           leadingControl={<select
             aria-label="搜索分类"
             value={filterType}

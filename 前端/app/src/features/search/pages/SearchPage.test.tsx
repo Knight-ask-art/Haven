@@ -1,13 +1,14 @@
 // @vitest-environment jsdom
 
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react"
-import { MemoryRouter, Route, Routes, useLocation } from "react-router"
+import { MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-router"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { HavenClientMode } from "@/lib/ipc/runtime"
 import type { SearchSourceEvent, WorkCardDto, TrendingBoardDto } from "@/lib/ipc/generated/wire"
 import type { LocalSearchResult } from "../ipc/search-gateway"
 import type { startSourceSearch as StartSourceSearch } from "../ipc/source-search-gateway"
 import libraryFixture from "../../../../../../contracts/ipc/v1/fixtures/library/list.normal.json"
+import { AppShell } from "@/app/layouts/AppShell"
 import { SearchPage } from "./SearchPage"
 
 const mocks = vi.hoisted(() => ({
@@ -606,4 +607,73 @@ it("distinguishes no playable video sources from an unsuccessful title search an
   await act(async () => { fireEvent.click(screen.getByRole("button", {name:"启用未设置的内置影视源"})) })
   expect(mocks.startSourceSearch).toHaveBeenCalledTimes(2)
   expect(screen.queryByText(/没有已启用且已配置的影视播放来源/)).toBeNull()
+})
+
+
+function ShortcutHistory() {
+  const navigate = useNavigate()
+  return <><LocationProbe /><button onClick={() => navigate(-1)}>测试后退</button></>
+}
+
+async function renderShortcutShell(entries: string[]) {
+  await act(async () => {
+    render(<MemoryRouter initialEntries={entries}>
+      <ShortcutHistory />
+      <Routes><Route element={<AppShell />}>
+        <Route path="/search" element={<SearchPage />} />
+        <Route path="*" element={<button>其他页面</button>} />
+      </Route></Routes>
+    </MemoryRouter>)
+  })
+}
+
+const searchEntry = "/search?q=Sample&category=book&sort=year"
+
+it("D14: Ctrl+K reselects the draft without changing URL, history, filters or search requests", async () => {
+  await renderShortcutShell(["/library", searchEntry])
+  const input = screen.getByRole<HTMLInputElement>("textbox")
+  fireEvent.change(input, { target: { value: "未提交草稿" } })
+  const localCalls = mocks.searchLocalLibrary.mock.calls.length
+  const sourceCalls = mocks.startSourceSearch.mock.calls.length
+  fireEvent.keyDown(window, { key: "k", ctrlKey: true })
+  expect(screen.getByTestId("location").textContent).toBe(searchEntry)
+  expect(document.activeElement).toBe(input)
+  expect(input.value).toBe("未提交草稿")
+  expect([input.selectionStart, input.selectionEnd]).toEqual([0, input.value.length])
+  expect(mocks.searchLocalLibrary).toHaveBeenCalledTimes(localCalls)
+  expect(mocks.startSourceSearch).toHaveBeenCalledTimes(sourceCalls)
+  fireEvent.click(screen.getByText("测试后退"))
+  expect(screen.getByTestId("location").textContent).toBe("/library")
+})
+
+it.each(["/", "/library"])("D14: Cmd+K from %s navigates once and focuses the mounted input", async (entry) => {
+  await renderShortcutShell([entry])
+  await act(async () => { fireEvent.keyDown(window, { key: "k", metaKey: true }) })
+  expect(screen.getByTestId("location").textContent).toBe("/search")
+  expect(document.activeElement).toBe(screen.getByRole("textbox"))
+  fireEvent.click(screen.getByText("测试后退"))
+  expect(screen.getByTestId("location").textContent).toBe(entry)
+})
+
+it.each(["/settings/appearance", "/dev/ai-workbench-preview"])("D14: %s retains its own shortcut", async (entry) => {
+  await renderShortcutShell([entry])
+  fireEvent.keyDown(window, { key: "k", ctrlKey: true })
+  expect(screen.getByTestId("location").textContent).toBe(entry)
+})
+
+it("D14: does not take Ctrl+K away from IME, modals or a local handler", async () => {
+  await renderShortcutShell(["/library"])
+  fireEvent.keyDown(window, { key: "k", ctrlKey: true, isComposing: true })
+  expect(screen.getByTestId("location").textContent).toBe("/library")
+  const button = screen.getByText("其他页面")
+  button.addEventListener("keydown", (event) => event.preventDefault(), { once: true })
+  fireEvent.keyDown(button, { key: "k", ctrlKey: true })
+  expect(screen.getByTestId("location").textContent).toBe("/library")
+  const dialog = document.createElement("dialog")
+  dialog.open = true
+  document.body.append(dialog)
+  try {
+    fireEvent.keyDown(dialog, { key: "k", ctrlKey: true })
+    expect(screen.getByTestId("location").textContent).toBe("/library")
+  } finally { dialog.remove() }
 })
