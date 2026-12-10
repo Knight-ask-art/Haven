@@ -243,7 +243,9 @@ export function DownloadsPage() {
         markOfflineResourceDeleted(eventStateRef.current, taskId)
         listRequestRef.current += 1
         setTasks((current) => {
-          const next = current.map((task) => task.taskId === taskId ? { ...task, offlineResourceId: null } : task)
+          const next = current.map((task) => task.taskId === taskId
+            ? { ...task, offlineResourceId: null, offlineFileState: undefined }
+            : task)
           tasksRef.current = next
           return next
         })
