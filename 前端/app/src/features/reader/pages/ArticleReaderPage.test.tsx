@@ -99,12 +99,57 @@ describe("article highlight interactions", () => {
     const remove = screen.getByRole("button", { name: "删除划线：关键字" })
     remove.focus()
     expect(document.activeElement).toBe(remove)
-    fireEvent.click(remove)
+    // jsdom does not hit-test pointers. Dispatch both clicks to the same DOM
+    // target as a double-click, then verify the real confirmation is separate.
+    fireEvent.click(remove, { detail: 1 })
+    fireEvent.click(remove, { detail: 2 })
+    fireEvent.doubleClick(remove)
     expect(ipc.remove).not.toHaveBeenCalled()
-    fireEvent.click(screen.getByRole("button", { name: "保留划线" }))
+    const keep = screen.getByRole("button", { name: "保留划线" })
+    const confirm = screen.getByRole("button", { name: "确认删除划线：关键字" })
+    expect(confirm).not.toBe(remove)
+    expect((remove as HTMLButtonElement).disabled).toBe(true)
+    expect(document.activeElement).toBe(keep)
+    fireEvent.click(keep)
     expect(ipc.remove).not.toHaveBeenCalled()
-    fireEvent.click(screen.getByRole("button", { name: "删除划线：关键字" }))
-    fireEvent.click(screen.getByRole("button", { name: "确认删除划线：关键字" }))
+    expect(document.activeElement).toBe(remove)
+    expect(screen.queryByRole("button", { name: "确认删除划线：关键字" })).toBeNull()
+
+    // Approximate the browser's native Enter-to-click behavior: only fire a
+    // synthesized click if the focused button's keydown was not canceled.
+    function pressEnter(repeat: boolean) {
+      const focused = document.activeElement as HTMLButtonElement
+      if (fireEvent.keyDown(focused, { key: "Enter", repeat })) {
+        fireEvent.click(focused, { detail: 0 })
+      }
+    }
+    pressEnter(false)
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "保留划线" }))
+    pressEnter(true)
+    pressEnter(true)
+    expect(ipc.remove).not.toHaveBeenCalled()
+    expect(view.container.querySelector(selector)).not.toBeNull()
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" })
+    expect(screen.queryByRole("button", { name: "确认删除划线：关键字" })).toBeNull()
+    expect(document.activeElement).toBe(remove)
+    pressEnter(true)
+    expect(screen.queryByRole("button", { name: "确认删除划线：关键字" })).toBeNull()
+
+    pressEnter(false)
+    fireEvent.click(screen.getByRole("button", { name: "关闭目录" }))
+    fireEvent.click(screen.getByRole("button", { name: "打开文章目录" }))
+    fireEvent.click(screen.getByRole("button", { name: "已有划线（1）" }))
+    expect(screen.queryByRole("button", { name: "确认删除划线：关键字" })).toBeNull()
+    expect(ipc.remove).not.toHaveBeenCalled()
+
+    screen.getByRole("button", { name: "删除划线：关键字" }).focus()
+    pressEnter(false)
+    const explicitConfirm = screen.getByRole("button", { name: "确认删除划线：关键字" })
+    fireEvent.click(explicitConfirm, { detail: 2 })
+    explicitConfirm.focus()
+    pressEnter(true)
+    expect(ipc.remove).not.toHaveBeenCalled()
+    pressEnter(false)
     expect(ipc.remove).toHaveBeenCalledExactlyOnceWith("mark-id")
     await waitFor(() => expect(view.container.querySelector(selector)).toBeNull())
     expect(screen.getByText("这行包括需要保存的关键字。")).toBeTruthy()

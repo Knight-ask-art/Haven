@@ -210,6 +210,10 @@ function ArticleReaderUnavailable() {
   )
 }
 
+function preventRepeatedHighlightActivation(event: KeyboardEvent<HTMLButtonElement>) {
+  if (event.repeat && (event.key === "Enter" || event.key === " ")) event.preventDefault()
+}
+
 function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleReaderMode }) {
   const navigate = useNavigate()
   const backFromContent = useContentBack()
@@ -298,6 +302,8 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
       : []
   ))
   const articleRef = useRef<HTMLElement>(null)
+  const highlightDeleteTriggerRef = useRef<HTMLButtonElement | null>(null)
+  const keepHighlightButtonRef = useRef<HTMLButtonElement>(null)
   const aiScrollRef = useRef<HTMLDivElement>(null)
   const aiTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const progressControllerRef = useRef<ArticleProgressController | null>(null)
@@ -796,6 +802,16 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
     }
   }, [outlineOpen])
 
+  useLayoutEffect(() => {
+    if (confirmHighlightId !== null) {
+      keepHighlightButtonRef.current?.focus()
+    } else {
+      const trigger = highlightDeleteTriggerRef.current
+      highlightDeleteTriggerRef.current = null
+      if (trigger?.isConnected) trigger.focus()
+    }
+  }, [confirmHighlightId])
+
   useEffect(() => {
     if (aiScrollRef.current) aiScrollRef.current.scrollTop = aiScrollRef.current.scrollHeight  }, [aiMessages, aiTyping])
 
@@ -1288,19 +1304,43 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
                           aria-label={`定位划线：${highlight.text}`} className="block w-full truncate text-left underline">
                           {highlight.text}
                         </button>
-                        <div className="mt-2 flex flex-wrap gap-x-3 gap-y-1">
-                          <button type="button" aria-label={`${confirming ? "确认删除划线" : "删除划线"}：${highlight.text}`}
-                            onClick={() => {
-                              if (!confirming) { setConfirmHighlightId(id); return }
-                              setConfirmHighlightId(null)
-                              removeHighlight(highlight)
-                            }} className="text-destructive underline">
-                            {confirming ? "确认删除" : "删除划线"}
+                        <div className="mt-2 grid grid-cols-2 gap-3">
+                          <button type="button" aria-label={`删除划线：${highlight.text}`} disabled={confirming}
+                            onKeyDown={preventRepeatedHighlightActivation}
+                            onClick={(event) => {
+                              if (event.detail > 1) return
+                              highlightDeleteTriggerRef.current = event.currentTarget
+                              setConfirmHighlightId(id)
+                            }} className="min-w-0 justify-self-start text-destructive underline disabled:opacity-50">
+                            删除划线
                           </button>
-                          {confirming && <button type="button" onClick={() => setConfirmHighlightId(null)} className="underline">
-                            保留划线
-                          </button>}
                         </div>
+                        {confirming && (
+                          <div role="group" aria-label="删除划线确认" className="mt-2 border-t border-current/10 pt-2"
+                            onKeyDown={(event) => {
+                              if (event.key !== "Escape") return
+                              event.preventDefault()
+                              event.stopPropagation()
+                              setConfirmHighlightId(null)
+                            }}>
+                            <p>确定删除这条划线？</p>
+                            <div className="mt-2 grid grid-cols-2 gap-3">
+                              <button ref={keepHighlightButtonRef} type="button" onKeyDown={preventRepeatedHighlightActivation}
+                                onClick={() => setConfirmHighlightId(null)} className="min-w-0 justify-self-start underline">
+                                保留划线
+                              </button>
+                              <button type="button" aria-label={`确认删除划线：${highlight.text}`} onKeyDown={preventRepeatedHighlightActivation}
+                                onClick={(event) => {
+                                  if (event.detail > 1) return
+                                  highlightDeleteTriggerRef.current = null
+                                  setConfirmHighlightId(null)
+                                  removeHighlight(highlight)
+                                }} className="min-w-0 justify-self-end text-destructive underline">
+                                确认删除
+                              </button>
+                            </div>
+                          </div>
+                        )}
                       </li>
                     })}
                   </ul>
