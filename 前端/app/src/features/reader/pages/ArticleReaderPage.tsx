@@ -1,7 +1,7 @@
 import { useContentBack } from "@/features/session/lib/useContentBack"
 import { reportFirstContentRendered } from "@/features/onboarding/content-opened"
 import { useMarkerNavigation } from "@/features/markers/lib/use-marker-navigation"
-import { createElement, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
+import { createElement, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import type { CSSProperties, KeyboardEvent, ReactNode } from "react"
 import { useNavigate, useParams } from "react-router"
 import {
@@ -87,6 +87,20 @@ interface ArticleHighlight {
   markerId?: string
   textAnchor?: TextAnchorDto | null
 }
+
+type HighlightSelection = {
+  document: ArticleDocument
+  block: HTMLElement
+  blockId: string
+  text: string
+  anchor: TextAnchorDto
+  startNode: Node
+  startOffset: number
+  endNode: Node
+  endOffset: number
+}
+
+type HighlightTabRange = { snapshot: HighlightSelection; anchorNode: Node; anchorOffset: number; focusNode: Node; focusOffset: number }
 
 type ArticleContentState =
   | { status: "idle" }
@@ -281,9 +295,9 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
   const [progress, setProgress] = useState(0)
   const [chromeDimmed, setChromeDimmed] = useState(false)
   const [selectedText, setSelectedText] = useState("")
-  type HighlightSelection = { blockId: string; text: string; anchor: TextAnchorDto }
   const [highlightSelection, setHighlightSelection] = useState<HighlightSelection | null>(null)
   const highlightSelectionRef = useRef<HighlightSelection | null>(null)
+  const highlightTabRangeRef = useRef<HighlightTabRange | null>(null)
   const selectionToolbarRef = useRef<HTMLDivElement>(null)
   const [selectionPosition, setSelectionPosition] = useState<{ x: number; y: number } | null>(null)
   const [selectionError, setSelectionError] = useState<string | null>(null)
@@ -875,7 +889,8 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
     const startBlock = closestArticleBlock(range.startContainer)
     const endBlock = closestArticleBlock(range.endContainer)
     const blockId = startBlock?.dataset.articleBlockId
-    if (!startBlock || startBlock !== endBlock || !blockId) {
+    if (!articleDocument || !startBlock || !articleRef.current?.contains(startBlock)
+      || startBlock !== endBlock || !blockId) {
       const rect = range.getBoundingClientRect()
       setSelectedText(text)
       setSelectionPosition({ x: Math.min(window.innerWidth - 120, Math.max(120, rect.left + rect.width / 2)), y: Math.max(84, rect.top - 12) })
@@ -904,7 +919,8 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
       return
     }
     const rect = range.getBoundingClientRect()
-    const snapshot = { blockId, text, anchor: textAnchor }
+    const snapshot = { document: articleDocument, block: startBlock, blockId, text, anchor: textAnchor,
+      startNode: range.startContainer, startOffset: range.startOffset, endNode: range.endContainer, endOffset: range.endOffset }
     highlightSelectionRef.current = snapshot
     setHighlightSelection(snapshot)
     setSelectedText(text)
@@ -915,9 +931,64 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
     })
   }
 
+  const matchingNativeSelection = useCallback((snapshot: HighlightSelection) => {
+    if (snapshot.document !== articleDocument || !articleRef.current?.contains(snapshot.block)
+      || snapshot.block.dataset.articleBlockId !== snapshot.blockId) return null
+    const selection = window.getSelection()
+    if (!selection || selection.isCollapsed || selection.rangeCount !== 1) return null
+    const range = selection.getRangeAt(0)
+    const text = selection.toString().trim()
+    return text === snapshot.text && text.length <= ARTICLE_TEXT_ANCHOR_MAX_EXACT
+      && range.startContainer === snapshot.startNode && range.startOffset === snapshot.startOffset
+      && range.endContainer === snapshot.endNode && range.endOffset === snapshot.endOffset
+      && closestArticleBlock(range.startContainer) === snapshot.block
+      && closestArticleBlock(range.endContainer) === snapshot.block ? selection : null
+  }, [articleDocument])
+
+  useEffect(() => {
+    if (!highlightSelection) return
+    let expiry: number | undefined
+    const rememberTabRange = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== "Tab" || event.altKey || event.ctrlKey || event.metaKey
+        || event.defaultPrevented || event.isComposing || event.keyCode === 229) return
+      highlightTabRangeRef.current = null
+      const selection = highlightSelectionRef.current === highlightSelection ? matchingNativeSelection(highlightSelection) : null
+      if (!selection?.anchorNode || !selection.focusNode) return
+      highlightTabRangeRef.current = { snapshot: highlightSelection, anchorNode: selection.anchorNode,
+        anchorOffset: selection.anchorOffset, focusNode: selection.focusNode, focusOffset: selection.focusOffset }
+      if (expiry !== undefined) window.clearTimeout(expiry)
+      // The proof is only for this Tab's synchronous focus transfer.
+      expiry = window.setTimeout(() => { highlightTabRangeRef.current = null }, 0)
+    }
+    window.addEventListener("keydown", rememberTabRange)
+    return () => {
+      window.removeEventListener("keydown", rememberTabRange)
+      if (expiry !== undefined) window.clearTimeout(expiry)
+      highlightTabRangeRef.current = null
+    }
+  }, [highlightSelection, matchingNativeSelection])
+
+  const restoreTabRange = (button: HTMLButtonElement) => {
+    const ticket = highlightTabRangeRef.current
+    highlightTabRangeRef.current = null
+    const article = articleRef.current
+    const selection = window.getSelection()
+    if (!ticket || ticket.snapshot !== highlightSelectionRef.current || ticket.snapshot.document !== articleDocument
+      || document.activeElement !== button || !article?.isConnected || !selection?.isCollapsed
+      || (selection.anchorNode && !button.contains(selection.anchorNode))
+      || !article.contains(ticket.anchorNode) || !article.contains(ticket.focusNode)) return
+    selection.setBaseAndExtent(ticket.anchorNode, ticket.anchorOffset, ticket.focusNode, ticket.focusOffset)
+  }
+
   const addHighlight = () => {
     const snapshot = highlightSelection
     if (isHighlightPending || !snapshot || snapshot !== highlightSelectionRef.current || (tauriRuntime && !markersLoaded)) return
+    if (!matchingNativeSelection(snapshot)) {
+      // Native keyboard selection can move without an article mouseup. Repaint
+      // the controls for the current range, but require a new explicit action.
+      handleSelection()
+      return
+    }
     const { blockId, text, anchor: textAnchor } = snapshot
     if (tauriRuntime && mediaItemId) {
       const locator = articleMarkerLocator(blockId, Math.max(0, Math.min(1, progress / 100)), textAnchor)
@@ -1445,7 +1516,9 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
 
       {selectionPosition && (
         <div ref={selectionToolbarRef} style={{ left: selectionPosition.x, top: selectionPosition.y }} className="fixed z-[70] flex -translate-x-1/2 -translate-y-full items-center gap-1 rounded-full border border-white/15 bg-[#1c1c1e]/95 px-[8px] py-1.5 text-xs font-semibold text-white shadow-2xl backdrop-blur-xl">
-          <button type="button" onClick={addHighlight} disabled={isHighlightPending || !highlightSelection || (tauriRuntime && !markersLoaded)} className="flex items-center gap-1 rounded-full px-[10px] py-1.5 hover:bg-white/15 disabled:cursor-not-allowed disabled:opacity-45"><Highlighter className="h-3.5 w-3.5 text-amber-300" />{isHighlightPending ? "保存中" : tauriRuntime && !markersLoaded ? "加载划线中" : "划线"}</button>
+          <button type="button" onMouseDown={(event) => { if (event.button === 0) event.preventDefault() }}
+            onFocus={(event) => restoreTabRange(event.currentTarget)}
+            onClick={addHighlight} disabled={isHighlightPending || !highlightSelection || (tauriRuntime && !markersLoaded)} className="flex items-center gap-1 rounded-full px-[10px] py-1.5 hover:bg-white/15 disabled:cursor-not-allowed disabled:opacity-45"><Highlighter className="h-3.5 w-3.5 text-amber-300" />{isHighlightPending ? "保存中" : tauriRuntime && !markersLoaded ? "加载划线中" : "划线"}</button>
           {demoRuntime && <button type="button" onClick={askAboutSelection} className="flex items-center gap-1 rounded-full px-[10px] py-1.5 text-amber-200 hover:bg-white/15"><Sparkles className="h-3.5 w-3.5" />问 AI</button>}
         </div>
       )}
@@ -1458,7 +1531,9 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
             {anchorError && <p>{anchorError}</p>}
           </div>
           {markerError?.includes("重试") && (markerRetryKind !== "highlight" || highlightSelection) && (
-            <button type="button" onClick={() => {
+            <button type="button" onMouseDown={(event) => { if (markerRetryKind === "highlight" && event.button === 0) event.preventDefault() }}
+              onFocus={(event) => { if (markerRetryKind === "highlight") restoreTabRange(event.currentTarget) }}
+              onClick={() => {
               if (markerRetryKind === "highlight") addHighlight()
               else if (markerRetryKind === "migration") {
                 migrationFailedRef.current.clear()

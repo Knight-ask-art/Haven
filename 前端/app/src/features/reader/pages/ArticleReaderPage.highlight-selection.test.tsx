@@ -128,6 +128,39 @@ describe("C14 article highlight selection limits", () => {
     expect(window.getSelection()?.focusOffset).toBe(0)
   })
 
+  it("revalidates the native range when a keyboard selection changed without article mouseup", async () => {
+    await visit()
+    select(short)
+    const previouslyOffered = draw()
+    const node = screen.getByText(long).firstChild as Text
+    fireEvent.keyDown(screen.getByRole("article"), { key: "ArrowRight", shiftKey: true })
+    window.getSelection()?.setBaseAndExtent(node, node.length, node, 0)
+    expect(currentNative()).toBe(long)
+    await click(previouslyOffered)
+    expect(ipc.markerCreate.mock.calls.map(([request]) => request.excerpt)).toEqual([])
+    expect(queryDraw()).toBeNull()
+    expect(screen.getByText(warning)).toBeTruthy()
+    expect(currentNative()).toBe(long)
+    expect(window.getSelection()?.anchorOffset).toBe(long.length)
+  })
+
+  it("does not authorize different valid range endpoints until the newly offered toolbar is activated", async () => {
+    await visit()
+    select(short)
+    const previous = draw()
+    const node = screen.getByText(short).firstChild as Text
+    window.getSelection()?.setBaseAndExtent(node, 0, node, 4)
+    Object.defineProperty(window.getSelection()!.getRangeAt(0), "getBoundingClientRect", {
+      value: () => new DOMRect(100, 140, 120, 20),
+    })
+    await click(previous)
+    expect(ipc.markerCreate).not.toHaveBeenCalled()
+    await click(draw())
+    expect(ipc.markerCreate).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      excerpt: short.slice(0, 4),
+    }))
+  })
+
   it("tells an over-limit selection from location failure and accepts a shortened 240-unit selection", async () => {
     await visit()
     const outside = screen.getByRole("button", { name: "页面外保留焦点" })
@@ -163,6 +196,37 @@ describe("C14 article highlight selection limits", () => {
     expect(currentNative()).toBe(short.slice(0, 4))
     expect(queryDraw()).toBeNull()
     expect(ipc.markerCreate).not.toHaveBeenCalled()
+  })
+
+  it("preserves current-range keyboard selection across legitimate Tab focus and retry", async () => {
+    ipc.markerCreate.mockRejectedValueOnce(failure)
+    await visit()
+    select(short)
+    const valid = draw()
+    // Model the default focus step of Tab, which JSDOM does not implement.
+    act(() => { fireEvent.keyDown(window, { key: "Tab" }); valid.focus() })
+    expect(document.activeElement).toBe(valid)
+    expect(currentNative()).toBe(short)
+    await click(valid)
+    const retry = screen.getByRole("button", { name: "重试" })
+    act(() => { fireEvent.keyDown(valid, { key: "Tab" }); retry.focus() })
+    expect(document.activeElement).toBe(retry)
+    expect(currentNative()).toBe(short)
+    await click(retry)
+    expect(ipc.markerCreate.mock.calls.map(([request]) => request.excerpt)).toEqual([short, short])
+  })
+
+  it("does not resurrect an unverified old range when Tab collapses a changed native selection", async () => {
+    await visit()
+    select(short)
+    const previouslyOffered = draw()
+    const node = screen.getByText(long).firstChild as Text
+    window.getSelection()?.setBaseAndExtent(node, 0, node, node.length)
+    act(() => { fireEvent.keyDown(window, { key: "Tab" }); previouslyOffered.focus() })
+    expect(currentNative()).not.toBe(short)
+    await click(previouslyOffered)
+    expect(ipc.markerCreate).not.toHaveBeenCalled()
+    expect(queryDraw()).toBeNull()
   })
 
   it("still blocks a selection crossing paragraphs rather than showing the length warning", async () => {
