@@ -20,6 +20,7 @@ import { recordHistory } from "@/lib/havenState"
 import { getHavenClientMode, type HavenClientMode } from "@/lib/ipc/runtime"
 import { HavenError, toHavenError, type HavenError as HavenErrorType } from "@/lib/ipc/errors"
 import { useMediaSession } from "@/features/session/useMediaSession"
+import { StoredSourcePicker } from "@/features/session/components/StoredSourcePicker"
 import { fetchSessionResource } from "@/features/session/ipc/resource-fetch"
 import {
   canUseDemoArticleReaderTools,
@@ -220,7 +221,8 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
 
   // Session + 进度：Tauri 环境接真实 useMediaSession（engine=article）；
   // 浏览器演示环境保持既有静态演示内容。
-  const { state, retry, registerReleaseBarrier } = useMediaSession(mediaItemId, "article")
+  const [sourceChoice, setSourceChoice] = useState<{ mediaItemId: string; resourceId?: string } | null>(null)
+  const { state, retry, registerReleaseBarrier } = useMediaSession(mediaItemId, "article", sourceChoice?.mediaItemId === mediaItemId ? sourceChoice?.resourceId : undefined)
   const sessionView = selectReaderSessionView(state, mediaItemId)
   const sessionContentUri = sessionView.contentUri
   const { settings: readingSettings, status: readingSettingsStatus } = useReadingSettings()
@@ -1117,12 +1119,20 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
           </div>
         </div>
         <div className="flex items-center gap-1">
-          <button type="button" onClick={() => setOutlineOpen((open) => !open)} disabled={!contentReady || Boolean(pdfSource)} aria-label="打开文章目录" className={cn("flex h-9 w-9 items-center justify-center rounded-full transition-colors hover:bg-black/[0.06] disabled:cursor-not-allowed disabled:opacity-35 dark:hover:bg-white/[0.08]", outlineOpen && "bg-primary/10 text-primary")}>
+          {tauriRuntime && state.status === "ready" && state.session.mediaItemId === mediaItemId && <StoredSourcePicker session={state.session} editions beforeSwitch={async () => {
+            const controller = progressControllerRef.current ?? pdfProgressControllerRef.current
+            if (!controller) throw new Error("阅读进度尚未就绪")
+            await controller.flushStrict()
+          }} onSelect={(target, resourceId, engine) => {
+            setSourceChoice({ mediaItemId: target, resourceId })
+            if (target !== mediaItemId) navigate(`/${engine === "reader" ? "reader" : "article"}/${target}`)
+          }} />}
+          {!pdfSource && <button type="button" onClick={() => setOutlineOpen((open) => !open)} disabled={!contentReady} aria-label="打开文章目录" className={cn("flex h-9 w-9 items-center justify-center rounded-full transition-colors hover:bg-black/[0.06] disabled:cursor-not-allowed disabled:opacity-35 dark:hover:bg-white/[0.08]", outlineOpen && "bg-primary/10 text-primary")}>
             <ListTree className="h-[17px] w-[17px]" />
-          </button>
-          <button type="button" onClick={() => setSettingsOpen((open) => !open)} aria-label="打开阅读排版设置" className={cn("flex h-9 w-9 items-center justify-center rounded-full text-sm font-bold transition-colors hover:bg-black/[0.06] dark:hover:bg-white/[0.08]", settingsOpen && "bg-primary/10 text-primary")}>
+          </button>}
+          {!pdfSource && <button type="button" onClick={() => setSettingsOpen((open) => !open)} aria-label="打开阅读排版设置" className={cn("flex h-9 w-9 items-center justify-center rounded-full text-sm font-bold transition-colors hover:bg-black/[0.06] dark:hover:bg-white/[0.08]", settingsOpen && "bg-primary/10 text-primary")}>
             aA
-          </button>
+          </button>}
           {demoRuntime && (
             <button type="button" onClick={() => setAiOpen((open) => !open)} aria-label="打开 AI 助读" className={cn("flex h-9 w-9 items-center justify-center rounded-full transition-colors hover:bg-black/[0.06] dark:hover:bg-white/[0.08]", aiOpen && "bg-primary/10 text-primary")}>
               <Sparkles className="h-[17px] w-[17px]" />
@@ -1172,7 +1182,7 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
             )}
           </div>
         )}
-        {contentReady && pdfSource && state.status === "ready" && <PdfReader key={`${state.session.sessionId}:${initialPosition?.key ?? ""}`} source={pdfSource} restoreLocator={(pageCount) => (
+        {contentReady && pdfSource && state.status === "ready" && <PdfReader mediaItemId={state.session.mediaItemId} key={`${state.session.sessionId}:${initialPosition?.key ?? ""}`} source={pdfSource} restoreLocator={(pageCount) => (
           restorePdfProgress(pageCount, state.session, restoredPdfProgressRef, initialPosition)
         )} onLocatorChange={(locator) => {
           const progression = locator.pageCount <= 1 ? 0 : locator.pageIndex / (locator.pageCount - 1)
@@ -1241,7 +1251,7 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
         )}
       </main>
 
-      {outlineOpen && contentReady && (
+      {outlineOpen && contentReady && !pdfSource && (
         <div className="fixed inset-0 z-[60]" onClick={() => setOutlineOpen(false)}>
           <aside onClick={(event) => event.stopPropagation()} className={cn("absolute left-[16px] top-[80px] w-[min(340px,calc(100vw-2rem))] rounded-2xl border p-5 shadow-2xl backdrop-blur-2xl", isDark ? "border-white/10 bg-[#17181b]/95" : "border-black/[0.08] bg-white/95")}>
             <div className="flex items-start justify-between gap-[16px] border-b border-current/10 pb-[16px]">
@@ -1263,7 +1273,7 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
         </div>
       )}
 
-      {settingsOpen && (
+      {settingsOpen && !pdfSource && (
         <div className="fixed right-[16px] top-[80px] z-[65] w-[min(330px,calc(100vw-2rem))] rounded-2xl border border-black/[0.08] bg-white/95 p-5 text-[#1d1d1f] shadow-2xl backdrop-blur-2xl dark:border-white/10 dark:bg-[#17181b]/95 dark:text-white">
           <div className="flex items-center justify-between border-b border-current/10 pb-[16px]"><div><p className="text-[10px] font-semibold uppercase tracking-[0.2em] text-primary">Reading Settings</p><h2 className="mt-1 text-base font-semibold">阅读排版</h2></div><button type="button" onClick={() => setSettingsOpen(false)} aria-label="关闭排版设置" className="rounded-full p-1.5 opacity-55 hover:bg-black/[0.06] hover:opacity-100 dark:hover:bg-white/[0.08]"><X className="h-[16px] w-[16px]" /></button></div>
           <div className="mt-5 space-y-5 text-sm">

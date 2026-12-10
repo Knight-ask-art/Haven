@@ -11,6 +11,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 import {
   createCloudStorageIpc,
   guardCloudAccount,
+  guardCloudOAuthClientState,
   guardCloudBrowseEntry,
   guardCloudBrowsePage,
   guardCloudConnectAttempt,
@@ -31,6 +32,31 @@ const RESOURCE_ID = "44444444-4444-4444-8444-444444444444"
 const OBJECT_ID = "55555555-5555-4555-8555-555555555555"
 const HANDLE = "66666666-6666-4666-8666-666666666666"
 const ATTEMPT_ID = "77777777-7777-4777-8777-777777777777"
+
+const oauthClientState = {
+  configured: true, source: "imported", clientId: "123-example.apps.googleusercontent.com",
+  changeAllowed: true, blockedReason: null, errorCode: null,
+}
+
+describe("OAuth 客户端配置公开边界", () => {
+  it("仅通过两个无参命令读取状态和打开原生导入", async () => {
+    const transport = vi.fn().mockResolvedValue(oauthClientState)
+    const client = createCloudStorageIpc(transport)
+    expect(await client.cloudOAuthClientState()).toEqual(oauthClientState)
+    expect(await client.cloudOAuthClientImport()).toEqual(oauthClientState)
+    expect(transport.mock.calls).toEqual([["cloud_oauth_client_state", undefined], ["cloud_oauth_client_import", undefined]])
+  })
+
+  it("拒绝密钥、文件路径、原始 JSON 和非法配置状态", () => {
+    expect(guardCloudOAuthClientState(oauthClientState)).toBe(true)
+    for (const extra of ["clientSecret", "path", "json", "accessToken"]) {
+      expect(guardCloudOAuthClientState({ ...oauthClientState, [extra]: "forbidden" })).toBe(false)
+    }
+    expect(guardCloudOAuthClientState({ ...oauthClientState, source: "none" })).toBe(false)
+    expect(guardCloudOAuthClientState({ ...oauthClientState, clientId: "https://example.com" })).toBe(false)
+    expect(guardCloudOAuthClientState({ ...oauthClientState, errorCode: "CLOUD_OAUTH_CONFIG_INVALID" })).toBe(false)
+  })
+})
 
 function account(overrides: Record<string, unknown> = {}) {
   return { id: ACCOUNT_ID, displayName: "我的云盘", connected: true, generation: 3, ...overrides }

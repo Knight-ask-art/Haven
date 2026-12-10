@@ -8,6 +8,7 @@ export interface SearchHistoryProps {
   onClear?: () => void
   onRemoveItem?: (item: string) => void
   onItemClick?: (item: string) => void
+  busy?: boolean
 }
 
 export function SearchHistory({ 
@@ -15,7 +16,8 @@ export function SearchHistory({
   history = [], 
   onClear, 
   onRemoveItem, 
-  onItemClick 
+  onItemClick,
+  busy = false,
 }: SearchHistoryProps) {
   return (
     <section className={cn("flex flex-col gap-[16px] w-full", className)}>
@@ -24,11 +26,12 @@ export function SearchHistory({
         {history.length > 0 && (
           <button 
             onClick={onClear}
+            disabled={busy}
             title="清空全部历史"
             className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-muted-foreground hover:text-destructive hover:bg-destructive/10 rounded-full transition-colors outline-none focus-visible:ring-2 focus-visible:ring-primary cursor-pointer"
           >
             <Trash2 className="w-3.5 h-3.5" />
-            <span>清空全部</span>
+            <span>{busy ? "正在删除…" : "清空全部"}</span>
           </button>
         )}
       </div>
@@ -59,6 +62,8 @@ export function SearchHistory({
                   onRemoveItem?.(item)
                 }}
                 title={`删除 "${item}"`}
+                disabled={busy}
+                aria-label={`删除搜索历史：${item}`}
                 className="p-0.5 rounded-full text-muted-foreground/60 hover:text-destructive hover:bg-black/5 dark:hover:bg-white/10 transition-colors cursor-pointer"
               >
                 <X className="w-3.5 h-3.5" />

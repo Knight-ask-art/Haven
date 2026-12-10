@@ -8,8 +8,10 @@ import { ChevronDown, ChevronRight, Download, Globe, Loader2, SearchX } from "lu
 
 import { ArtworkImage } from "@/components/ui/haven/ArtworkImage"
 import { defaultCoverCategoryForMediaType } from "@/lib/default-cover"
-import type { QueryCategory, WorkCardDto } from "@/lib/ipc/generated/wire"
+import { mediaTypeLabel } from "@/features/media/lib/periodical-presentation"
+import type { QueryCategory } from "@/lib/ipc/generated/wire"
 import { toHavenError } from "@/lib/ipc/errors"
+import { useNotice } from "@/app/notice-center/notice-context"
 import {
   cancelSourceSearch,
   importSourceWork,
@@ -21,24 +23,29 @@ import {
   warningLineText,
   type SourceWarning,
 } from "../lib/source-warnings"
+import { canImportCandidate, groupSourceResults, type SearchCandidate as Candidate } from "../lib/source-results"
+import { useSourceAssessments, type CandidateEvidence } from "../lib/useSourceAssessments"
+
+function evidenceLabel(evidence?: CandidateEvidence): string {
+  if (!evidence) return "内容未检查"
+  if (evidence.status === "checking") return "正在检查内容…"
+  if (evidence.status === "error") return evidence.message
+  return ({ detail_ready: "详情可获取 · 正文未检查", catalog_ready: "目录可获取 · 正文未检查", sample_fetched: "内容样本已获取", unavailable: "本次内容检查未通过", unsupported: "暂不支持内容预检" })[evidence.value.stage]
+}
+
+function evidencePriority(evidence?: CandidateEvidence): number {
+  if (evidence?.status !== "checked") return 2
+  return ({ sample_fetched: 0, catalog_ready: 1, detail_ready: 1, unsupported: 3, unavailable: 4 })[evidence.value.stage]
+}
+
+function evidenceShort(evidence?: CandidateEvidence): string {
+  if (evidence?.status === "checking") return "检查中"
+  if (evidence?.status !== "checked") return "未检查"
+  return ({ sample_fetched: "已取样", catalog_ready: "有目录", detail_ready: "有详情", unsupported: "未预检", unavailable: "未通过" })[evidence.value.stage]
+}
 
 /** 与 gateway 的 SOURCE_SEARCH_BUSY_CODE 同名：仅用于选择用户文案，不展示内部状态名。 */
 const SOURCE_SEARCH_BUSY = "SOURCE_SEARCH_BUSY"
-
-interface Candidate {
-  index: number
-  work: WorkCardDto
-  sourceId: string | null
-}
-
-function canImportCandidate(workId: string): boolean {
-  // CMS10、Gutenberg OPDS 以及四个固定正文来源具备完整的受控导入链路。
-  // 自定义 OPDS 目前只有真实搜索能力，后端也会拒绝正文导入，因此不能
-  // 在这里显示一个点击后必然失败的“导入媒体库”按钮。
-  return workId.startsWith("cms10-candidate-")
-    || workId.startsWith("opds-candidate-opds_gutenberg")
-    || workId.startsWith("content-candidate-")
-}
 
 type SectionStatus = "idle" | "searching" | "done" | "failed"
 
@@ -54,22 +61,37 @@ export function SourceCandidates({
   retryRevision?: number
 }) {
   const navigate = useNavigate()
+  const { push } = useNotice()
   const sourceCategory: QueryCategory | undefined =
     category === "all" ? undefined : category
   const [candidates, setCandidates] = useState<Candidate[]>([])
+  const [showMetadata, setShowMetadata] = useState(false)
+  const [showOtherMatches, setShowOtherMatches] = useState(false)
+  const [selectedSources, setSelectedSources] = useState<Record<string, number>>({})
   const [status, setStatus] = useState<SectionStatus>("idle")
+  const [stopped, setStopped] = useState(false)
+  const [stopping, setStopping] = useState(false)
+  const [stopError, setStopError] = useState<string | null>(null)
   const [errorCode, setErrorCode] = useState<string | null>(null)
+  const [errorMessage, setErrorMessage] = useState<string | null>(null)
   const [warnings, setWarnings] = useState<SourceWarning[]>([])
   const [warningsOpen, setWarningsOpen] = useState(false)
   const [importingIndex, setImportingIndex] = useState<number | null>(null)
   const [importError, setImportError] = useState<string | null>(null)
+  const [importedWork, setImportedWork] = useState<string | null>(null)
+  const importPending = useRef<number | null>(null)
+  const importReceipts = useRef(new Map<string, { workId: string | null; succeeded: Set<number> }>())
+  const [importProgress, setImportProgress] = useState<{ completed: number; total: number; source: string } | null>(null)
+  const [retryGroups, setRetryGroups] = useState<string[]>([])
   // 重试版本号由本组件持有：父页面只下发"同关键词显式提交"的信号，
   // 是否真的重查由这里在终态决定。
   const [retryNonce, setRetryNonce] = useState(0)
   const operationIdRef = useRef<string | null>(null)
+  const [operationReady, setOperationReady] = useState(false)
   const searchEpochRef = useRef(0)
   const statusRef = useRef<SectionStatus>("idle")
   const observedRetryRevisionRef = useRef(retryRevision)
+  const assessments = useSourceAssessments(operationReady ? operationIdRef.current : null, operationReady && status !== "searching", candidates, query)
 
   useEffect(() => {
     statusRef.current = status
@@ -82,18 +104,25 @@ export function SourceCandidates({
   useEffect(() => {
     if (observedRetryRevisionRef.current === retryRevision) return
     observedRetryRevisionRef.current = retryRevision
-    if (statusRef.current === "searching") return
+    if (statusRef.current === "searching" || importPending.current === searchEpochRef.current) return
     setRetryNonce((current) => current + 1)
   }, [retryRevision])
 
   const retrySourceSearch = () => {
-    if (status === "searching") return
+    if (status === "searching" || importPending.current === searchEpochRef.current) return
     setRetryNonce((current) => current + 1)
   }
 
   useEffect(() => {
     searchEpochRef.current += 1
     setImportingIndex(null)
+    setImportProgress(null)
+    setRetryGroups([])
+    setStopped(false)
+    setStopping(false)
+    setStopError(null)
+    setOperationReady(false)
+    importReceipts.current.clear()
     if (!query) {
       operationIdRef.current = null
       setCandidates([])
@@ -107,10 +136,14 @@ export function SourceCandidates({
     let cancelWhenStartReturns = false
     operationIdRef.current = null
     setCandidates([])
+    setShowOtherMatches(false)
+    setSelectedSources({})
     setErrorCode(null)
+    setErrorMessage(null)
     setWarnings([])
     setWarningsOpen(false)
     setImportError(null)
+    setImportedWork(null)
     setStatus("searching")
 
     void startSourceSearch(query, (event) => {
@@ -124,13 +157,18 @@ export function SourceCandidates({
           break
         }
         case "completed":
+          setStopping(false)
           setStatus("done")
           break
         case "cancelled":
-          setStatus("idle")
+          setStopping(false)
+          setStopped(true)
+          setStatus("done")
           break
         case "failed":
+          setStopping(false)
           setErrorCode(event.data.code ?? "INTERNAL_ERROR")
+          setErrorMessage(event.data.message ?? "来源查询未完成，请重试。")
           setStatus("failed")
           break
         case "warning":
@@ -147,10 +185,13 @@ export function SourceCandidates({
           return
         }
         if (operationIdRef.current === null) operationIdRef.current = result.operationId
+        setOperationReady(true)
       })
       .catch((error: unknown) => {
         if (cancelled) return
-        setErrorCode(toHavenError(error).code)
+        const failure = toHavenError(error)
+        setErrorCode(failure.code)
+        setErrorMessage(failure.dto.userMessage)
         setStatus("failed")
       })
 
@@ -168,20 +209,67 @@ export function SourceCandidates({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [query, sourceCategory, retryNonce])
 
-  const importCandidate = async (candidate: Candidate) => {
+  const stopSearch = async () => {
     const operationId = operationIdRef.current
-    if (operationId === null || importingIndex !== null) return
     const epoch = searchEpochRef.current
+    if (!operationId || stopping || status !== "searching") return
+    setStopping(true)
+    setStopError(null)
+    try {
+      await cancelSourceSearch(operationId)
+      // Wait for the authoritative terminal event before enabling imports.
+    } catch (error) {
+      if (searchEpochRef.current === epoch && statusRef.current === "searching") {
+        setStopping(false)
+        setStopError(toHavenError(error).dto.userMessage)
+      }
+    }
+  }
+
+  const importCandidate = async (key: string, candidate: Candidate, alternatives: Candidate[]) => {
+    const operationId = operationIdRef.current
+    const epoch = searchEpochRef.current
+    if (operationId === null || statusRef.current === "searching" || importPending.current === epoch) return
+    importPending.current = epoch
     const isCurrent = () => searchEpochRef.current === epoch && operationIdRef.current === operationId
     setImportingIndex(candidate.index)
     setImportError(null)
+    setImportedWork(null)
     try {
-      const result = await importSourceWork({ operationId, index: candidate.index })
-      if (isCurrent()) navigate(`/work/${result.workId}`)
+      const receipt = importReceipts.current.get(key) ?? { workId: null, succeeded: new Set<number>() }
+      importReceipts.current.set(key, receipt)
+      const failures: string[] = []
+      const ordered = [candidate, ...alternatives.filter((item) => item.index !== candidate.index)]
+      for (const alternative of ordered) {
+        if (!isCurrent()) return
+        if (receipt.succeeded.has(alternative.index)) continue
+        setImportProgress({ completed: receipt.succeeded.size, total: alternatives.length,
+          source: alternative.sourceId ? sourceDisplayName(alternative.sourceId) : "来源候选" })
+        try {
+          const result = await importSourceWork({ operationId, index: alternative.index,
+            ...(receipt.workId ? { targetWorkId: receipt.workId } : {}) })
+          if (!isCurrent()) return
+          if (receipt.workId && result.workId !== receipt.workId) throw new Error("导入结果不属于当前作品")
+          receipt.workId = result.workId
+          receipt.succeeded.add(alternative.index)
+        } catch (error) {
+          failures.push(`${alternative.sourceId ? sourceDisplayName(alternative.sourceId) : "来源候选"}：${toHavenError(error).dto.userMessage}`)
+        }
+      }
+      if (!isCurrent()) return
+      if (failures.length > 0) {
+        setRetryGroups((groups) => groups.includes(key) ? groups : [...groups, key])
+        setImportedWork(receipt.workId)
+        setImportError(`已导入 ${receipt.succeeded.size}/${alternatives.length} 个来源。${failures.join("；")}。可仅重试失败来源。`)
+      } else if (receipt.workId) {
+        push({ kind: "success", title: "已加入媒体库", message: `${receipt.succeeded.size} 个来源已加入媒体库。` })
+        navigate(`/work/${receipt.workId}`)
+      }
     } catch (error) {
       if (isCurrent()) setImportError(toHavenError(error).dto.userMessage)
     } finally {
-      if (isCurrent()) setImportingIndex(null)
+      if (importPending.current === epoch) importPending.current = null
+      if (isCurrent()) { setImportingIndex(null); setImportProgress(null) }
     }
   }
 
@@ -190,6 +278,13 @@ export function SourceCandidates({
   // 相同关键词的来源搜索尚未结束时，本次订阅拿不到完整历史，来源候选与
   // 导入索引都不可信；提示原因并把恢复方式留给显式重试。
   const busyFailure = status === "failed" && errorCode === SOURCE_SEARCH_BUSY
+  const contentCandidates = candidates.filter(({ work }) => canImportCandidate(work))
+  const metadataCount = candidates.length - contentCandidates.length
+  // Keep each original event-stream index when filtering. Import addresses the
+  // backend's complete candidate cache, including metadata entries.
+  const groups = groupSourceResults(showMetadata ? candidates : contentCandidates, query)
+  const otherMatchCount = groups.filter((group) => group.relevance === 0).length
+  const visibleGroups = showOtherMatches ? groups : groups.filter((group) => group.relevance > 0)
 
   return (
     <section className="search-results__section" aria-labelledby="source-results-heading" aria-busy={status === "searching"}>
@@ -197,22 +292,41 @@ export function SourceCandidates({
         <div className="search-results__section-title">
           <Globe size={18} aria-hidden="true" />
           <h2 id="source-results-heading">来源结果</h2>
-          <span className="search-results__count">{candidates.length}</span>
+          <span className="search-results__count">{visibleGroups.length}</span>
         </div>
         <span className="search-results__section-hint" role="status">
           {status === "searching" ? <><Loader2 size={14} className="animate-spin" aria-hidden="true" />正在查询已启用来源…</>
             : status === "failed" ? "查询未完成"
+            : stopped ? "已停止等待，保留已找到结果"
             : warnings.length > 0 ? candidates.length > 0 ? "部分来源已返回" : "来源未返回结果"
             : "已启用的外部来源"}
         </span>
       </header>
+      {status === "searching" && <div className="search-results__notice-toggle">
+        <span className="text-xs text-muted-foreground">已找到 {visibleGroups.length} 部匹配作品；慢来源不影响已返回的结果。</span>
+        <button type="button" className="search-results__action" disabled={stopping || !operationReady} onClick={() => void stopSearch()}>{stopping ? "正在停止…" : "停止等待，使用已找到结果"}</button>
+      </div>}
+      {stopError && <p role="alert" className="search-results__notice">{stopError}</p>}
+      {stopped && <div className="search-results__notice-toggle"><p className="text-xs text-muted-foreground">本次导入包含已返回的来源。可重新搜索，继续查找其他来源。</p><button type="button" className="search-results__action" disabled={importingIndex !== null} onClick={retrySourceSearch}>继续查找</button></div>}
+      {metadataCount > 0 && (
+        <label className="search-results__section-hint">
+          <input type="checkbox" checked={showMetadata} onChange={(event) => setShowMetadata(event.target.checked)} />
+          显示作品资料（{metadataCount}）
+        </label>
+      )}
+      {otherMatchCount > 0 && (
+        <label className="search-results__section-hint">
+          <input type="checkbox" checked={showOtherMatches} onChange={(event) => setShowOtherMatches(event.target.checked)} />
+          显示其他匹配（{otherMatchCount}）
+        </label>
+      )}
       {status === "failed" && errorCode !== null && (
         <div className="search-results__notice" role="alert">
           <div className="search-results__notice-toggle">
             <span>
               {busyFailure
                 ? "相同关键词的来源搜索尚未结束，暂时不能重新查询；本地结果不受影响。"
-                : `来源搜索暂时不可用（${errorCode ?? "UNKNOWN"}），本地结果不受影响。`}
+                : `${errorMessage ?? "来源查询未完成，请重试。"} 本地结果不受影响。`}
             </span>
             <button type="button" onClick={() => { setErrorCode(null) }} className="search-results__action">知道了</button>
           </div>
@@ -269,6 +383,7 @@ export function SourceCandidates({
             <button
               type="button"
               onClick={retrySourceSearch}
+              disabled={importingIndex !== null}
               className="search-results__action"
             >
               重试
@@ -276,26 +391,48 @@ export function SourceCandidates({
           </div>
         </div>
       )}
-      {candidates.length === 0 && status === "done" && (
+      {visibleGroups.length === 0 && status === "done" && (
         <div className="search-results__empty search-results__empty--source" role="status">
           <SearchX size={24} aria-hidden="true" />
           <div>
             <p className="font-medium text-foreground">
-              {warnings.length > 0 ? "当前没有可展示的来源条目" : "来源中暂无匹配结果"}
+              {stopped ? "本次查找已停止" : otherMatchCount > 0 ? "暂无标题匹配的资源" : metadataCount > 0 ? "未找到可阅读或播放的资源" : warnings.length > 0 ? "当前没有可展示的来源条目" : "来源中暂无匹配结果"}
             </p>
             <p className="mt-1">
-              {warnings.length > 0
+              {stopped ? "已保留停止前收到的结果，可点击“继续查找”重新查询来源。" : otherMatchCount > 0
+                ? "其他结果可能来自别名、人物或简介匹配，可勾选上方选项查看。"
+                : metadataCount > 0
+                ? "已找到作品资料，可勾选上方选项查看。"
+                : warnings.length > 0
                 ? "请展开上方明细查看未返回来源的原因。"
                 : "已启用来源没有返回匹配条目，可尝试其他关键词。"}
             </p>
           </div>
         </div>
       )}
-      {candidates.length > 0 && (
+      {visibleGroups.length === 0 && status === "done" && !stopped && (category === "book" || category === "comic") && (
+        <div className="search-results__notice">
+          <div className="search-results__notice-toggle flex-wrap gap-3">
+            <span>{category === "book"
+              ? "内置图书来源以公版与古籍为主，部分现代小说没有可导入的全文。可连接自己的 OPDS 书库，或导入已拥有的图书文件。"
+              : "不同漫画来源的收录、地区与章节语言可能不同；公开章节可以导入，未收录或锁定章节不会被显示成可阅读内容。也可连接自己的 Komga / Kavita 漫画库。"}</span>
+            <button type="button" className="search-results__action" onClick={() => navigate("/settings/sources")}>管理阅读来源</button>
+          </div>
+        </div>
+      )}
+      {visibleGroups.length > 0 && (
         <div className="search-results__grid">
-          {candidates.map(({ index, work, sourceId }) => (
+          {visibleGroups.map((group) => {
+            const orderedSources = [...group.candidates].sort((a, b) => evidencePriority(assessments.evidence[a.index]) - evidencePriority(assessments.evidence[b.index]) ||
+              (assessments.evidence[a.index]?.status === "checked" && assessments.evidence[b.index]?.status === "checked" ?
+                (assessments.evidence[a.index] as Extract<CandidateEvidence, {status: "checked"}>).value.latencyMs - (assessments.evidence[b.index] as Extract<CandidateEvidence, {status: "checked"}>).value.latencyMs : 0) || a.index - b.index)
+            const selected = group.candidates.find((candidate) => candidate.index === selectedSources[group.key]) ?? orderedSources[0]
+            const { index, work, sourceId } = selected
+            const combinedImport = work.categories.includes("video") || work.categories.includes("comic")
+            const importKey = combinedImport ? group.key : `${group.key}:${index}`
+            return (
             <article
-              key={`${work.workId}-${index}`}
+              key={group.key}
               className="search-result-card search-result-card--source"
             >
               <div className="search-result-card__cover">
@@ -309,34 +446,61 @@ export function SourceCandidates({
               </div>
               <div className="search-result-card__body">
                 <h3 className="search-result-card__title">{work.title}</h3>
+                {work.authors?.length ? <p className="text-xs text-muted-foreground">{work.authors.join(" / ")}</p> : null}
                 {work.description && <p className="search-result-card__description">{work.description}</p>}
                 <div className="search-result-card__metadata">
                   <span className="search-result-card__source-name">{sourceId ? sourceDisplayName(sourceId) : "来源候选"}</span>
                   {work.releaseYear !== null && <span>{work.releaseYear}</span>}
-                  {work.availableMediaTypes.length > 0 && <span>{work.availableMediaTypes.join(" / ")}</span>}
+                  {work.availableMediaTypes.length > 0 && <span>{work.availableMediaTypes.map(mediaTypeLabel).join(" / ")}</span>}
                 </div>
+                {group.candidates.length > 1 && (
+                  <div className="flex flex-wrap items-center gap-2" role="group" aria-label={`${work.title}的${canImportCandidate(work) ? "可选片源" : "资料来源"}`}>
+                    <span className="text-xs">{group.candidates.length} 个{canImportCandidate(work) ? work.categories.includes("video") ? "片源" : "来源版本" : "资料来源"}</span>
+                    {orderedSources.map((candidate) => (
+                      <button type="button" key={candidate.index} aria-pressed={candidate.index === index}
+                        aria-label={candidate.sourceId ? sourceDisplayName(candidate.sourceId) : "来源候选"}
+                        title={evidenceLabel(assessments.evidence[candidate.index])}
+                        disabled={importingIndex !== null}
+                        className="search-results__action"
+                        onClick={() => setSelectedSources((current) => ({ ...current, [group.key]: candidate.index }))}>
+                        {candidate.sourceId ? sourceDisplayName(candidate.sourceId) : "来源候选"}
+                        {assessments.evidence[candidate.index] && <span> · {evidenceShort(assessments.evidence[candidate.index])}</span>}
+                      </button>
+                    ))}
+                  </div>
+                )}
+                {group.candidates.length > 1 && !combinedImport && <p className="text-xs text-muted-foreground">各来源版本独立入库并保存阅读进度；本次导入当前选中的版本。</p>}
+                {canImportCandidate(work) && <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                  <span role="status">{evidenceLabel(assessments.evidence[index])}</span>
+                  {assessments.evidence[index]?.status === "checked" && (assessments.evidence[index] as Extract<CandidateEvidence, {status: "checked"}>).value.itemCount !== null && <span>{(assessments.evidence[index] as Extract<CandidateEvidence, {status: "checked"}>).value.itemCount} 项目录内容</span>}
+                  <button type="button" className="search-results__action" disabled={!operationReady || status === "searching" || assessments.evidence[index]?.status === "checking"}
+                    onClick={() => void assessments.check(index)}>{assessments.evidence[index] ? "重新检查" : "检查内容"}</button>
+                </div>}
               </div>
-              {canImportCandidate(work.workId) ? (
+              {canImportCandidate(work) ? (
                 <button
                   type="button"
-                  disabled={importingIndex !== null}
-                  onClick={() => { void importCandidate({ index, work, sourceId }) }}
-                  aria-label={`${importingIndex === index ? "导入中…" : "导入媒体库"}：${work.title}`}
+                  disabled={importingIndex !== null || status === "searching"}
+                  title={status === "searching" ? combinedImport ? "正在收集来源，查询完成后可导入全部兼容来源" : "正在查询，完成后可导入当前版本" : undefined}
+                  onClick={() => { void importCandidate(importKey, { index, work, sourceId }, combinedImport ? group.candidates : [selected]) }}
+                  aria-label={`${importingIndex === index ? "导入中…" : retryGroups.includes(importKey) ? "仅重试失败来源" : "导入媒体库"}：${work.title}`}
                   className="search-results__action"
                 >
                   {importingIndex === index ? <Loader2 size={13} className="animate-spin" aria-hidden="true" /> : <Download size={13} aria-hidden="true" />}
-                  {importingIndex === index ? "导入中…" : "导入媒体库"}
+                  {importingIndex === index ? `导入中… ${importProgress?.completed ?? 0}/${importProgress?.total ?? group.candidates.length}` : status === "searching" ? "正在收集来源…" : retryGroups.includes(importKey) ? "仅重试失败来源" : "导入媒体库"}
                 </button>
               ) : (
                 <span className="search-result-card__read-only">
-                  仅搜索
+                  作品资料
                 </span>
               )}
             </article>
-          ))}
+          )})}
         </div>
       )}
       {importError && <p className="search-results__notice" role="alert">{importError}</p>}
+      {importProgress && <p className="search-results__notice" role="status">已加入 {importProgress.completed}/{importProgress.total} 个来源，正在处理{importProgress.source}…</p>}
+      {importedWork && <button type="button" className="search-results__action" onClick={() => navigate(`/work/${importedWork}`)}>查看已导入作品</button>}
     </section>
   )
 }

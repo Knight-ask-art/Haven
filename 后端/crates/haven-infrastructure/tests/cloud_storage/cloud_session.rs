@@ -83,6 +83,7 @@ async fn prepare_reader(
 ) -> Result<PreparedSession, AppError> {
     session
         .prepare(SessionOpenRequest {
+            resource_id: None,
             media_item_id: media_item_id.to_owned(),
             engine: SessionEngineDto::Reader,
         })

@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react"
 import {
-  X, Download, Heart, Tv, ArrowUpDown, ChevronRight, Check, LoaderCircle
+  X, Download, Heart, Tv, ArrowUpDown, ChevronRight, Check, LoaderCircle, RefreshCw
 } from "lucide-react"
 import { cn } from "@/lib/utils"
 import { useCastDiscovery } from "@/features/player/hooks/useCastDiscovery"
 import { playCast, stopCast } from "@/features/cast/ipc/cast-gateway"
 import type { EpisodeDownloadPresentation } from "../lib/episode-actions-state"
+import { VideoSourcePanel, type VideoSourceControls } from "./VideoSourcePanel"
 
 export interface EpisodeItem {
   id: string
@@ -32,6 +33,9 @@ function disabledStyle(disabled: boolean): string {
 }
 
 interface EpisodeDrawerProps {
+  sourceControls?: VideoSourceControls
+  currentSourceLabel?: string
+  sourceSwitchUnavailableReason?: string | null
   isOpen: boolean
   onClose: () => void
   episodes: EpisodeItem[]
@@ -63,6 +67,9 @@ interface EpisodeDrawerProps {
 }
 
 export function EpisodeDrawer({
+  sourceControls,
+  currentSourceLabel,
+  sourceSwitchUnavailableReason = null,
   isOpen,
   onClose,
   episodes,
@@ -102,6 +109,8 @@ export function EpisodeDrawer({
     } catch { /* ignore */ }
   }, [isAscending, mediaTitle])
   const [isDownloadDialogOpen, setIsDownloadDialogOpen] = useState<boolean>(false)
+  const [isSourcePanelOpen, setIsSourcePanelOpen] = useState(false)
+  useEffect(() => { setIsSourcePanelOpen(false) }, [isOpen, currentEpisodeId])
   // 本页最近一次「下载」批次的结果文案（真实失败 / 部分失败才出现）。
   const [downloadResultText, setDownloadResultText] = useState<string | null>(null)
   const [isCastDialogOpen, setIsCastDialogOpen] = useState<boolean>(false)
@@ -414,13 +423,21 @@ export function EpisodeDrawer({
           )}
 
           <div className="flex items-center gap-[8px] text-xs font-semibold text-muted-foreground">
-            <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
-            <span>自动选择可播放源</span>
+            <span className="h-1.5 w-1.5 rounded-full bg-current" />
+            <span>当前来源 · {currentSourceLabel ?? "当前版本未记录来源名称"}</span>
           </div>
         </div>
 
         {/* 快捷功能工具栏 */}
-        <div className="grid grid-cols-3 gap-[8px] p-3 rounded-2xl bg-black/5 dark:bg-white/5 border border-black/5 dark:border-white/5">
+        <div className="grid grid-cols-4 gap-[8px] p-3 rounded-2xl bg-black/5 dark:bg-white/5 border border-black/5 dark:border-white/5">
+          <button type="button" aria-label="换源" aria-expanded={isSourcePanelOpen}
+            disabled={!sourceControls || sourceSwitchUnavailableReason !== null}
+            title={sourceSwitchUnavailableReason ?? (!sourceControls ? "当前环境没有真实播放来源" : "选择或查询其他播放来源")}
+            onClick={() => setIsSourcePanelOpen((value) => !value)}
+            className={cn("flex flex-col items-center justify-center gap-1 rounded-xl py-1.5 transition-colors", disabledStyle(!sourceControls || sourceSwitchUnavailableReason !== null))}>
+            <RefreshCw className="h-5 w-5" />
+            <span className="text-[11px] font-semibold">换源</span>
+          </button>
           <button
             onClick={() => setIsDownloadDialogOpen(true)}
             disabled={!drawerDownloadReady || downloadUnavailableReason !== null || downloadButtonDisabled || downloadPending}
@@ -468,6 +485,9 @@ export function EpisodeDrawer({
             <span className="text-[11px] font-semibold">{isCastPending ? "处理中" : isCasting ? "已投屏" : "投屏"}</span>
           </button>
         </div>
+
+        {isSourcePanelOpen && sourceControls && <VideoSourcePanel key={currentEpisodeId} title={mediaTitle} year={mediaYear} controls={sourceControls} onClose={() => setIsSourcePanelOpen(false)} />}
+        {sourceSwitchUnavailableReason && <p className="text-xs text-muted-foreground">{sourceSwitchUnavailableReason}</p>}
 
         {(favoriteError || downloadError || currentDownloadError || downloadResultText || drawerDownloadUnavailableReason) && (
           <div className="flex flex-col gap-1 text-xs leading-relaxed">

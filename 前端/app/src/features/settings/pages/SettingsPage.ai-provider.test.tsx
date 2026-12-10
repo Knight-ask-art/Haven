@@ -100,6 +100,49 @@ async function createProfileWith(profileId: string, endpoint: string) {
 }
 
 describe("设置页 AI Provider 写入路径", () => {
+  it("distinguishes an existing non-chat saved model from one missing from the catalog", async () => {
+    const client = getHavenClient()
+    await client.aiProviderProfileUpsert({ profileId: PROFILE_ID, displayName: "自建网关", kind: "openai_compatible", endpoint: ENDPOINT, enabled: true, selectedModelId: "text-embedding-3-small", expectedRevision: null })
+    await client.credentialSet({ provider: "ai", profileId: PROFILE_ID, secret: API_KEY })
+    const original = client.aiProviderModelsList.bind(client)
+    vi.spyOn(client, "aiProviderModelsList").mockImplementation(async (request) => {
+      const catalog = await original(request)
+      return { ...catalog, models: catalog.models.map((model) => model.modelId === "text-embedding-3-small" ? { ...model, chat: "unsupported" as const } : model) }
+    })
+    renderAiSettings()
+    const trigger = await screen.findByRole("button", { name: "默认模型" })
+    await waitFor(() => expect(trigger.textContent).toContain("不支持对话"))
+    const row = trigger.closest("[data-settings-row]")!
+    expect(row.textContent).toContain("明确不支持对话")
+    expect(row.textContent).not.toContain("不在当前模型目录")
+    fireEvent.click(trigger)
+    expect(screen.queryByRole("option", { name: "text-embedding-3-small" })).toBeNull()
+    expect(screen.getByRole("option", { name: "GPT-4o mini (gpt-4o-mini)" })).toBeTruthy()
+  })
+  it("does not offer explicitly non-chat models as the workbench default or report setup complete", async () => {
+    const client = getHavenClient()
+    const original = client.aiProviderModelsList.bind(client)
+    vi.spyOn(client, "aiProviderModelsList").mockImplementation(async (request) => {
+      const catalog = await original(request)
+      return { ...catalog, models: catalog.models.map((model) => ({ ...model, chat: "unsupported" as const })) }
+    })
+    renderAiSettings(); await createProfile()
+    fireEvent.click(await screen.findByRole("button", { name: "配置" }))
+    fireEvent.change(screen.getByLabelText("API Key"), { target: { value: API_KEY } })
+    fireEvent.click(screen.getByRole("button", { name: "保存" }))
+    await waitFor(() => expect(screen.getByRole("button", { name: "默认模型" }).textContent).toContain("没有可用于对话的模型"))
+    expect((screen.getByRole("button", { name: "默认模型" }) as HTMLButtonElement).disabled).toBe(true)
+    expect(screen.queryByRole("button", { name: "完成配置" })).toBeNull()
+  })
+  it("只在已确认没有服务时显示首次配置引导，创建服务后收起", async () => {
+    renderAiSettings()
+    const guide = await screen.findByLabelText("模型服务配置步骤")
+    expect(within(guide).getAllByRole("listitem")).toHaveLength(3)
+    expect(within(guide).getAllByRole("listitem")[0]?.getAttribute("aria-current")).toBe("step")
+    await createProfile()
+    expect(screen.queryByLabelText("模型服务配置步骤")).toBeNull()
+  })
+
   it("新建配置后凭据显示未配置，且不伪造模型或示例地址", async () => {
     renderAiSettings()
     await createProfile()
@@ -202,9 +245,9 @@ describe("设置页 AI Provider 写入路径", () => {
     renderAiSettings()
 
     expect((await screen.findAllByText("读取 Provider 失败")).length).toBeGreaterThan(0)
+    expect(screen.queryByLabelText("模型服务配置步骤")).toBeNull()
     expect(screen.getByRole("button", { name: "重试读取" })).toBeTruthy()
     expect(screen.queryByRole("button", { name: "删除配置" })).toBeNull()
-    expect((screen.getByRole("button", { name: "刷新模型列表" }) as HTMLButtonElement).disabled).toBe(true)
   })
 })
 
@@ -367,7 +410,6 @@ describe("设置页 AI 分组：草稿未保存时不得按已保存的地址动
       target: { value: "https://edited.example.invalid/v1" },
     })
 
-    expect((screen.getByRole("button", { name: "刷新模型列表" }) as HTMLButtonElement).disabled).toBe(true)
     expect((screen.getByRole("button", { name: "拉取模型" }) as HTMLButtonElement).disabled).toBe(true)
     expect((screen.getByRole("button", { name: "默认模型" }) as HTMLButtonElement).disabled).toBe(true)
     expect(enabledToggle().disabled).toBe(true)
@@ -377,7 +419,7 @@ describe("设置页 AI 分组：草稿未保存时不得按已保存的地址动
     // 放弃草稿：不写任何东西，动作全部恢复，输入框回到已保存的地址。
     fireEvent.click(screen.getByRole("button", { name: "放弃" }))
     await waitFor(() =>
-      expect((screen.getByRole("button", { name: "刷新模型列表" }) as HTMLButtonElement).disabled).toBe(false),
+      expect((screen.getByRole("button", { name: "拉取模型" }) as HTMLButtonElement).disabled).toBe(false),
     )
     expect((screen.getByRole("button", { name: "拉取模型" }) as HTMLButtonElement).disabled).toBe(false)
     expect((screen.getByRole("button", { name: "默认模型" }) as HTMLButtonElement).disabled).toBe(false)
@@ -424,7 +466,7 @@ describe("设置页 AI 分组：草稿未保存时不得按已保存的地址动
 
     // 这个按钮只读一次模型目录，一次推理请求都不发：名字里不能出现"测试连接"这种探测承诺。
     expect(screen.queryByRole("button", { name: /测试连接/ })).toBeNull()
-    expect(screen.getByRole("button", { name: "刷新模型列表" })).toBeTruthy()
+    expect(screen.queryByRole("button", { name: "刷新模型列表" })).toBeNull()
     expect(screen.getByRole("button", { name: "拉取模型" })).toBeTruthy()
   })
 })

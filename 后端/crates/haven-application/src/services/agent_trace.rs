@@ -14,6 +14,7 @@ use haven_domain::setting_proposal::is_canonical_digest;
 
 use crate::wire::{
     AgentTraceEventDto, AgentTraceEventKindDto, AgentTraceGetRequest, AgentTraceGetResultDto,
+    AgentTraceScopeDto,
 };
 
 pub const MAX_TRACE_EVENTS_PER_SESSION: usize = 256;
@@ -22,7 +23,7 @@ pub const MAX_TRACE_EVENTS_PER_SESSION: usize = 256;
 pub const MAX_TRACE_SESSIONS: usize = 1_024;
 
 /// Agent 轨迹的闭合事件集合。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentEventKind {
     RequestStarted,
@@ -42,7 +43,7 @@ pub enum AgentEventKind {
 }
 
 /// 事件绑定的上下文身份。只保留可重新核对的 id/hash，不保留上下文正文。
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AgentTraceContext {
     pub context_id: AgentContextSnapshotId,
     pub context_hash: String,
@@ -96,7 +97,7 @@ impl AgentTraceEventDraft {
 }
 
 /// collector 产出的不可变事件。
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentTraceEvent {
     pub session_id: AgentSessionId,
@@ -152,11 +153,27 @@ pub trait AgentTraceQueryPort: Send + Sync {
 #[derive(Clone)]
 pub struct AgentTraceQueryService {
     query: Arc<dyn AgentTraceQueryPort>,
+    external: Option<Arc<dyn AgentTraceQueryPort>>,
+    conversations: Option<Arc<dyn haven_domain::contracts::AiConversationRepository>>,
 }
 
 impl AgentTraceQueryService {
     pub fn new(query: Arc<dyn AgentTraceQueryPort>) -> Self {
-        Self { query }
+        Self {
+            query,
+            external: None,
+            conversations: None,
+        }
+    }
+
+    pub fn with_external(
+        mut self,
+        external: Arc<dyn AgentTraceQueryPort>,
+        conversations: Arc<dyn haven_domain::contracts::AiConversationRepository>,
+    ) -> Self {
+        self.external = Some(external);
+        self.conversations = Some(conversations);
+        self
     }
 
     pub async fn get(
@@ -173,8 +190,29 @@ impl AgentTraceQueryService {
         // QueryPort 的实现属于可替换边界；即便未来接入持久化实现，也不能把
         // 越界会话或无界结果直接投影给 UI。内存 collector 本身已经有同样的限制，
         // 这里再做一次 Application 层防线，保持 typed 读取契约闭合。
-        let events = self
-            .query
+        let query = match request.scope {
+            Some(AgentTraceScopeDto::Workbench) => Some(&self.query),
+            Some(AgentTraceScopeDto::External) => self.external.as_ref(),
+            None => {
+                let saved = match &self.conversations {
+                    Some(conversations) => conversations.get(session_id).await?.is_some(),
+                    None => true,
+                };
+                if saved {
+                    Some(&self.query)
+                } else {
+                    self.external.as_ref()
+                }
+            }
+        };
+        let Some(query) = query else {
+            return Ok(AgentTraceGetResultDto {
+                schema_version: 1,
+                session_id: session_id.to_string(),
+                events: Vec::new(),
+            });
+        };
+        let events = query
             .read(session_id)
             .await?
             .into_iter()
@@ -456,6 +494,7 @@ mod tests {
         let result = service
             .get(&AgentTraceGetRequest {
                 session_id: session.to_string(),
+                scope: None,
             })
             .await
             .unwrap();
@@ -482,7 +521,10 @@ mod tests {
         let nil = AgentSessionId::from_uuid(uuid::Uuid::nil()).to_string();
 
         let error = service
-            .get(&AgentTraceGetRequest { session_id: nil })
+            .get(&AgentTraceGetRequest {
+                session_id: nil,
+                scope: None,
+            })
             .await
             .unwrap_err();
         assert_eq!(error.code().as_str(), "AGENT_TRACE_INVALID");

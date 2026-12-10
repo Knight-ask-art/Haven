@@ -229,6 +229,18 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "053_local_resource_path_identity",
         include_str!("../../../../migrations/053_local_resource_path_identity.sql"),
     ),
+    (
+        "054_video_source_import_provenance",
+        include_str!("../../../../migrations/054_video_source_import_provenance.sql"),
+    ),
+    (
+        "055_ai_conversations",
+        include_str!("../../../../migrations/055_ai_conversations.sql"),
+    ),
+    (
+        "056_ai_conversation_traces",
+        include_str!("../../../../migrations/056_ai_conversation_traces.sql"),
+    ),
 ];
 
 pub fn run(conn: &mut Connection) -> Result<(), AppError> {
@@ -2623,7 +2635,7 @@ mod tests {
             before.as_slice(),
             "已有 001-048 迁移记录必须原样保留",
         );
-        assert_eq!(after.len(), before.len() + 5);
+        assert_eq!(after.len(), before.len() + 8);
         assert_eq!(
             after[before.len()..]
                 .iter()
@@ -2635,10 +2647,17 @@ mod tests {
                 "051_source_config_cache",
                 "052_cloud_drive_storage",
                 "053_local_resource_path_identity",
+                "054_video_source_import_provenance",
+                "055_ai_conversations",
+                "056_ai_conversation_traces",
             ],
         );
 
-        for table in ["ai_provider_profiles", "agent_skill_states"] {
+        for table in [
+            "ai_provider_profiles",
+            "agent_skill_states",
+            "ai_conversation_traces",
+        ] {
             let exists: i64 = conn
                 .query_row(
                     "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
@@ -2734,12 +2753,12 @@ mod tests {
         );
         assert_eq!(
             migrations_after.len(),
-            migrations_before.len() + 10,
+            migrations_before.len() + 13,
             "只允许追加已登记的外观、AI、来源缓存、云盘与本地路径索引迁移"
         );
         assert_eq!(
             migrations_after.last().map(|(version, _)| version.as_str()),
-            Some("053_local_resource_path_identity")
+            Some("056_ai_conversation_traces")
         );
         for expected in [
             "045_interface_font_assets",
@@ -2752,6 +2771,7 @@ mod tests {
             "051_source_config_cache",
             "052_cloud_drive_storage",
             "053_local_resource_path_identity",
+            "054_video_source_import_provenance",
         ] {
             assert!(
                 recorded_checksum(&conn, expected).is_some(),

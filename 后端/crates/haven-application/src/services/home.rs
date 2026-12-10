@@ -298,13 +298,20 @@ impl HomeService {
                 .iter()
                 .filter_map(|media_item| progress_map.get(&media_item.id))
                 .max_by_key(|progress| (progress.last_active_at, progress.id));
-            items.push(work_card(&WorkCardInput {
+            let mut card = work_card(&WorkCardInput {
                 work,
                 editions: &work_editions,
                 media_items: &work_media,
                 progress,
                 favorite: favorites.contains(&FavoriteTarget::Work(work.id)),
-            })?);
+            })?;
+            crate::mapper::work_card::enrich_source_categories(
+                &mut card,
+                self.ports.as_ref(),
+                work.id,
+            )
+            .await?;
+            items.push(card);
         }
         Ok(items)
     }

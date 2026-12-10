@@ -5,12 +5,12 @@
 //! 边界（ADR-002：Command 不得写 SQL、不得自建服务）：
 //! - 不自己生成 sourceId、不直接读写 settings，也不碰 SQLite：来源身份与启用状态由
 //!   `SourceRegistryService` 唯一拥有，原文缓存由 Application 经端口写入。
-//! - 响应用的是与预览同一份形态摘要（计数、分类、白名单字段名、第三方实现种类），
-//!   外加一个稳定 sourceId。配置地址、原始 JSON、站点端点、header 值、`ext` 内容、
+//! - 响应包含形态摘要、父子来源身份、逐项识别状态及诊断缓存是否写入。
+//!   配置地址、原始 JSON、站点端点、header 值、`ext` 内容、
 //!   Cookie 与 Token 都不在线上类型里。
 //! - 不打印、不 Debug 请求里的地址（它可能带 token）；校验文案固定，不回显输入。
 //! - 不下载、不加载、不执行配置声明的 JS / JAR / Python，也不调用外部解析服务。
-//! - 登记后的来源**默认停用**，且本切片不提供启用入口。
+//! - 新子来源默认停用；父容器不参与搜索，子来源通过注册表独立启停。
 
 use tauri::State;
 
@@ -37,7 +37,7 @@ pub async fn run_tvbox_config_save(
         return Err(invalid_argument("显示名不能为空且不超过 100 字符"));
     }
     let url = request.url.trim();
-    if url.is_empty() {
+    if url.is_empty() && request.source_id.is_none() {
         return Err(invalid_argument("TVBox 配置地址不能为空"));
     }
     if url.chars().count() > MAX_CONFIG_URL_CHARS {
@@ -148,6 +148,8 @@ mod tests {
 
     fn request(display_name: &str, url: &str) -> TvboxConfigSaveRequest {
         TvboxConfigSaveRequest {
+            source_id: None,
+            expected_revision: None,
             display_name: display_name.into(),
             url: url.into(),
         }

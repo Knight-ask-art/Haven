@@ -261,6 +261,40 @@ impl ComicCatalogService {
             },
         ))
     }
+    /// Probe affordance is tied to the exact representative MediaItem's real
+    /// source reference/resource pair, not another member of an aggregate.
+    pub async fn work_catalog_dto_with_probes(
+        &self,
+        catalog: &ComicWorkChapterCatalog,
+    ) -> Result<ComicWorkChapterCatalogDto, AppError> {
+        let mut dto = work_catalog_to_dto(catalog)?;
+        for (chapter, wire) in catalog.chapters.iter().zip(&mut dto.chapters) {
+            if !chapter.can_open
+                && self
+                    .source_import
+                    .can_open_html_rule_chapter(chapter.media_item_id)
+                    .await?
+            {
+                wire.can_open = true;
+                wire.status = ComicChapterAggregateStatusDto::Available;
+            }
+            if !wire.can_open
+                && chapter.sources.iter().any(|source| {
+                    source.identity.source_key
+                        == crate::services::source_import::HTML_COMIC_SOURCE_KEY
+                        && source.status
+                            == haven_domain::comic_catalog::ComicChapterSourceStatus::Unknown
+                })
+                && self
+                    .source_import
+                    .can_probe_html_rule_chapter(chapter.media_item_id)
+                    .await?
+            {
+                wire.probe_action = Some(crate::wire::ComicChapterProbeActionDto::HtmlRule);
+            }
+        }
+        Ok(dto)
+    }
 
     pub async fn get(
         &self,
@@ -656,6 +690,7 @@ fn work_chapter_to_dto(
     chapter: &haven_domain::comic_catalog::ComicWorkChapter,
 ) -> Result<ComicWorkChapterDto, AppError> {
     Ok(ComicWorkChapterDto {
+        probe_action: None,
         media_item_id: chapter.media_item_id.to_string(),
         edition_id: chapter.edition_id.to_string(),
         subject_id: chapter.subject_id.map(|id| id.to_string()),

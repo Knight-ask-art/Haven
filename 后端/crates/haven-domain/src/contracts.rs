@@ -9,6 +9,7 @@ use async_trait::async_trait;
 use haven_common::{AppError, ErrorKind};
 
 use crate::agent::AgentActionBinding;
+use crate::agent_conversation::{AiConversation, AiConversationSummary};
 use crate::agent_skill::{AgentSkillEnablement, AgentSkillId};
 use crate::ai_provider::{AiProviderProfile, AiProviderProfileDeleteOutcome};
 use crate::appearance::{
@@ -109,6 +110,17 @@ pub trait WorkRepository {
         Ok(works.into_iter().map(|work| (0.0, work)).collect())
     }
     async fn delete(&self, id: WorkId) -> Result<bool, AppError>;
+    /// Explicit user removal of a complete library aggregate. Physical files are
+    /// retained. Implementations must remove dependent records atomically and
+    /// refuse while a download can still write to this aggregate.
+    async fn remove_from_library(&self, _id: WorkId) -> Result<bool, AppError> {
+        Err(AppError::new(
+            "LIBRARY_REMOVE_UNAVAILABLE",
+            ErrorKind::Unsupported,
+            "当前存储不支持移出媒体库",
+            false,
+        ))
+    }
     /// 来源引用去重查找（契约 §36.1 去重键的持久化侧）。
     async fn id_for_source_ref(
         &self,
@@ -147,6 +159,10 @@ pub trait WorkRelationRepository: Send + Sync {
 
 #[async_trait]
 pub trait EditionRepository: Send + Sync {
+    /// Authoritative import identity, when this edition has recorded provenance.
+    async fn source_reference(&self, _id: EditionId) -> Result<Option<(String, String)>, AppError> {
+        Ok(None)
+    }
     async fn get(&self, id: EditionId) -> Result<Option<Edition>, AppError>;
     async fn save(&self, edition: &Edition) -> Result<(), AppError>;
     async fn list_by_work(&self, work_id: WorkId) -> Result<Vec<Edition>, AppError>;
@@ -790,6 +806,46 @@ pub trait AgentSkillStateRepository: Send + Sync {
         enablement: &AgentSkillEnablement,
         updated_at_ms: i64,
     ) -> Result<(), AppError>;
+}
+
+/// AI 工作台会话历史的持久化契约（UX-03）。
+///
+/// 这是会话展示状态的**唯一**权威：不是 localStorage、不是隐藏 JSON 文件、
+/// 也不是 React 状态。契约刻意保持窄：
+///
+/// - 没有"按提案查会话"或"按 digest 查会话"的方法：快照不参与批准判定。
+/// - 没有"追加一条消息"的捷径：整条会话连同 `expected_revision` 一起条件写入，
+///   因此并发的两个保存方只有一个能成功，另一个拿到 `REVISION_CONFLICT`。
+/// - 没有"清空全部"以外的批量删除语义：删除是逐条的用户动作。
+///
+/// 读取端必须把不自洽的行报成 `AI_CONVERSATION_CORRUPT`，不得降级成默认值。
+#[async_trait]
+pub trait AiConversationRepository: Send + Sync {
+    /// 按最近更新时间倒序读取有界会话摘要。`limit` 由实现夹在
+    /// [`crate::agent_conversation::AI_CONVERSATION_LIST_LIMIT`] 以内。
+    async fn list(&self, limit: u32) -> Result<Vec<AiConversationSummary>, AppError>;
+
+    /// 读取一条完整会话；不存在返回 `None`。
+    async fn get(&self, id: AgentSessionId) -> Result<Option<AiConversation>, AppError>;
+
+    /// 条件写入整条会话。
+    ///
+    /// - `expected_revision = None` → 只在会话不存在时创建（新会话）；
+    /// - `expected_revision = Some(revision)` → 只在行存在且版本匹配时整条替换；
+    /// - 条件不命中返回 `None`，调用方必须据此报 `REVISION_CONFLICT`，不得重试覆盖。
+    ///
+    /// 成功时返回持久化后的会话（revision 已 +1）。
+    async fn cas_save(
+        &self,
+        conversation: &AiConversation,
+        expected_revision: Option<i64>,
+    ) -> Result<Option<AiConversation>, AppError>;
+
+    /// 删除一条会话及其消息。返回是否真的删掉了一行。
+    async fn delete(&self, id: AgentSessionId) -> Result<bool, AppError>;
+
+    /// 删除全部会话。返回删除的会话条数。
+    async fn clear(&self) -> Result<u64, AppError>;
 }
 
 /// Enrichment 流水线状态记录（契约 §36.8）。

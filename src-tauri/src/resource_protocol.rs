@@ -190,6 +190,7 @@ pub(crate) enum ResourceUriError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ResourceRequest {
     Session(Uuid),
+    HlsAsset(Uuid, String),
     Subtitle(Uuid, Uuid),
     ComicPage(Uuid),
     /// 远端流代理（V2-B 实战批次）：grant UUID + 上游目标（空 = 初始 manifest）。
@@ -531,6 +532,7 @@ async fn authorize_session_binding(
         source_id,
         source_key,
         remote_id,
+        ..
     } = &prepared.source
     {
         let resource = state
@@ -807,6 +809,18 @@ pub(crate) fn register_resource_protocol<R: tauri::Runtime>(
                             ))?;
                             match verified {
                                 VerifiedSession::Local(verified) => {
+                                    if verified.prepared.mime_type.as_deref()
+                                        == Some(haven_common::hls::PACKAGE_MIME)
+                                    {
+                                        return hls_package_response(
+                                            &method,
+                                            verified.file,
+                                            &session_id.to_string(),
+                                            haven_common::hls::PLAYLIST_ENTRY,
+                                            range.as_deref(),
+                                            origin.as_deref(),
+                                        );
+                                    }
                                     let Some(path) = verified.prepared.canonical_file.as_deref()
                                     else {
                                         return Err(resource_unavailable());
@@ -846,6 +860,29 @@ pub(crate) fn register_resource_protocol<R: tauri::Runtime>(
                                     ))
                                 }
                             }
+                        }
+                        ResourceRequest::HlsAsset(session_id, name) => {
+                            let verified = tauri::async_runtime::block_on(authorize_and_open(
+                                state.inner(),
+                                &session_id.to_string(),
+                                &owner_webview_label,
+                            ))?;
+                            let VerifiedSession::Local(verified) = verified else {
+                                return Err(resource_unavailable());
+                            };
+                            if verified.prepared.mime_type.as_deref()
+                                != Some(haven_common::hls::PACKAGE_MIME)
+                            {
+                                return Err(resource_unavailable());
+                            }
+                            hls_package_response(
+                                &method,
+                                verified.file,
+                                &session_id.to_string(),
+                                &name,
+                                range.as_deref(),
+                                origin.as_deref(),
+                            )
                         }
                         ResourceRequest::Subtitle(session_id, track_id) => {
                             if range.is_some() {
@@ -1034,6 +1071,7 @@ fn parse_request_resource(uri: &Uri) -> Result<ResourceRequest, ResourceUriError
                 }
             }
             Some("comic-page") => parse_canonical_resource_id(uri).map(ResourceRequest::ComicPage),
+            Some("hls") => parse_hls_asset(uri),
             Some("artwork") => {
                 parse_artwork_id(uri).map(|(id, variant)| ResourceRequest::Artwork { id, variant })
             }
@@ -1059,6 +1097,7 @@ fn parse_request_resource(uri: &Uri) -> Result<ResourceRequest, ResourceUriError
         Some("haven-resource.comic-page") => {
             parse_canonical_resource_id(uri).map(ResourceRequest::ComicPage)
         }
+        Some("haven-resource.hls") => parse_hls_asset(uri),
         Some("haven-resource.artwork") => {
             parse_artwork_id(uri).map(|(id, variant)| ResourceRequest::Artwork { id, variant })
         }
@@ -1070,6 +1109,46 @@ fn parse_request_resource(uri: &Uri) -> Result<ResourceRequest, ResourceUriError
             .map(|(id, target, version)| ResourceRequest::Stream(id, target, version)),
         _ => Err(ResourceUriError::InvalidAuthority),
     }
+}
+
+fn parse_hls_asset(uri: &Uri) -> Result<ResourceRequest, ResourceUriError> {
+    if uri.query().is_some() {
+        return Err(ResourceUriError::InvalidPath);
+    }
+    let (session, name) = uri
+        .path()
+        .strip_prefix('/')
+        .and_then(|path| path.split_once('/'))
+        .ok_or(ResourceUriError::InvalidPath)?;
+    let id = Uuid::parse_str(session).map_err(|_| ResourceUriError::InvalidSessionId)?;
+    if id.to_string() != session || !haven_common::hls::is_asset_name(name) {
+        return Err(ResourceUriError::InvalidPath);
+    }
+    Ok(ResourceRequest::HlsAsset(id, name.to_owned()))
+}
+
+fn hls_package_response(
+    method: &Method,
+    file: File,
+    session_id: &str,
+    name: &str,
+    range: Option<&str>,
+    origin: Option<&str>,
+) -> Result<Response<Vec<u8>>, AppError> {
+    if name == haven_common::hls::PLAYLIST_ENTRY && range.is_some() {
+        return Ok(error_response(416, false, None, origin));
+    }
+    let range = match parse_remote_byte_range(range) {
+        Ok(range) => range,
+        Err(_) => return Ok(error_response(416, true, None, origin)),
+    };
+    let mut body = haven_infrastructure::hls::read_package(file, name, range)?;
+    if name == haven_common::hls::PLAYLIST_ENTRY {
+        let text = std::str::from_utf8(&body.bytes).map_err(|_| resource_unavailable())?;
+        body.bytes = haven_infrastructure::hls::session_playlist(text, session_id).into_bytes();
+        body.total_size = body.bytes.len() as u64;
+    }
+    Ok(response_for_remote_session(method, body, origin))
 }
 
 /// 解析流代理请求：初始清单无 query；清单引用必须同时携带 `u` token 和
@@ -1629,6 +1708,9 @@ fn rewrite_hls_manifest(
     scope: StreamUrlScope,
     register_target: &mut dyn FnMut(&str) -> String,
 ) -> Option<String> {
+    // Match the accepted manifest-header normalization before treating lines
+    // as resources; a UTF-8 BOM is not a media URI.
+    let body = body.trim_start_matches('\u{feff}').trim_start();
     let mut proxy_for = |raw: &str| -> Option<String> {
         let raw = raw.trim();
         if raw.is_empty() {
@@ -1646,17 +1728,14 @@ fn rewrite_hls_manifest(
         let trimmed_end = line.trim_end_matches(['\n', '\r']);
         if trimmed_end.starts_with('#') {
             // 标签行：仅改写其中 URI="..." 属性（EXT-X-MAP / EXT-X-KEY 等）。
-            // 任一属性缺少结束引号或无法通过受控 URL 校验时丢弃整行，绝不能
-            // 把原始第三方 URI 留给 WebView。
-            if let Some(line_out) = rewrite_hls_uri_attributes(trimmed_end, &mut proxy_for) {
-                rewritten.push_str(&line_out);
-            }
+            // Invalid resource references invalidate the whole playlist. Never
+            // silently drop a programme's key/map/segment and return an ad-only
+            // or truncated timeline as a successful media response.
+            let line_out = rewrite_hls_uri_attributes(trimmed_end, &mut proxy_for)?;
+            rewritten.push_str(&line_out);
         } else if !trimmed_end.trim().is_empty() {
-            if let Some(proxied) = proxy_for(trimmed_end.trim()) {
-                rewritten.push_str(&proxied);
-            }
-            // An unsupported/data URI cannot be safely proxied. Drop the
-            // segment line instead of leaking it to the WebView.
+            let proxied = proxy_for(trimmed_end.trim())?;
+            rewritten.push_str(&proxied);
         } else {
             rewritten.push('\n');
         }
@@ -2297,6 +2376,106 @@ mod tests {
     use haven_application::services::{ComicImageMime, ComicPageBody};
 
     #[test]
+    fn offline_hls_member_uris_accept_only_canonical_session_and_asset_ids() {
+        let id = Uuid::new_v4();
+        for scheme in ["haven-resource://hls", "http://haven-resource.hls"] {
+            let uri = format!("{scheme}/{id}/asset-000000.bin")
+                .parse::<Uri>()
+                .unwrap();
+            assert_eq!(
+                parse_request_resource(&uri).unwrap(),
+                ResourceRequest::HlsAsset(id, "asset-000000.bin".to_owned())
+            );
+            for suffix in [
+                "../secret",
+                "%2e%2e/secret",
+                "asset-000000.bin/extra",
+                "asset-000000.bin?url=https://example.test",
+                "playlist.m3u8",
+            ] {
+                let uri = format!("{scheme}/{id}/{suffix}").parse::<Uri>().unwrap();
+                assert!(parse_request_resource(&uri).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn offline_hls_reads_use_owned_revocable_file_grants_and_exact_asset_ranges() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut prepared, mut resource, storage) = binding_fixture(root.path());
+        prepared.mime_type = Some(haven_common::hls::PACKAGE_MIME.to_owned());
+        resource.mime_type = prepared.mime_type.clone();
+        let path = prepared.canonical_file.as_ref().unwrap();
+        let mut zip = zip::ZipWriter::new(File::create(path).unwrap());
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        for (name, bytes) in [
+            (haven_common::hls::VERSION_ENTRY, haven_common::hls::VERSION),
+            (
+                haven_common::hls::PLAYLIST_ENTRY,
+                b"#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nasset-000000.bin\n#EXT-X-ENDLIST\n"
+                    .as_slice(),
+            ),
+            ("asset-000000.bin", b"abcdef".as_slice()),
+        ] {
+            zip.start_file(name, options).unwrap();
+            zip.write_all(bytes).unwrap();
+        }
+        drop(zip.finish().unwrap());
+        assert!(validate_resource_binding(&prepared, &resource).is_ok());
+        assert!(validate_storage_binding(
+            &prepared,
+            &storage,
+            prepared.canonical_root.as_deref().unwrap()
+        )
+        .is_ok());
+        let registry = crate::session_registry::SessionRegistry::new();
+        let id = registry
+            .register(prepared, "owner".to_owned(), "window".to_owned())
+            .unwrap();
+        assert!(registry.lookup_for_owner(&id, "other-owner").is_err());
+        let VerifiedSession::Local(verified) = registry.revalidate_any(&id, "owner").unwrap()
+        else {
+            panic!("expected local package");
+        };
+        let root_response = hls_package_response(
+            &Method::GET,
+            verified.file,
+            &id,
+            haven_common::hls::PLAYLIST_ENTRY,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(root_response.status(), 200);
+        assert_eq!(
+            root_response.headers()["content-type"],
+            "application/vnd.apple.mpegurl"
+        );
+        assert!(std::str::from_utf8(root_response.body())
+            .unwrap()
+            .contains(&format!("http://haven-resource.hls/{id}/asset-000000.bin")));
+        let VerifiedSession::Local(verified) = registry.revalidate_any(&id, "owner").unwrap()
+        else {
+            panic!("expected local package");
+        };
+        let asset = hls_package_response(
+            &Method::GET,
+            verified.file,
+            &id,
+            "asset-000000.bin",
+            Some("bytes=2-4"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(asset.status(), 206);
+        assert_eq!(asset.body(), b"cde");
+        assert_eq!(asset.headers()["content-range"], "bytes 2-4/6");
+        registry.remove_for_owner(&id, "owner").unwrap();
+        assert!(registry.revalidate_any(&id, "owner").is_err());
+    }
+
+    #[test]
     fn hls_manifest_rewrites_segments_and_uri_attrs_to_proxy() {
         let manifest = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-MAP:URI=\"init.mp4\"\nseg0.ts\nhttps://other-cdn.example.net/abs.ts\n";
         let mut targets = std::collections::HashMap::new();
@@ -2367,6 +2546,171 @@ mod tests {
     }
 
     #[test]
+    fn hls_proxy_preserves_programme_on_cdn_service_ports_instead_of_only_ads() {
+        let manifest = "#EXTM3U\n#EXTINF:870.326,\nhttps://programme.example.com:65/a.ts\n#EXT-X-DISCONTINUITY\n#EXTINF:17.64,\nhttps://ads.example.com/ad.ts\n#EXT-X-DISCONTINUITY\n#EXTINF:708.537,\nhttps://programme.example.com:65/b.ts\n#EXT-X-DISCONTINUITY\n#EXTINF:17.64,\nhttps://ads.example.com/ad.ts\n#EXT-X-ENDLIST\n";
+        let mut targets = Vec::new();
+        let rewritten = rewrite_hls_manifest(
+            manifest,
+            "https://catalog.example.com/index.m3u8",
+            "grant",
+            "version",
+            StreamUrlScope::Media,
+            &mut |url| {
+                targets.push(url.to_owned());
+                targets.len().to_string()
+            },
+        )
+        .unwrap();
+        assert_eq!(targets.len(), 4);
+        assert_eq!(
+            targets
+                .iter()
+                .filter(|url| reqwest::Url::parse(url).unwrap().port() == Some(65))
+                .count(),
+            2
+        );
+        assert_eq!(
+            rewritten
+                .lines()
+                .filter(|line| line.starts_with("http://haven-resource.stream/"))
+                .count(),
+            4
+        );
+        assert_eq!(
+            rewritten
+                .lines()
+                .filter(|line| line.starts_with("#EXTINF:"))
+                .count(),
+            4
+        );
+        let duration = |text: &str| {
+            text.lines()
+                .filter_map(|line| line.strip_prefix("#EXTINF:"))
+                .map(|value| value.split(',').next().unwrap().parse::<f64>().unwrap())
+                .sum::<f64>()
+        };
+        assert!((duration(&rewritten) - 1614.143).abs() < 0.001);
+        assert_eq!(duration(manifest), duration(&rewritten));
+    }
+
+    #[test]
+    fn hls_proxy_refuses_the_entire_playlist_when_a_segment_key_or_map_is_invalid() {
+        for resource in [
+            "#EXTINF:1500,\nhttp://169.254.169.254/programme.ts\n",
+            "#EXT-X-KEY:METHOD=AES-128,URI=\"data:text/plain,key\"\n",
+            "#EXT-X-MAP:URI=\"http://10.0.0.1/init.mp4\"\n",
+        ] {
+            let manifest = format!(
+                "#EXTM3U\n{resource}#EXTINF:35,\nhttps://ads.example.com/ad.ts\n#EXT-X-ENDLIST\n"
+            );
+            assert!(rewrite_hls_manifest(
+                &manifest,
+                "https://catalog.example.com/index.m3u8",
+                "grant",
+                "version",
+                StreamUrlScope::Media,
+                &mut |_| "token".into()
+            )
+            .is_none());
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "explicit real catalogue/proxy/segment verification for reported ad-only episode"]
+    async fn reported_episode_retains_full_programme_through_the_production_stream_proxy() {
+        let client = haven_infrastructure::cms10::Cms10Client::new().unwrap();
+        let entry = client
+            .detail(
+                haven_application::services::source_registry::IKUN_ENDPOINT,
+                "71116",
+            )
+            .await
+            .unwrap();
+        let root = &entry.play_urls.first().unwrap().1;
+        let registry = crate::stream_registry::StreamRegistry::new();
+        let grant = registry
+            .register(hls_stream_facts(root), root, "main")
+            .unwrap();
+        let inner = registry.lookup(&grant.to_string(), "main").unwrap();
+        let mut target = String::new();
+        let mut version = String::new();
+        for _ in 0..4 {
+            let response = serve_stream_with_resolution(
+                &inner,
+                &grant.to_string(),
+                &target,
+                &version,
+                None,
+                None,
+                StreamResolution::System,
+            )
+            .await
+            .unwrap();
+            let text = std::str::from_utf8(response.body()).unwrap();
+            let references: Vec<_> = text
+                .lines()
+                .filter(|line| !line.is_empty() && !line.starts_with('#'))
+                .collect();
+            let parse = |uri: &str| {
+                let url = reqwest::Url::parse(uri).unwrap();
+                let query: std::collections::HashMap<_, _> = url
+                    .query_pairs()
+                    .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                    .collect();
+                (query["u"].clone(), query["v"].clone())
+            };
+            let durations: Vec<f64> = text
+                .lines()
+                .filter_map(|line| line.strip_prefix("#EXTINF:"))
+                .map(|value| value.split(',').next().unwrap().parse::<f64>().unwrap())
+                .collect();
+            if durations.is_empty() {
+                (target, version) = parse(references[0]);
+                continue;
+            }
+            assert_eq!(
+                references.len(),
+                durations.len(),
+                "no dangling durations or omitted media segments"
+            );
+            assert!(
+                durations.iter().sum::<f64>() > 1200.0,
+                "must retain programme, not 35s advertisements"
+            );
+            let programme = references
+                .iter()
+                .find_map(|uri| {
+                    let (token, revision) = parse(uri);
+                    let upstream = inner.resolve_target(&revision, &token)?;
+                    (reqwest::Url::parse(&upstream).ok()?.port() == Some(65))
+                        .then_some((token, revision))
+                })
+                .expect("programme CDN service-port segment must survive rewrite");
+            let media = serve_stream_with_resolution(
+                &inner,
+                &grant.to_string(),
+                &programme.0,
+                &programme.1,
+                None,
+                None,
+                StreamResolution::System,
+            )
+            .await
+            .unwrap();
+            assert_eq!(media.status(), 200);
+            assert!(!media.body().is_empty());
+            println!(
+                "full timeline: {:.3}s / {} segments; real programme segment {} bytes",
+                durations.iter().sum::<f64>(),
+                durations.len(),
+                media.body().len()
+            );
+            return;
+        }
+        panic!("no media playlist reached");
+    }
+
+    #[test]
     fn hls_manifest_validation_rejects_non_manifest_body() {
         assert!(looks_like_hls_manifest(
             b"\xEF\xBB\xBF #EXTM3U\n#EXTINF:1\nsegment.ts\n"
@@ -2374,6 +2718,17 @@ mod tests {
         assert!(!looks_like_hls_manifest(b"<html>upstream error</html>"));
         assert!(!looks_like_hls_manifest(b""));
         assert!(!looks_like_hls_manifest(b"\xFF\xFE#EXTM3U"));
+        let normalized = rewrite_hls_manifest(
+            "\u{feff} #EXTM3U\n#EXTINF:10,\nsegment.ts\n#EXT-X-ENDLIST\n",
+            "https://cdn.example.com/index.m3u8",
+            "grant",
+            "v",
+            StreamUrlScope::Media,
+            &mut |_| "token".into(),
+        )
+        .unwrap();
+        assert!(normalized.starts_with("#EXTM3U\n"));
+        assert!(normalized.contains("?u=token&v=v"));
     }
 
     #[test]

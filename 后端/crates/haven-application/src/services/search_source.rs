@@ -36,6 +36,8 @@ use crate::wire::{
     SearchStartResultDto, WorkCardDto,
 };
 
+mod query;
+
 /// 查询长度上限（契约 §36.3 输入校验）。
 pub const MAX_QUERY_LEN: usize = 200;
 /// 单来源结果上限（契约 §36.3 输入校验）。
@@ -117,6 +119,7 @@ struct RunningOp {
     /// 否则后面的可导入卡片会发生索引漂移，用户点击 A 实际导入 B 或收到
     /// `RESOURCE_NOT_FOUND`。
     candidates: Arc<Mutex<Vec<String>>>,
+    revisions: Mutex<std::collections::BTreeMap<String, String>>,
 }
 
 /// 操作监督者：运行表按归一化 query 索引（幂等合并）；终态记录按 operationId 索引。
@@ -129,6 +132,7 @@ struct Supervisor {
 struct TerminalRecord {
     inserted_at: std::time::Instant,
     candidates: Vec<String>,
+    revisions: std::collections::BTreeMap<String, String>,
 }
 
 const TERMINAL_HISTORY_CAP: usize = 256;
@@ -155,6 +159,7 @@ impl Supervisor {
             task_id: new_id("task-search"),
             cancel: Arc::new(AtomicBool::new(false)),
             candidates: Arc::new(Mutex::new(Vec::new())),
+            revisions: Mutex::new(std::collections::BTreeMap::new()),
         });
         running.insert(query_key.to_owned(), op.clone());
         RegisterResult::Registered(
@@ -183,6 +188,16 @@ impl Supervisor {
             .running_by_query
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let revisions = running
+            .get(query_key)
+            .filter(|op| op.operation_id == operation_id)
+            .map(|op| {
+                op.revisions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+            })
+            .unwrap_or_default();
         // 条件删除：仅当仍是本操作占位时移除（防误删并发同键新任务——理论上
         // try_register 的互斥使该窗口不存在，防御性保留）。
         if let Some(op) = running.get(query_key) {
@@ -190,7 +205,8 @@ impl Supervisor {
                 running.remove(query_key);
             }
         }
-        drop(running);
+        // Keep the registration lock until the terminal cache is installed.
+        // cancel/import must never observe a gap where the operation is in neither.
         let mut terminal = self.terminal.lock().unwrap_or_else(|e| e.into_inner());
         if terminal.len() >= TERMINAL_HISTORY_CAP {
             if let Some(oldest) = terminal
@@ -206,6 +222,7 @@ impl Supervisor {
             TerminalRecord {
                 inserted_at: std::time::Instant::now(),
                 candidates,
+                revisions,
             },
         );
     }
@@ -392,6 +409,15 @@ impl SearchSourceService {
             }
         };
 
+        if let Some(op) = self
+            .supervisor
+            .running_by_query
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&query_key)
+        {
+            *op.revisions.lock().unwrap_or_else(|e| e.into_inner()) = snapshot.revisions.clone();
+        }
         let emitter = Arc::new(TaskEmitter {
             operation_id: operation_id.clone(),
             sink: self.sink.clone(),
@@ -411,9 +437,21 @@ impl SearchSourceService {
             limit: request.limit_per_source.unwrap_or(DEFAULT_LIMIT_PER_SOURCE),
         };
         let op_for_spawn = operation_id.clone();
-        let enabled_sources = snapshot.sources;
+        let mut enabled_sources = snapshot.sources;
+        // Scheduling only: content-stage evidence must not overwrite search health.
+        // Facts are local, revision-scoped and expire; unknown sources retain their
+        // ordinary search priority and remain eligible for exploration.
+        for source in &mut enabled_sources {
+            if let Ok(quality) = self.registry.content_quality(&source.source_id).await {
+                if let Some(evidence) = quality.sample.or(quality.detail) {
+                    source.health = evidence.health;
+                    source.latency_ms = Some(evidence.latency_ms);
+                    source.success_rate = Some(evidence.success_rate);
+                }
+            }
+        }
         let health = HealthContext {
-            revisions: snapshot.revisions,
+            revisions: snapshot.health_revisions,
             recorder: self.health.clone(),
         };
 
@@ -440,6 +478,10 @@ impl SearchSourceService {
                 Ok(None) => SearchSourceEventKind::Completed,
                 Err(_) => SearchSourceEventKind::Failed,
             };
+            // A terminal event authorizes immediate retry/import in the UI. Publish
+            // it only after both the old registration and its import cache settle.
+            let final_candidates = candidates.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            supervisor.remove(&supervisor_query_key, &op_for_spawn, final_candidates);
             match terminal_kind {
                 SearchSourceEventKind::Failed => {
                     emitter.emit(
@@ -452,8 +494,6 @@ impl SearchSourceService {
                 }
                 kind => emitter.emit(kind, None, Vec::new(), None, None),
             }
-            let final_candidates = candidates.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            supervisor.remove(&supervisor_query_key, &op_for_spawn, final_candidates);
         });
 
         Ok(SearchStartResultDto {
@@ -480,12 +520,63 @@ impl SearchSourceService {
     pub fn candidate_external_id(&self, operation_id: &str, index: u32) -> Option<String> {
         self.supervisor.candidate_external_id(operation_id, index)
     }
+
+    /// Receipts retain the configuration generation that produced their IDs.
+    pub async fn validate_candidate_revision(
+        &self,
+        operation_id: &str,
+        source_id: &str,
+    ) -> Result<Option<String>, AppError> {
+        let expected = {
+            let running = self
+                .supervisor
+                .running_by_query
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(op) = running.values().find(|op| op.operation_id == operation_id) {
+                Some(
+                    op.revisions
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(source_id)
+                        .cloned(),
+                )
+            } else {
+                self.supervisor
+                    .terminal
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(operation_id)
+                    .map(|op| op.revisions.get(source_id).cloned())
+            }
+        }
+        .ok_or_else(|| {
+            AppError::new(
+                "RESOURCE_NOT_FOUND",
+                ErrorKind::NotFound,
+                "搜索候选已过期，请重新搜索",
+                false,
+            )
+        })?;
+        let current = self.registry.enabled_sources_snapshot().await?;
+        if current.revisions.get(source_id).cloned() != expected {
+            return Err(AppError::new(
+                "SOURCE_CONFIG_STALE",
+                ErrorKind::Conflict,
+                "来源配置已更改，请重新搜索",
+                true,
+            ));
+        }
+        Ok(expected)
+    }
 }
 
 // ---------- 并行调度（V2-H 后续：全开均衡） ----------
 
 const MAX_CONCURRENCY: usize = 5;
-const SOURCE_TIMEOUT: Duration = Duration::from_secs(5);
+// Allow the adapters' bounded requests (up to 15 seconds) to complete. Results
+// still arrive progressively, and cancellation is polled independently.
+const SOURCE_TIMEOUT: Duration = Duration::from_secs(20);
 const CANCEL_POLL: Duration = Duration::from_millis(25);
 
 #[allow(dead_code)]
@@ -701,7 +792,13 @@ async fn run_dispatch(
                 let probe_started_at = UtcMillis::now();
                 let probed = !is_cancelled();
                 let started = std::time::Instant::now();
-                let call = participant.search_for(&source_id, &query, limit, &is_cancelled);
+                let call = query::search_with_year_fallback(
+                    participant.as_ref(),
+                    &source_id,
+                    &query,
+                    limit,
+                    &is_cancelled,
+                );
                 let (kind, latency_ms) = match tokio::time::timeout(SOURCE_TIMEOUT, call).await {
                     Ok(Ok(works)) => (
                         SourceOutcomeKind::Result {
@@ -819,13 +916,25 @@ async fn run_dispatch(
                     );
                 }
                 match kind {
-                    SourceOutcomeKind::Result { source_id, works } => {
+                    SourceOutcomeKind::Result {
+                        source_id,
+                        mut works,
+                    } => {
+                        // Multi-category providers may return other media kinds. Filter
+                        // before both the event and import cache so indices stay aligned.
+                        query::retain_category(&mut works, query.category);
                         {
                             // `SearchSourceEventData.works` 与此缓存共享同一批次、同一
                             // 到达顺序。缓存所有展示句柄，确保前端使用的 index 不会因
                             // metadata-only 结果被跳过而错位；导入能力仍由
                             // `SourceImportService::import_candidate` 最终裁决。
-                            cache_displayed_candidates(&candidates, &works);
+                            let slots = cache_displayed_candidates(&candidates, &works);
+                            for (work, slot) in works.iter_mut().zip(slots) {
+                                // Provider handles can contain entry URLs or M3U access
+                                // parameters. Only the server-side receipt cache needs
+                                // them; the UI gets a stable opaque per-operation ID.
+                                work.work_id = format!("candidate-{}-{slot}", emitter.operation_id);
+                            }
                         }
                         emitter.emit(
                             SearchSourceEventKind::SourceResult,
@@ -903,9 +1012,24 @@ async fn run_dispatch(
 /// to the user, but `SourceImportService` will reject their handles with a
 /// stable unsupported error. Omitting them here would make the UI's display
 /// index refer to a different array and could import the wrong work.
-fn cache_displayed_candidates(candidates: &Arc<Mutex<Vec<String>>>, works: &[WorkCardDto]) {
+fn cache_displayed_candidates(
+    candidates: &Arc<Mutex<Vec<String>>>,
+    works: &[WorkCardDto],
+) -> Vec<usize> {
     let mut cache = candidates.lock().unwrap_or_else(|e| e.into_inner());
-    cache.extend(works.iter().map(|card| card.work_id.clone()));
+    let mut first_slots: HashMap<String, usize> = HashMap::new();
+    for (index, handle) in cache.iter().enumerate() {
+        first_slots.entry(handle.clone()).or_insert(index);
+    }
+    let mut slots = Vec::with_capacity(works.len());
+    for card in works {
+        let next = cache.len();
+        slots.push(*first_slots.entry(card.work_id.clone()).or_insert(next));
+        // Duplicate displayed cards still occupy a receipt slot. Their opaque
+        // display identity is shared so presentation deduplication keeps working.
+        cache.push(card.work_id.clone());
+    }
+    slots
 }
 
 /// 只有需要访问用户配置端点的聚合来源才要求 `endpointConfigured`。
@@ -913,6 +1037,13 @@ fn cache_displayed_candidates(candidates: &Arc<Mutex<Vec<String>>>, works: &[Wor
 /// 端点归属：MangaDex、arXiv 等固定 Provider 同样可能支持在线读取或下载，
 /// 但它们的地址由后端拥有，不应因为 Wire 中没有端点而被跳过。
 fn source_requires_endpoint(source: &crate::wire::SourceDescriptorDto) -> bool {
+    if source
+        .configuration
+        .as_ref()
+        .is_some_and(|configuration| configuration.config_ready)
+    {
+        return false;
+    }
     matches!(source.source_id.as_str(), "cms10" | "m3u") || source.source_id.starts_with("custom_")
 }
 
@@ -941,6 +1072,76 @@ fn new_id(prefix: &str) -> String {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[tokio::test]
+    async fn terminal_callback_can_immediately_register_the_same_query_again() {
+        struct ReentrantSink {
+            supervisor: Mutex<Option<Arc<Supervisor>>>,
+            key: Mutex<Option<String>>,
+            result: Mutex<Option<tokio::sync::oneshot::Sender<bool>>>,
+        }
+        impl SearchEventSink for ReentrantSink {
+            fn emit_search_event(&self, event: SearchSourceEvent) {
+                let guard = self.supervisor.lock().unwrap();
+                let supervisor = guard.as_ref().unwrap();
+                if event.kind == SearchSourceEventKind::Started {
+                    *self.key.lock().unwrap() = supervisor
+                        .running_by_query
+                        .lock()
+                        .unwrap()
+                        .keys()
+                        .next()
+                        .cloned();
+                } else if matches!(
+                    event.kind,
+                    SearchSourceEventKind::Completed
+                        | SearchSourceEventKind::Cancelled
+                        | SearchSourceEventKind::Failed
+                ) {
+                    let cached = supervisor
+                        .terminal
+                        .lock()
+                        .unwrap()
+                        .contains_key(&event.operation_id);
+                    let terminal = supervisor.cancel(&event.operation_id)
+                        == Some(SearchCancelOutcome::AlreadyTerminal);
+                    let key = self.key.lock().unwrap().clone().unwrap();
+                    let can_retry = matches!(
+                        supervisor.try_register(&key),
+                        RegisterResult::Registered(..)
+                    );
+                    if let Some(sender) = self.result.lock().unwrap().take() {
+                        let _ = sender.send(cached && terminal && can_retry);
+                    }
+                }
+            }
+        }
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let sink = Arc::new(ReentrantSink {
+            supervisor: Mutex::new(None),
+            key: Mutex::new(None),
+            result: Mutex::new(Some(sender)),
+        });
+        let db = Arc::new(haven_infrastructure::Db::open_in_memory().unwrap());
+        let repos = Arc::new(haven_infrastructure::db::repos::SqliteRepositories::new(db));
+        let service =
+            SearchSourceService::new(SourceRegistryService::new(repos), vec![], sink.clone());
+        *sink.supervisor.lock().unwrap() = Some(service.supervisor.clone());
+        service
+            .start(SearchSourceStartRequest {
+                query: "三体".into(),
+                category: None,
+                limit_per_source: None,
+            })
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), receiver)
+                .await
+                .unwrap()
+                .unwrap()
+        );
+    }
 
     #[tokio::test]
     async fn query_limit_counts_unicode_characters_instead_of_bytes() {
@@ -1114,9 +1315,12 @@ mod tests {
 
     pub(super) fn card(work_id: &str, title: &str) -> WorkCardDto {
         WorkCardDto {
+            authors: None,
+            source_importable: None,
             work_id: work_id.to_owned(),
             title: title.to_owned(),
             original_title: None,
+            alternate_titles: None,
             description: None,
             categories: vec![crate::wire::ContentCategory::Comic],
             available_media_types: vec![crate::wire::MediaTypeDto::Comic],
@@ -1128,6 +1332,7 @@ mod tests {
             favorite: false,
             progress: None,
             primary_action: None,
+            source_reference: None,
             external_ids: Vec::new(),
         }
     }
@@ -1157,6 +1362,99 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn emitted_candidate_ids_hide_provider_payload_without_changing_import_receipts() {
+        const HANDLE: &str = "content-candidate-m3u-channel%01https%3A%2F%2Fmedia.example.invalid%2Fwatch%3Ftoken%3Dprivate-access-value";
+        struct Participant;
+        #[async_trait::async_trait]
+        impl SearchSourceParticipant for Participant {
+            fn source_id(&self) -> &str {
+                "m3u"
+            }
+            async fn search(
+                &self,
+                _: &str,
+                _: u32,
+                _: &(dyn Fn() -> bool + Send + Sync),
+            ) -> Result<Vec<WorkCardDto>, AppError> {
+                let mut item = card(HANDLE, "频道");
+                item.source_importable = Some(true);
+                Ok(vec![item.clone(), item])
+            }
+        }
+        struct Sink(tokio::sync::mpsc::UnboundedSender<SearchSourceEvent>);
+        impl SearchEventSink for Sink {
+            fn emit_search_event(&self, event: SearchSourceEvent) {
+                let _ = self.0.send(event);
+            }
+        }
+        let db = Arc::new(haven_infrastructure::Db::open_in_memory().unwrap());
+        let repos = Arc::new(haven_infrastructure::db::repos::SqliteRepositories::new(db));
+        let registry = SourceRegistryService::new(repos);
+        registry
+            .set_endpoint("m3u", "https://catalog.example.invalid/list.m3u")
+            .await
+            .unwrap();
+        registry
+            .set(crate::wire::SourceRegistrySetRequest {
+                source_id: "m3u".into(),
+                enabled: true,
+            })
+            .await
+            .unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let service =
+            SearchSourceService::new(registry, vec![Arc::new(Participant)], Arc::new(Sink(tx)));
+        let started = service
+            .start(crate::wire::SearchSourceStartRequest {
+                query: "频道".into(),
+                category: None,
+                limit_per_source: Some(5),
+            })
+            .await
+            .unwrap();
+        let mut emitted = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(event) = rx.recv().await {
+                if event.kind == SearchSourceEventKind::SourceResult {
+                    emitted.extend(event.data.works);
+                }
+                if event.kind == SearchSourceEventKind::Completed {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(emitted.len(), 2);
+        assert_eq!(
+            emitted[0].work_id, emitted[1].work_id,
+            "duplicate identities still deduplicate in presentation"
+        );
+        assert_eq!(emitted[0].source_importable, Some(true));
+        let json = serde_json::to_string(&emitted).unwrap();
+        for forbidden in [
+            "private-access-value",
+            "media.example.invalid",
+            "https%3A",
+            HANDLE,
+        ] {
+            assert!(!json.contains(forbidden));
+        }
+        assert_eq!(
+            service
+                .candidate_external_id(&started.operation_id, 0)
+                .as_deref(),
+            Some(HANDLE)
+        );
+        assert_eq!(
+            service
+                .candidate_external_id(&started.operation_id, 1)
+                .as_deref(),
+            Some(HANDLE)
+        );
+    }
+
+    #[tokio::test]
     async fn searches_sources_concurrently() {
         let current = Arc::new(AtomicUsize::new(0));
         let max = Arc::new(AtomicUsize::new(0));
@@ -1172,6 +1470,7 @@ mod tests {
         // Build enabled descriptors
         let enabled: Vec<crate::wire::SourceDescriptorDto> = (0..4)
             .map(|i| crate::wire::SourceDescriptorDto {
+                configuration: None,
                 source_id: format!("src{i}"),
                 display_name: format!("src{i}"),
                 kinds: vec![crate::wire::SourceKindDto::Search],
@@ -1236,7 +1535,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn starting_search_on_an_empty_database_keeps_cms10_opt_in() {
+    async fn starting_search_on_an_empty_database_initializes_video_resources() {
         let db = Arc::new(haven_infrastructure::Db::open_in_memory().unwrap());
         let repos = Arc::new(haven_infrastructure::db::repos::SqliteRepositories::new(db));
         let registry = SourceRegistryService::new(repos);
@@ -1265,14 +1564,68 @@ mod tests {
             .iter()
             .find(|source| source.source_id == "cms10")
             .expect("空库搜索必须包含 CMS10 来源");
-        assert!(!cms10.enabled);
-        assert!(!cms10.endpoint_configured);
-        assert_eq!(calls.load(Ordering::SeqCst), 0, "未配置的 CMS10 不应被调度");
+        assert!(cms10.enabled);
+        assert!(cms10.endpoint_configured);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while calls.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("出厂影视来源应被搜索调度");
+    }
+
+    #[tokio::test]
+    async fn slow_successful_source_is_allowed_to_finish_its_request() {
+        let db = Arc::new(haven_infrastructure::Db::open_in_memory().unwrap());
+        let repos = Arc::new(haven_infrastructure::db::repos::SqliteRepositories::new(db));
+        let registry = SourceRegistryService::new(repos);
+        let enabled = registry
+            .list()
+            .await
+            .unwrap()
+            .sources
+            .into_iter()
+            .filter(|source| source.source_id == "mangadex")
+            .collect();
+        let participant = Arc::new(FakeParticipant {
+            id: "mangadex".to_owned(),
+            delay: Duration::from_secs(6),
+            current: Arc::new(AtomicUsize::new(0)),
+            max: Arc::new(AtomicUsize::new(0)),
+        });
+        let sink = Arc::new(CaptureSink {
+            events: Mutex::new(Vec::new()),
+        });
+        let emitter = Arc::new(TaskEmitter {
+            operation_id: "slow-success".to_owned(),
+            sink: sink.clone(),
+            emit_lock: Mutex::new(0),
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        let result = run_dispatch(
+            vec![participant],
+            DispatchQuery {
+                text: "witch".to_owned(),
+                category: None,
+                limit: 1,
+            },
+            enabled,
+            emitter,
+            Arc::new(Mutex::new(Vec::new())),
+            no_health(),
+        )
+        .await;
+        assert_eq!(result, None);
+        let events = sink.events.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, SearchSourceEventKind::SourceResult);
     }
 
     #[test]
     fn endpoint_gate_only_applies_to_configured_aggregate_sources() {
         let metadata = crate::wire::SourceDescriptorDto {
+            configuration: None,
             source_id: "tvmaze".into(),
             display_name: "TVMaze".into(),
             kinds: vec![crate::wire::SourceKindDto::Search],
@@ -1289,6 +1642,7 @@ mod tests {
         };
         assert!(!source_requires_endpoint(&metadata));
         let stream = crate::wire::SourceDescriptorDto {
+            configuration: None,
             source_id: "cms10".into(),
             kinds: vec![crate::wire::SourceKindDto::OnlineRead],
             ..metadata
@@ -1316,6 +1670,7 @@ mod tests {
     fn endpoint_gate_covers_user_registered_feed_sources() {
         // 用户登记的 RSS/Atom 订阅源属于 `custom_` 家族：没有端点就不能搜索。
         let feed = crate::wire::SourceDescriptorDto {
+            configuration: None,
             source_id: "custom_feed_0123456789ab".into(),
             display_name: "我的订阅".into(),
             kinds: vec![
@@ -1335,6 +1690,7 @@ mod tests {
         };
         assert!(source_requires_endpoint(&feed));
         let custom_opds = crate::wire::SourceDescriptorDto {
+            configuration: None,
             source_id: "custom_0123456789ab".into(),
             ..feed
         };
@@ -1414,6 +1770,7 @@ mod tests {
         ];
         let enabled: Vec<crate::wire::SourceDescriptorDto> = vec![
             crate::wire::SourceDescriptorDto {
+                configuration: None,
                 source_id: "fast".to_owned(),
                 display_name: "fast".to_owned(),
                 kinds: vec![crate::wire::SourceKindDto::Search],
@@ -1429,6 +1786,7 @@ mod tests {
                 success_rate: Some(0.9),
             },
             crate::wire::SourceDescriptorDto {
+                configuration: None,
                 source_id: "slow".to_owned(),
                 display_name: "slow".to_owned(),
                 kinds: vec![crate::wire::SourceKindDto::Search],

@@ -5,7 +5,9 @@
 
 use haven_application::services::source_config_cache::InMemorySourceConfigCache;
 use haven_application::services::source_registry::SourceHealthRecorder;
-use haven_application::wire::{SourceHealthDto, SourceSetCredentialRequest};
+use haven_application::wire::{
+    SourceHealthDto, SourceRegistrySetRequest, SourceSetCredentialRequest,
+};
 
 use super::fixtures::{
     NoopCredentialStore, current_revision, descriptor_of, obs, registry_with_health,
@@ -80,6 +82,102 @@ async fn a_to_b_to_a_endpoint_changes_invalidate_stale_outcomes() {
         descriptor_of(&registry, "cms10").await.health,
         SourceHealthDto::Ok
     );
+}
+
+/// 影视预设重新启用来源时同样不能恢复旧候选；端点未变则保留健康历史。
+#[tokio::test]
+async fn preset_reenable_revokes_old_candidates_but_keeps_endpoint_health() {
+    let (registry, _repos) = registry_with_health();
+    let source_id = "cms10";
+    let before = registry.enabled_sources_snapshot().await.unwrap();
+    let endpoint_revision = current_revision(&registry, source_id).await;
+    registry
+        .record_search_observation(obs(source_id, endpoint_revision.clone(), 1_000, true))
+        .await
+        .unwrap();
+
+    registry
+        .set(SourceRegistrySetRequest {
+            source_id: source_id.into(),
+            enabled: false,
+        })
+        .await
+        .unwrap();
+    let disabled = registry.enabled_sources_snapshot().await.unwrap();
+    assert_ne!(
+        disabled.revisions.get(source_id),
+        before.revisions.get(source_id)
+    );
+    assert!(!descriptor_of(&registry, source_id).await.enabled);
+    registry.apply_video_preset().await.unwrap();
+
+    let after = registry.enabled_sources_snapshot().await.unwrap();
+    assert_ne!(
+        before.revisions.get(source_id),
+        after.revisions.get(source_id)
+    );
+    assert_ne!(
+        disabled.revisions.get(source_id),
+        after.revisions.get(source_id)
+    );
+    assert_eq!(
+        endpoint_revision,
+        current_revision(&registry, source_id).await
+    );
+    let projected = descriptor_of(&registry, source_id).await;
+    assert!(projected.enabled);
+    assert_eq!(projected.health, SourceHealthDto::Ok);
+    assert_eq!(projected.success_rate, Some(1.0));
+
+    registry.apply_video_preset().await.unwrap();
+    let repeated = registry.enabled_sources_snapshot().await.unwrap();
+    assert_eq!(after.revisions, repeated.revisions);
+}
+
+#[tokio::test]
+async fn endpoint_aba_after_toggling_drops_old_health_and_accepts_a_fresh_check() {
+    let (registry, _repos) = registry_with_health();
+    let source_id = "cms10";
+    let endpoint_a = "https://a.example.invalid/api.php";
+    registry.set_endpoint(source_id, endpoint_a).await.unwrap();
+    let old = current_revision(&registry, source_id).await;
+    registry
+        .record_search_observation(obs(source_id, old.clone(), 5_000, true))
+        .await
+        .unwrap();
+    for enabled in [false, true] {
+        registry
+            .set(SourceRegistrySetRequest {
+                source_id: source_id.into(),
+                enabled,
+            })
+            .await
+            .unwrap();
+    }
+    assert_eq!(current_revision(&registry, source_id).await, old);
+    registry
+        .set_endpoint(source_id, "https://b.example.invalid/api.php")
+        .await
+        .unwrap();
+    registry.set_endpoint(source_id, endpoint_a).await.unwrap();
+    let fresh = current_revision(&registry, source_id).await;
+    assert_ne!(old, fresh);
+    registry
+        .record_search_observation(obs(source_id, old, 6_000, true))
+        .await
+        .unwrap();
+    assert_eq!(
+        descriptor_of(&registry, source_id).await.health,
+        SourceHealthDto::Unknown
+    );
+
+    registry
+        .record_search_observation(obs(source_id, fresh, 2_000, false))
+        .await
+        .unwrap();
+    let projected = descriptor_of(&registry, source_id).await;
+    assert_eq!(projected.health, SourceHealthDto::Degraded);
+    assert_eq!(projected.success_rate, Some(0.0));
 }
 
 /// 同值重复设置不产生新版本：健康历史不被无谓作废。

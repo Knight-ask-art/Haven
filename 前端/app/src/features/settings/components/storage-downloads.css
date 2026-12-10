@@ -23,6 +23,10 @@
 .download-segment button[aria-pressed=true] { color: var(--storage-action-on-active); background: var(--storage-action-active); border-color: transparent; }
 .storage-management-note { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
 .storage-message { padding: 24px; color: var(--haven-settings-muted-strong); font-size: 13px; line-height: 22px; }
+.storage-oauth-setup .storage-message { overflow-wrap: anywhere; }
+.storage-oauth-setup > section > .storage-detail { margin: 12px 24px; color: var(--haven-settings-muted-strong); font-size: 12px; line-height: 22px; }
+.storage-oauth-setup ol.storage-detail { padding-left: 20px; list-style: decimal; }
+.storage-oauth-setup .storage-actions { padding: 12px 24px 24px; }
 .storage-error { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 16px 24px; color: var(--haven-settings-danger); background: var(--haven-settings-danger-surface); border-radius: 12px; font-size: 13px; line-height: 22px; }
 .storage-table { width: 100%; border-collapse: collapse; font-size: 13px; }
 .storage-table th { padding: 10px 24px; color: var(--haven-settings-muted-strong); font-size: 11px; font-weight: 500; text-align: left; background: var(--haven-settings-control); }

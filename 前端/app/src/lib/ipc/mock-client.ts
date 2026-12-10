@@ -18,6 +18,7 @@
 //   （revision 与 Result 同源，镜像 P1-8 settings.changed 语义）。
 
 import type { HavenClient } from "./client";
+import { guardAgentTraceGetRequest } from "./agent-trace-wire.js";
 import type { UpdaterCheckResult, UpdaterInstallResult } from "./client";
 import type {
   FavoriteSetRequest,
@@ -98,6 +99,8 @@ import type {
   SearchSourceEventKind,
   SearchSourceCancelRequest,
   SearchSourceCancelResultDto,
+  SourceCandidateAssessRequest,
+  SourceCandidateAssessmentDto,
   SourceWorkImportRequest,
   SourceWorkImportResult,
   CredentialStatusRequest,
@@ -153,6 +156,15 @@ import type {
   AgentSettingsProposalRejectResultDto,
   AgentTraceGetRequest,
   AgentTraceGetResultDto,
+  AiConversationDeleteRequest,
+  AiConversationDto,
+  AiConversationGetRequest,
+  AiConversationListResultDto,
+  AiConversationMessageDto,
+  AiConversationMutationResultDto,
+  AiConversationSaveRequest,
+  AiConversationSaveResultDto,
+  AiConversationSummaryDto,
   AiModelCapabilityDto,
   AiProviderModelsCatalogDto,
   AiProviderModelsListRequest,
@@ -646,6 +658,30 @@ interface MockAgentProposalRecord {
   receipt?: { appliedRevision: string; appliedAt: string; changed: boolean }
 }
 
+/** Mock 的会话历史记录：与真实后端同一套 revision / 轮次语义，只是存在内存里。 */
+interface MockAiConversationRecord {
+  conversationId: string
+  title: string
+  revision: number
+  pendingRequestId: string | null
+  createdAt: string
+  updatedAt: string
+  messages: AiConversationMessageDto[]
+}
+
+function mockConversationDto(record: MockAiConversationRecord): AiConversationDto {
+  return {
+    schemaVersion: 1,
+    conversationId: record.conversationId,
+    title: record.title,
+    revision: record.revision,
+    pendingRequestId: record.pendingRequestId,
+    createdAt: record.createdAt,
+    updatedAt: record.updatedAt,
+    messages: record.messages,
+  }
+}
+
 /** 从 SettingsValue 里取出阅读分区（形状不符即抛错，不做静默降级）。 */
 function readingSettingsOf(value: SettingsValue): PreferenceReadingSettingsDto {
   if (typeof value !== "object" || value === null || !("section" in value)) {
@@ -886,6 +922,8 @@ export class MockHavenClient implements HavenClient {
   private readonly markers: MarkerDto[] = [];
   private readonly agentProposals = new Map<string, MockAgentProposalRecord>();
   private agentProposalCounter = 1;
+  /** UX-03：工作台会话历史的内存态（Mock 没有磁盘库，因此不声称跨重启保留）。 */
+  private readonly aiConversations = new Map<string, MockAiConversationRecord>();
   /** A5：Broker 与 Rust 侧一样**默认关闭**；只有显式 enable 才是 listening。 */
   private agentBrokerListening = false;
   private searchOperationCounter = 1;
@@ -974,6 +1012,10 @@ export class MockHavenClient implements HavenClient {
     return this.emptyLibrary
       ? (listEmpty as PageDto<WorkCardDto>)
       : (listNormal as PageDto<WorkCardDto>);
+  }
+
+  async libraryRemove(_request: WorkGetRequest): Promise<boolean> {
+    throw new HavenError({ code: "UNSUPPORTED", userMessage: "演示环境不支持移出媒体库", retryable: false });
   }
 
   async favoriteSet(request: FavoriteSetRequest): Promise<FavoriteSetResult> {
@@ -2089,24 +2131,26 @@ export class MockHavenClient implements HavenClient {
     registry.sources = registry.sources.map((source) => ({
       ...source,
       enabled: this.sourceEnabled.get(source.sourceId) ?? source.enabled,
+      endpointConfigured: this.sourceEndpoints.has(source.sourceId)
+        ? Boolean(this.sourceEndpoints.get(source.sourceId)) : source.endpointConfigured,
     }));
     for (const [sourceId, source] of this.customSources) {
       const feed = source.kind === "feed";
       const comic = source.kind === "komga" || source.kind === "kavita";
+      const video = source.kind === "cms10" || source.kind === "m3u";
       const comicLabel = source.kind === "kavita" ? "Kavita" : "Komga";
       const descriptor: SourceDescriptorDto = {
+        configuration: { protocol: source.kind, inputKind: "url", configReady: true, credentialSupported: !feed && !video, revision: "mock-video-revision" },
         sourceId,
         displayName: source.displayName,
-        kinds: feed || comic
-          ? ["search", "online_read", "offline_download"]
-          : ["search"],
-        categories: feed ? ["periodical"] : comic ? ["comic"] : ["book"],
+        kinds: ["search", "online_read", "offline_download"],
+        categories: video ? ["video"] : feed ? ["periodical"] : comic ? ["comic"] : ["book"],
         mode: "single",
-        notes: feed
+        notes: video ? "独立影视来源；浏览器预览仅模拟来源管理，不发起真实影视网络请求。" : feed
           ? "这是你添加的 RSS/Atom 订阅源；Haven 只读取该订阅源自身提供的条目内容，不会打开条目链接指向的网页。地址必须使用 HTTPS，且不能带查询串。"
           : comic
             ? `这是你添加的 ${comicLabel} 漫画库；搜索、章节列表、在线逐页阅读与 CBZ 下载都只访问该地址。API key 只保存在系统凭据管理器并作为请求头发送，不会出现在地址、日志或来源身份里。`
-            : "这是你添加的自定义 OPDS 书库；当前仅支持搜索，正文导入与下载尚未开放。可编辑地址或配置访问凭据。",
+            : "这是你添加的自定义 OPDS 书库；支持搜索、导入同源 EPUB 条目、在线阅读和下载，暂不支持 PDF。可编辑地址或配置访问凭据。",
         enabled: this.customSourceEnabled.get(sourceId) ?? false,
         health: "unknown",
         endpointConfigured: source.endpoint.length > 0,
@@ -2419,10 +2463,27 @@ export class MockHavenClient implements HavenClient {
     return [];
   }
 
+  async sourceRegistryApplyVideoPreset(): Promise<SourceRegistrySetResult> {
+    const registry = await this.sourceRegistryList();
+    const existing = registry.sources.find((source) => source.sourceId === "cms10");
+    if (existing?.endpointConfigured && this.sourceEndpoints.get("cms10") !== "mock:builtin-video-preset") {
+      throw new HavenError({ code: "REVISION_CONFLICT", userMessage: "影视源已配置其他接口，请重新加载后查看现有配置", retryable: false });
+    }
+    // Mock 只模拟配置投影，不包含生产预设 URL，也不参与网络请求。
+    this.sourceEndpoints.set("cms10", "mock:builtin-video-preset");
+    this.sourceEnabled.set("cms10", true);
+    this.sourceEnabled.set("cms10_ikun", true);
+    this.sourceEnabled.set("cms10_modu", true);
+    return { sourceId: "cms10", enabled: true };
+  }
+
   /** `source_registry_set_endpoint`：端点只入内存 Map；响应仅布尔投影。 */
   async sourceRegistrySetEndpoint(
     request: SourceEndpointSetRequest,
   ): Promise<SourceEndpointSetResult> {
+    if (["cms10_ikun", "cms10_modu", "cms10_uku", "cms10_xinlang"].includes(request.sourceId)) {
+      throw new HavenError({ code: "INVALID_ARGUMENT", userMessage: "该内置来源使用固定接口，可启用或停用", retryable: false });
+    }
     const registry = await this.sourceRegistryList();
     if (!registry.sources.some((source) => source.sourceId === request.sourceId)) {
       throw new HavenError(sourceSetErrorUnknown as never);
@@ -2438,11 +2499,11 @@ export class MockHavenClient implements HavenClient {
     if (endpoint) {
       this.sourceEndpoints.set(request.sourceId, endpoint.replace(/\/+$/, ""));
     } else {
-      this.sourceEndpoints.delete(request.sourceId);
+      this.sourceEndpoints.set(request.sourceId, "");
     }
     return {
       sourceId: request.sourceId,
-      endpointConfigured: this.sourceEndpoints.has(request.sourceId),
+      endpointConfigured: Boolean(this.sourceEndpoints.get(request.sourceId)),
     };
   }
 
@@ -2450,7 +2511,7 @@ export class MockHavenClient implements HavenClient {
 
   private customSources = new Map<
     string,
-    { displayName: string; endpoint: string; kind: "opds" | "feed" | "komga" | "kavita" }
+    { displayName: string; endpoint: string; kind: "opds" | "feed" | "komga" | "kavita" | "cms10" | "m3u" }
   >();
   private customSourceEnabled = new Map<string, boolean>();
   private customCredentialConfigured = new Set<string>();
@@ -2504,7 +2565,7 @@ export class MockHavenClient implements HavenClient {
         retryable: false,
       });
     }
-    if (this.customSources.size >= 20) {
+    if (this.customSources.size >= 128) {
       throw new HavenError({
         code: "INVALID_ARGUMENT",
         userMessage: "自定义来源数量已达上限",
@@ -2513,7 +2574,7 @@ export class MockHavenClient implements HavenClient {
     }
     const suffix = `${Date.now().toString(16)}${this.customSources.size}`;
     const sourceId =
-      kind === "feed"
+      kind === "cms10" || kind === "m3u" ? `custom-${kind}-${suffix}` : kind === "feed"
         ? `custom-feed-${suffix}`
         : kind === "komga"
           ? `custom-komga-${suffix}`
@@ -2523,6 +2584,23 @@ export class MockHavenClient implements HavenClient {
     this.customSources.set(sourceId, { displayName: name, endpoint, kind });
     this.customSourceEnabled.set(sourceId, false);
     return { schemaVersion: 1, sourceId };
+  }
+
+  async sourceM3uImport(_request: import("./generated/wire").SourceM3uImportRequest): Promise<import("./generated/wire").SourceM3uImportResult> {
+    throw new HavenError({ code: "UNSUPPORTED", userMessage: "本地播放列表文件仅可在桌面应用中导入；浏览器预览不提供原生文件选择器。", retryable: false });
+  }
+
+  async sourceRuleImport(_request: import("./generated/wire").SourceRuleImportRequest): Promise<import("./generated/wire").SourceRuleImportResult> {
+    throw new HavenError({ code: "UNSUPPORTED", userMessage: "规则文件导入仅可在桌面应用中使用；浏览器预览不提供原生文件选择器。", retryable: false });
+  }
+  async sourceRuleChapterProbe(_request: import("./generated/wire").SourceRuleChapterProbeRequest): Promise<import("./generated/wire").SourceRuleChapterProbeResult> {
+    throw new HavenError({ code: "UNSUPPORTED", userMessage: "章节页面检测需要桌面应用的真实来源连接。", retryable: false });
+  }
+  async sourceValidate(_request: import("./generated/wire").SourceValidationRequest): Promise<import("./generated/wire").SourceValidationResultDto> {
+    throw new HavenError({ code: "UNSUPPORTED", userMessage: "真实来源验证仅可在桌面应用中进行，浏览器预览不会访问来源。", retryable: false });
+  }
+  async sourceValidationCancel(request: import("./generated/wire").SourceValidationCancelRequest): Promise<import("./generated/wire").SourceValidationCancelResult> {
+    return { schemaVersion: 1, requestId: request.requestId, cancelled: false };
   }
 
   async sourceUpdate(
@@ -2575,7 +2653,7 @@ export class MockHavenClient implements HavenClient {
     if (!record) {
       throw new HavenError({ code: "RESOURCE_NOT_FOUND", userMessage: "自定义来源不存在", retryable: false });
     }
-    if (record.kind === "feed") {
+    if (record.kind === "feed" || record.kind === "cms10" || record.kind === "m3u") {
       // 订阅源没有受控的 HTTP 认证路径：写入一条不会被任何请求消费的凭据
       // 只会制造假能力。
       throw new HavenError({
@@ -2598,6 +2676,13 @@ export class MockHavenClient implements HavenClient {
    * `source_work_import`：Mock 环境无真实入库；候选句柄形状合法时返回
    * 确定性假身份（Browser Demo 隔离，不进生产路径）。
    */
+  async sourceCandidateAssess(request: SourceCandidateAssessRequest): Promise<SourceCandidateAssessmentDto> {
+    return { schemaVersion: 1, operationId: request.operationId, index: request.index,
+      sourceId: "mock", stage: "unsupported", itemCount: null,
+      checkedAtMs: Date.now(), latencyMs: 0, reasonCode: "SOURCE_ASSESSMENT_UNSUPPORTED",
+      retryable: false, quality: { detail: null, sample: null } };
+  }
+
   async sourceWorkImport(request: SourceWorkImportRequest): Promise<SourceWorkImportResult> {
     if (request.operationId.length === 0) {
       throw new HavenError({
@@ -3055,7 +3140,110 @@ export class MockHavenClient implements HavenClient {
   }
 
   async agentTraceGet(request: AgentTraceGetRequest): Promise<AgentTraceGetResultDto> {
+    guardAgentTraceGetRequest(request);
     return { schemaVersion: 1, sessionId: request.sessionId, events: [] };
+  }
+
+  // ---- AI 工作台会话历史（UX-03）----
+  //
+  // Mock 模拟 revision CAS（不匹配 → REVISION_CONFLICT 且零写入）、容量和基础输入边界，
+  // 幂等删除、清空、消息 id 由 (requestId, role, ordinal) 派生。它只是内存 Map——
+  // 浏览器演示环境没有磁盘数据库，因此这里**不**声称"重启后仍在"。
+  // 敏感正文的完整判定与脱敏由 Rust 负责，Mock 不作为该行为的验收证据。
+
+  async aiConversationList(): Promise<AiConversationListResultDto> {
+    const conversations = [...this.aiConversations.values()]
+      .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt) || right.conversationId.localeCompare(left.conversationId))
+      .slice(0, 50)
+      .map((record): AiConversationSummaryDto => ({
+        conversationId: record.conversationId,
+        title: record.title,
+        revision: record.revision,
+        messageCount: record.messages.length,
+        lastMessagePreview: record.messages.at(-1)?.text.slice(0, 80) ?? null,
+        updatedAt: record.updatedAt,
+      }))
+    return { schemaVersion: 1, conversations }
+  }
+
+  async aiConversationGet(request: AiConversationGetRequest): Promise<AiConversationDto | null> {
+    const record = this.aiConversations.get(request.conversationId)
+    return record ? mockConversationDto(record) : null
+  }
+
+  async aiConversationSave(request: AiConversationSaveRequest): Promise<AiConversationSaveResultDto> {
+    const existing = this.aiConversations.get(request.conversationId)
+    const matches = request.expectedRevision === null
+      ? existing === undefined
+      : existing !== undefined && existing.revision === request.expectedRevision
+    if (!matches) {
+      throw new HavenError({
+        code: "REVISION_CONFLICT",
+        userMessage: "会话已在别处更新，本次保存没有写入任何内容。请重新读取后再保存。",
+        retryable: false,
+      })
+    }
+    if (!existing && this.aiConversations.size >= 50) {
+      throw new HavenError({ code: "INVALID_ARGUMENT", userMessage: "会话已达到 50 条，请先删除不需要的会话后重试。", retryable: false })
+    }
+    const invalid = () => new HavenError({ code: "AI_CONVERSATION_INVALID", userMessage: "会话内容超出范围或轮次不完整，请检查后重试。", retryable: false })
+    if (!request.title.trim() || request.title !== request.title.trim() || Array.from(request.title).length > 120 || /[\u0000-\u001f\u007f]/.test(request.title)
+      || request.messages.length > 200 || request.messages.some((message) => !message.text.trim() || Array.from(message.text).length > 4000)
+      || request.messages.reduce((total, message) => total + Array.from(message.text).length, 0) > 200000) throw invalid()
+    const now = new Date().toISOString()
+    const messages: AiConversationMessageDto[] = []
+    let turn = 0
+    let previousRequest: string | null = null
+    const assistantCounts = new Map<string, number>()
+    for (const [index, input] of request.messages.entries()) {
+      if (previousRequest !== input.requestId) {
+        if (input.role !== "user" || assistantCounts.has(input.requestId)) throw invalid()
+        turn += 1
+        previousRequest = input.requestId
+        assistantCounts.set(input.requestId, 0)
+      }
+      else if (input.role === "user") throw invalid()
+      const ordinal = input.role === "user" ? 1 : (assistantCounts.get(input.requestId) ?? 0) + 1
+      if (input.role === "assistant") assistantCounts.set(input.requestId, ordinal)
+      const messageId = `${input.requestId}-${input.role}-${ordinal}`
+      const previous = existing?.messages.find((message) => message.messageId === messageId)
+      messages.push({
+        messageId,
+        requestId: input.requestId,
+        turn,
+        sequence: index + 1,
+        role: input.role,
+        text: input.text,
+        status: input.status,
+        proposalId: input.proposalId,
+        redacted: false,
+        createdAt: previous?.createdAt ?? now,
+      })
+    }
+    if (request.pendingRequestId !== null && (messages.at(-1)?.requestId !== request.pendingRequestId || messages.at(-1)?.role !== "user")) throw invalid()
+    const record: MockAiConversationRecord = {
+      conversationId: request.conversationId,
+      title: request.title,
+      revision: (request.expectedRevision ?? 0) + 1,
+      pendingRequestId: request.pendingRequestId,
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now,
+      messages,
+    }
+    this.aiConversations.set(record.conversationId, record)
+    return { schemaVersion: 1, conversation: mockConversationDto(record) }
+  }
+
+  async aiConversationDelete(
+    request: AiConversationDeleteRequest,
+  ): Promise<AiConversationMutationResultDto> {
+    return { schemaVersion: 1, removed: this.aiConversations.delete(request.conversationId) ? 1 : 0 }
+  }
+
+  async aiConversationClear(): Promise<AiConversationMutationResultDto> {
+    const removed = this.aiConversations.size
+    this.aiConversations.clear()
+    return { schemaVersion: 1, removed }
   }
 
   /** authoritative 阅读设置（与 `settingsGet("reading")` 同源，不另建状态）。 */
@@ -3314,6 +3502,14 @@ export class MockHavenClient implements HavenClient {
   // 授权链路已经接通，而用户点下去只会得到"账户不存在"。
   async cloudStorageList(): Promise<CloudStorageListWire> {
     return { oauthAvailable: false, accounts: [] }
+  }
+
+  async cloudOAuthClientState() {
+    return { configured: false, source: "none" as const, clientId: null, changeAllowed: true, blockedReason: null, errorCode: null }
+  }
+
+  async cloudOAuthClientImport(): Promise<Awaited<ReturnType<HavenClient["cloudOAuthClientImport"]>>> {
+    throw cloudUnsupported("导入原生 OAuth 配置，请在桌面应用中操作")
   }
 
   async cloudAccountConnectBegin(

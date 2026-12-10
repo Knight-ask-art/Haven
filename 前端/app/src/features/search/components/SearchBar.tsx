@@ -14,6 +14,7 @@ export interface SearchBarProps {
   placeholder?: string
   className?: string
   disabled?: boolean
+  leadingControl?: React.ReactNode
 }
 
 export function SearchBar({
@@ -27,12 +28,14 @@ export function SearchBar({
   placeholder = "搜搜动漫或影视",
   className,
   disabled = false,
+  leadingControl,
 }: SearchBarProps) {
   // 组合态以原生事件为准：Enter/Escape 守卫要比 React 状态更早生效。
   const composingRef = useRef(false)
   return (
-    <div className={cn("flex items-center gap-[16px] w-full", className)}>
-      <div className="relative flex-1 group">
+    <div className={cn("flex items-center gap-2 sm:gap-3 w-full", className)}>
+      {leadingControl}
+      <div className="relative min-w-0 flex-1 group">
         <div className="absolute inset-y-0 left-0 pl-6 flex items-center pointer-events-none">
           <Search className="w-5 h-5 text-muted-foreground transition-colors group-focus-within:text-primary" />
         </div>
@@ -81,7 +84,7 @@ export function SearchBar({
         type="button"
         onClick={onSearch}
         disabled={disabled}
-        className="hidden sm:block shrink-0 px-[8px] text-muted-foreground hover:text-foreground font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50"
+        className="hidden h-[44px] shrink-0 items-center justify-center rounded-[12px] px-[16px] font-medium text-muted-foreground transition-colors hover:bg-black/5 hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50 sm:inline-flex dark:hover:bg-white/10"
       >
         搜索
       </button>

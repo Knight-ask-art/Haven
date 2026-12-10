@@ -185,7 +185,9 @@ impl DownloadService {
                 true,
             ));
         }
-        if matches!(&resource.locator, ResourceLocator::Http { .. }) {
+        if matches!(&resource.locator, ResourceLocator::Http { .. })
+            && !crate::services::resource::http_hls_downloadable(&resource)
+        {
             return Err(AppError::new(
                 "DOWNLOAD_SOURCE_UNSUPPORTED",
                 ErrorKind::Validation,

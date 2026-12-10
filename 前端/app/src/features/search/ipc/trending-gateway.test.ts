@@ -3,12 +3,16 @@ import { describe, expect, it } from "vitest"
 import { normalizeTrendingBoards } from "./trending-gateway"
 
 describe("trending gateway", () => {
+  it("rejects a category that could route a board to an invented media type", () => {
+    expect(() => normalizeTrendingBoards({ schemaVersion: 1, boards: [{ boardId: "book_hot_monthly", category: "novel", title: "月榜", subtitle: "", items: [] }] })).toThrow()
+  })
   it("fails closed for external poster URLs", () => {
     const result = normalizeTrendingBoards({
       schemaVersion: 1,
       boards: [
         {
           boardId: "anime",
+          category: "video",
           title: "动漫热门",
           subtitle: "TOP 10",
           items: [
@@ -32,6 +36,7 @@ describe("trending gateway", () => {
       boards: [
         {
           boardId: "cn_drama",
+          category: "video",
           title: "国产剧热门",
           subtitle: "TOP 10",
           items: [

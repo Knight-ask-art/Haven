@@ -4,11 +4,25 @@ import type { ExternalIdDto } from "./ExternalIdDto";
 import type { MediaTypeDto } from "./MediaTypeDto";
 import type { PrimaryActionDto } from "./PrimaryActionDto";
 import type { ProgressSummaryDto } from "./ProgressSummaryDto";
+import type { SourceReferenceDto } from "./SourceReferenceDto";
 
 /**
  * 作品卡片投影（Library 列表 / 搜索结果共用）。
  */
-export type WorkCardDto = { workId: string, title: string, originalTitle: string | null, description: string | null, categories: Array<ContentCategory>, availableMediaTypes: Array<MediaTypeDto>, posterUri: string | null, backdropUri: string | null, releaseYear: number | null, ratingValue: number | null, ratingScale: number | null, favorite: boolean, progress: ProgressSummaryDto | null, primaryAction: PrimaryActionDto | null, 
+export type WorkCardDto = { 
+/**
+ * Explicit provider authors; absent when unknown, never inferred from title.
+ */
+authors?: Array<string>, 
+/**
+ * Search adapter has a real import path. This is not a playback/readability
+ * guarantee; detail validation still runs at import. Absent outside source search.
+ */
+sourceImportable?: boolean, sourceReference?: SourceReferenceDto, workId: string, title: string, originalTitle: string | null, 
+/**
+ * 来源明确提供的其他标题；仅用于标题检索，不从简介推断别名。
+ */
+alternateTitles?: Array<string>, description: string | null, categories: Array<ContentCategory>, availableMediaTypes: Array<MediaTypeDto>, posterUri: string | null, backdropUri: string | null, releaseYear: number | null, ratingValue: number | null, ratingScale: number | null, favorite: boolean, progress: ProgressSummaryDto | null, primaryAction: PrimaryActionDto | null, 
 /**
  * 元数据去重键投影（契约 §36.1）；无已知映射返回 []。
  */

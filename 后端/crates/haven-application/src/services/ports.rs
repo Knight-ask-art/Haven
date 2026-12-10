@@ -283,10 +283,99 @@ pub trait FavoriteTxPorts {
     ) -> Result<(), AppError>;
 }
 
-/// Unit of Work 端口：把"检查 + 写入"等跨 Repository 操作包进单一事务。
-/// 实现方（SqliteUnitOfWork）负责 begin/commit/rollback；闭包内不得执行异步 IO。
-/// 注意：方法不能泛型（dyn 兼容性），因此返回类型固定为 `Result<(), AppError>`。
+/// Registered video facts and their immutable source authorization share one transaction.
+/// Configuration interpretation remains with the registry snapshot, not the database adapter.
+pub struct RegisteredVideoImportPlan<'a> {
+    pub snapshot: &'a super::source_registry::RuntimeConfigurationSnapshot,
+    pub external_id: &'a str,
+    pub work: &'a Work,
+    pub edition: &'a Edition,
+    pub items: &'a [MediaItem],
+    pub resources: &'a [Resource],
+    pub target_work_id: Option<WorkId>,
+    pub allow_cross_source_match: bool,
+}
+
+pub struct RegisteredHtmlImportPlan<'a> {
+    pub snapshot: &'a super::source_registry::HtmlRuleSnapshot,
+    pub source_key: &'a str,
+    pub external_id: &'a str,
+    pub work: &'a Work,
+    pub edition: &'a Edition,
+    pub items: &'a [MediaItem],
+    pub resources: &'a [Resource],
+}
+pub struct HtmlRuleChapterProbePlan<'a> {
+    pub snapshot: &'a super::source_registry::HtmlRuleSnapshot,
+    pub reference: &'a ChapterSourceRef,
+    pub resource: &'a Resource,
+    pub page_count: u32,
+}
+
+/// Unit of Work：把检查与读写包进单一事务，由实现负责 begin/commit/rollback。
+/// 事务内不得执行异步或网络 IO；各方法使用固定领域返回类型以保持 dyn 兼容。
 pub trait UnitOfWork: Send + Sync {
+    fn confirm_html_rule_chapter(
+        &self,
+        _plan: &HtmlRuleChapterProbePlan<'_>,
+    ) -> Result<u32, AppError> {
+        Err(AppError::new(
+            "SOURCE_IMPORT_UNSUPPORTED",
+            ErrorKind::Unsupported,
+            "当前实例未接入规则章节探测事务",
+            false,
+        ))
+    }
+    fn resolve_html_rule_import(
+        &self,
+        _snapshot: &super::source_registry::HtmlRuleSnapshot,
+        _source_key: &str,
+        _external_id: &str,
+    ) -> Result<Option<super::source_import::ImportedWork>, AppError> {
+        Err(AppError::new(
+            "SOURCE_IMPORT_UNSUPPORTED",
+            ErrorKind::Unsupported,
+            "当前实例未接入原子规则来源导入",
+            false,
+        ))
+    }
+    fn run_html_rule_import(
+        &self,
+        _plan: &RegisteredHtmlImportPlan<'_>,
+    ) -> Result<super::source_import::ImportedWork, AppError> {
+        Err(AppError::new(
+            "SOURCE_IMPORT_UNSUPPORTED",
+            ErrorKind::Unsupported,
+            "当前实例未接入原子规则来源导入",
+            false,
+        ))
+    }
+    /// Resolve an existing import without provider I/O, under the same source-generation reservation.
+    fn resolve_registered_video_import(
+        &self,
+        _snapshot: &super::source_registry::RuntimeConfigurationSnapshot,
+        _external_id: &str,
+        _target_work_id: Option<WorkId>,
+    ) -> Result<Option<super::source_import::ImportedWork>, AppError> {
+        Err(AppError::new(
+            "SOURCE_IMPORT_UNSUPPORTED",
+            haven_common::ErrorKind::Unsupported,
+            "当前实例未接入原子来源导入",
+            false,
+        ))
+    }
+    /// Verify the registered source generation in the same transaction as all library writes.
+    fn run_registered_video_import(
+        &self,
+        _plan: &RegisteredVideoImportPlan<'_>,
+    ) -> Result<super::source_import::ImportedWork, AppError> {
+        Err(AppError::new(
+            "SOURCE_IMPORT_UNSUPPORTED",
+            haven_common::ErrorKind::Unsupported,
+            "当前实例未接入原子来源导入",
+            false,
+        ))
+    }
     fn run_favorite(
         &self,
         f: &dyn Fn(&dyn FavoriteTxPorts) -> Result<(), AppError>,
@@ -303,6 +392,62 @@ pub trait UnitOfWork: Send + Sync {
         items: &[MediaItem],
         resources: &[Resource],
     ) -> Result<(), AppError>;
+
+    /// Video import resolves canonical identity under the same write transaction as
+    /// source reference and edition creation. Test adapters retain isolated imports.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep canonical identity, matching policy and the complete import aggregate in the same transaction boundary"
+    )]
+    fn run_video_source_import(
+        &self,
+        provider: &str,
+        external_id: &str,
+        _allow_cross_source_match: bool,
+        work: &Work,
+        edition: &Edition,
+        items: &[MediaItem],
+        resources: &[Resource],
+    ) -> Result<super::source_import::ImportedWork, AppError> {
+        let first = items.first().ok_or_else(|| {
+            AppError::new(
+                "INVALID_ARGUMENT",
+                haven_common::ErrorKind::Validation,
+                "影视版本没有播放单元",
+                false,
+            )
+        })?;
+        self.run_source_import(provider, external_id, work, edition, items, resources)?;
+        Ok(super::source_import::ImportedWork {
+            work_id: work.id,
+            media_item_id: first.id,
+        })
+    }
+
+    /// Explicitly attach a validated video source to a chosen existing Work.
+    /// Adapters without transactional target validation must fail closed.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Target validation and the complete imported source aggregate must be committed by the same guarded transaction"
+    )]
+    fn run_video_source_import_into_work(
+        &self,
+        _target: WorkId,
+        _provider: &str,
+        _external_id: &str,
+        _known_type: bool,
+        _work: &Work,
+        _edition: &Edition,
+        _items: &[MediaItem],
+        _resources: &[Resource],
+    ) -> Result<super::source_import::ImportedWork, AppError> {
+        Err(AppError::new(
+            "VIDEO_TARGET_IMPORT_UNAVAILABLE",
+            haven_common::ErrorKind::Unsupported,
+            "当前实例不支持影视换源入库",
+            false,
+        ))
+    }
 
     /// 原子提交一次漫画章节目录刷新。网络读取必须发生在该方法外；此处只接收
     /// 已经完成 provider 校验和 Application 匹配的同步写入计划。
@@ -563,6 +708,7 @@ pub struct ComicEditionWrite {
 /// `Missing` 保留记录，但不会删除任何 MediaItem、Progress、Marker 或 History。
 #[derive(Debug, Clone)]
 pub struct ComicChapterRefreshPlan {
+    pub expected_html_rule: Option<super::source_registry::HtmlRuleSnapshot>,
     pub source_key: String,
     pub remote_work_id: String,
     pub expected_generation: u64,
@@ -816,6 +962,31 @@ pub trait RemoteAcquisitionPort: Send + Sync {
 /// only passes the opaque source identity and an optional bounded range.
 #[async_trait]
 pub trait RemoteSessionPort: Send + Sync {
+    /// Configuration generations are held by the prepared session, never by the UI.
+    async fn pin_generation(
+        &self,
+        _source_key: &str,
+        _remote_id: &str,
+    ) -> Result<Option<String>, AppError> {
+        Ok(None)
+    }
+    async fn read_pinned(
+        &self,
+        source_key: &str,
+        remote_id: &str,
+        generation: Option<&str>,
+        range: Option<RemoteByteRange>,
+    ) -> Result<RemoteSessionBody, AppError> {
+        if generation.is_some() {
+            return Err(AppError::new(
+                "SOURCE_CONFIG_STALE",
+                ErrorKind::Conflict,
+                "来源配置已变化，请重新打开",
+                true,
+            ));
+        }
+        self.read(source_key, remote_id, range).await
+    }
     async fn read(
         &self,
         source_key: &str,

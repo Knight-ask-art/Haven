@@ -41,6 +41,8 @@ interface PreviewConversation {
   retryingMessageId: string | null
   proposalDecision: "accepted" | "rejected" | null
   showProposal: boolean
+  /** Only observed executions belong here; sample messages never imply a tool run. */
+  executionRecords: PreviewExecutionRecord[]
 }
 
 type PreviewExecutionStatus = "completed" | "failed"
@@ -143,59 +145,11 @@ const PREVIEW_NAVIGATION_GROUPS = SETTINGS_NAV_GROUPS.map((group) => {
   ? [group, { label: "智能", items: [AI_PREVIEW_NAVIGATION_ITEM] }]
   : [group])
 
-const PREVIEW_EXECUTION_RECORDS: PreviewExecutionRecord[] = [
-  {
-    id: "sample-reading-adjustment",
-    title: "调整长篇阅读字号",
-    status: "completed",
-    timeLabel: "示例时间 · 10:42",
-    durationLabel: "示意耗时 2.4 秒",
-    summary: "已整理一份等待确认的阅读建议。",
-    steps: [
-      {
-        name: "读取阅读偏好",
-        status: "completed",
-        durationLabel: "示意 0.3 秒",
-        description: "读取了示例中的字号与行距偏好。",
-      },
-      {
-        name: "整理调整建议",
-        status: "completed",
-        durationLabel: "示意 2.1 秒",
-        description: "整理出一份可供你确认的建议，没有应用设置。",
-      },
-    ],
-    resultSummary: "建议正文使用 20 px 字号、1.8 倍行距；当前没有应用任何改动。",
-  },
-  {
-    id: "sample-font-suggestion",
-    title: "查找适合长文的字体",
-    status: "failed",
-    timeLabel: "示例时间 · 10:38",
-    durationLabel: "示意耗时 0.8 秒",
-    summary: "字体建议示例未能完成，阅读设置保持不变。",
-    steps: [
-      {
-        name: "读取字体清单",
-        status: "completed",
-        durationLabel: "示意 0.3 秒",
-        description: "读取了预先准备的字体示例。",
-      },
-      {
-        name: "生成字体建议",
-        status: "failed",
-        durationLabel: "示意 0.5 秒",
-        description: "此处展示失败步骤的状态样式。",
-      },
-    ],
-    errorMessage: "示例错误：字体建议无法生成；没有更改任何阅读设置。",
-  },
-]
-
 function createInitialPreviewConversations(): PreviewConversation[] {
   return [
     {
       id: "sample-reading",
+      executionRecords: [],
       title: "长篇阅读字号调整",
       summary: "字号与行间距建议 · 固定示例",
       isResponding: false,
@@ -222,6 +176,7 @@ function createInitialPreviewConversations(): PreviewConversation[] {
     },
     {
       id: "sample-fonts",
+      executionRecords: [],
       title: "阅读字体建议",
       summary: "固定回复示例 · 未调用模型",
       isResponding: false,
@@ -247,6 +202,7 @@ function createInitialPreviewConversations(): PreviewConversation[] {
     },
     {
       id: "sample-error",
+      executionRecords: [],
       title: "失败反馈示例",
       summary: "错误提示与重试状态 · 固定示例",
       isResponding: false,
@@ -283,6 +239,7 @@ function createBlankPreviewConversation(id: string): PreviewConversation {
     retryingMessageId: null,
     proposalDecision: null,
     showProposal: false,
+    executionRecords: [],
   }
 }
 
@@ -338,6 +295,8 @@ export function AIWorkbenchPreviewPage() {
   const draftSequenceRef = useRef(0)
 
   const activeConversation = conversations.find(({ id }) => id === activeConversationId) ?? conversations[0]!
+  const activeConversationIdRef = useRef(activeConversation.id)
+  activeConversationIdRef.current = activeConversation.id
 
   useEffect(() => {
     const handleShortcut = (event: KeyboardEvent) => {
@@ -539,7 +498,9 @@ export function AIWorkbenchPreviewPage() {
         ],
       }))
       messageSequenceRef.current += 1
-      setNotice("本地交互演示完成：没有调用模型，设置也没有更改。")
+      if (activeConversationIdRef.current === conversationId) {
+        setNotice("本地交互演示完成：没有调用模型，设置也没有更改。")
+      }
     }, 650)
     responseTimersRef.current.set(conversationId, responseTimer)
   }
@@ -586,7 +547,9 @@ export function AIWorkbenchPreviewPage() {
             }
           : message),
       }))
-      setNotice("重试状态预览完成：没有调用模型，设置也没有更改。")
+      if (activeConversationIdRef.current === conversationId) {
+        setNotice("重试状态预览完成：没有调用模型，设置也没有更改。")
+      }
     }, 650)
     responseTimersRef.current.set(conversationId, responseTimer)
   }
@@ -824,6 +787,8 @@ export function AIWorkbenchPreviewPage() {
             />
           ) : activeView === "execution-records" ? (
             <ExecutionRecordsView
+              key={activeConversation.id}
+              records={activeConversation.executionRecords}
               conversationTitle={activeConversation.title}
               onBackToConversation={() => setActiveView("conversation")}
             />
@@ -1027,14 +992,16 @@ export function AIWorkbenchPreviewPage() {
 }
 
 function ExecutionRecordsView({
+  records,
   conversationTitle,
   onBackToConversation,
 }: {
+  records: PreviewExecutionRecord[]
   conversationTitle: string
   onBackToConversation: () => void
 }) {
   const [selectedRecordId, setSelectedRecordId] = useState<string | null>(null)
-  const selectedRecord = PREVIEW_EXECUTION_RECORDS.find(({ id }) => id === selectedRecordId) ?? null
+  const selectedRecord = records.find(({ id }) => id === selectedRecordId) ?? null
 
   return (
     <section className="ai-workbench-preview__execution-page" aria-label="执行记录">
@@ -1047,7 +1014,7 @@ function ExecutionRecordsView({
       </div>
 
       <p className="ai-workbench-preview__execution-preview-note" role="note">
-        设计预览：以下为固定示例，不代表真实工具调用，也不会修改或保存设置。
+        当前工作台未连接模型或工具；示例对话和本地消息不会产生执行记录。
       </p>
 
       {selectedRecord ? (
@@ -1124,11 +1091,11 @@ function ExecutionRecordsView({
       ) : (
         <section className="ai-workbench-preview__execution-list" aria-label="执行记录列表">
           <div className="ai-workbench-preview__execution-list-heading">
-            <h3>示例记录</h3>
-            <span>{PREVIEW_EXECUTION_RECORDS.length} 条固定示例</span>
+            <h3>{records.length === 0 ? "暂无执行记录" : "会话执行记录"}</h3>
+            <span>{records.length} 条记录</span>
           </div>
           <ol className="ai-workbench-preview__execution-records">
-            {PREVIEW_EXECUTION_RECORDS.map((record) => (
+            {records.map((record) => (
               <li key={record.id}>
                 <button
                   className="ai-workbench-preview__execution-record"
@@ -1792,15 +1759,17 @@ function EmptyConversation({
 }) {
   return (
     <div className="ai-workbench-preview__empty-state">
-      <span className="ai-workbench-preview__empty-kicker">本地交互预览</span>
+      <span className="ai-workbench-preview__empty-kicker">HAVEN COPILOT · 本地交互预览</span>
       <h2>从一个想法开始</h2>
       <p>描述你希望在栖阅中调整的体验。这里可以预览消息流程，但不会连接模型或更改设置。</p>
       <div className="ai-workbench-preview__prompt-suggestions" aria-label="示例问题">
-        <button type="button" onClick={() => onUsePrompt("帮我调整长篇阅读的字号")}>
-          调整阅读字号
+        <button type="button" aria-label="调整阅读字号" onClick={() => onUsePrompt("帮我调整长篇阅读的字号")}>
+          <strong>调整阅读字号</strong>
+          <span>放大正文字号并保持舒适行距</span>
         </button>
-        <button type="button" onClick={() => onUsePrompt("帮我挑选适合长文的字体")}>
-          挑选阅读字体
+        <button type="button" aria-label="挑选阅读字体" onClick={() => onUsePrompt("帮我挑选适合长文的字体")}>
+          <strong>挑选阅读字体</strong>
+          <span>按长文阅读场景对比字体风格</span>
         </button>
       </div>
       <button
@@ -1841,6 +1810,10 @@ function PreviewMessageBubble({
         (isError ? " ai-workbench-preview__assistant-message--error" : "")
       }
     >
+      <div className="ai-workbench-preview__assistant-byline">
+        <BootstrapIcon name="stars" size={13} />
+        <span>栖伴</span>
+      </div>
       {message.showToolPreview && (
         <div className="ai-workbench-preview__tool-chips" aria-label="示例能力状态">
           <span className="ai-workbench-preview__tool-chip is-tinted">

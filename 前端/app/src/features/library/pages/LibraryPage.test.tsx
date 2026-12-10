@@ -6,20 +6,23 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { LibraryMediaItemData } from "../components/MediaItem"
 import { LibraryPage } from "./LibraryPage"
 
-const { getLibraryBrowseItems, markLibraryItemCompleted } = vi.hoisted(() => ({
+const { getLibraryBrowseItems, markLibraryItemCompleted, removeLibraryItem, libraryEvents } = vi.hoisted(() => ({
+  libraryEvents: { changed: null as null | (() => void) },
   getLibraryBrowseItems: vi.fn<() => Promise<LibraryMediaItemData[]>>(),
   markLibraryItemCompleted: vi.fn<(item: LibraryMediaItemData) => Promise<void>>(),
+  removeLibraryItem: vi.fn<(workId: string) => Promise<void>>(),
 }))
 
 vi.mock("../ipc/gateway", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../ipc/gateway")>()),
   getLibraryBrowseItems,
   markLibraryItemCompleted,
+  removeLibraryItem,
 }))
 vi.mock("@/lib/ipc/runtime", () => ({ isTauriRuntime: () => true, getHavenClientMode: () => "tauri" }))
 vi.mock("@/lib/ipc/events", () => ({
   onFavoriteChanged: vi.fn(async () => () => undefined),
-  onLibraryChanged: vi.fn(async () => () => undefined),
+  onLibraryChanged: vi.fn(async (callback: () => void) => { libraryEvents.changed = callback; return () => { libraryEvents.changed = null } }),
 }))
 vi.mock("../components/LibraryTVExpandedSidebar", () => ({
   LibraryTVExpandedSidebar: ({ onSelectCategory }: { onSelectCategory: (category: string) => void }) => (
@@ -69,10 +72,62 @@ function deferred<T>() {
 beforeEach(() => {
   getLibraryBrowseItems.mockResolvedValue([item("movie-a", "movie"), item("book-a", "book")])
   markLibraryItemCompleted.mockResolvedValue(undefined)
+  removeLibraryItem.mockReset().mockResolvedValue(undefined)
 })
 afterEach(() => cleanup())
 
 describe("LibraryPage batch selection lifecycle", () => {
+  it("marks only items with real progress and keeps the unavailable selection with an explanation", async () => {
+    const movie = item("movie-a", "movie"), book = { ...item("book-a", "book"), progressLocator: undefined, progressMediaItemId: undefined }
+    getLibraryBrowseItems.mockResolvedValue([movie, book])
+    markLibraryItemCompleted.mockClear()
+    renderPage(); await screen.findByText("movie-a")
+    fireEvent.click(screen.getByRole("button", { name: "批量操作" }))
+    fireEvent.click(screen.getAllByRole("button", { name: "选择 movie-a" })[0]!)
+    fireEvent.click(screen.getAllByRole("button", { name: "选择 book-a" })[0]!)
+    expect(screen.getByText(/将仅标记可以处理的项目/)).toBeTruthy()
+    fireEvent.click(screen.getByRole("button", { name: "标记已看" }))
+    await screen.findByText(/1 项尚无可用进度，已保留选择/)
+    expect(markLibraryItemCompleted).toHaveBeenCalledTimes(1)
+    expect(markLibraryItemCompleted).toHaveBeenCalledWith(movie)
+    expect(screen.getByText("已选 1 项")).toBeTruthy()
+  })
+  it("keeps only failed removals selected and rejects a stale event reload", async () => {
+    const movie = item("movie-a", "movie"), book = item("book-a", "book")
+    const stale = deferred<LibraryMediaItemData[]>()
+    getLibraryBrowseItems.mockResolvedValueOnce([movie, book]).mockReturnValueOnce(stale.promise).mockResolvedValue([book])
+    removeLibraryItem.mockImplementationOnce(async () => { libraryEvents.changed?.() }).mockRejectedValueOnce(new Error("busy"))
+    renderPage(); await screen.findByText("movie-a")
+    fireEvent.click(screen.getByRole("button", { name: "批量操作" }))
+    fireEvent.click(screen.getAllByRole("button", { name: "选择 movie-a" })[0]!)
+    fireEvent.click(screen.getAllByRole("button", { name: "选择 book-a" })[0]!)
+    fireEvent.click(screen.getByRole("button", { name: "移出媒体库" }))
+    fireEvent.click(screen.getByRole("button", { name: "确认移出 2 项" }))
+    await screen.findByText(/1 项已移出，1 项失败/)
+    expect(screen.getByText("已选 1 项")).toBeTruthy()
+    expect(screen.queryByText("movie-a")).toBeNull()
+    stale.resolve([movie, book])
+    await waitFor(() => expect(screen.queryByText("movie-a")).toBeNull())
+    expect(screen.getByRole("button", { name: "取消选择 book-a" })).toBeTruthy()
+  })
+  it("removes records without a progress locator only after explicit confirmation", async () => {
+    const book = item("unread-book", "book")
+    book.progressMediaItemId = undefined
+    book.progressLocator = null
+    getLibraryBrowseItems.mockResolvedValue([book])
+    renderPage()
+    await screen.findByText("unread-book")
+    fireEvent.click(screen.getByRole("button", { name: "批量操作" }))
+    fireEvent.click(screen.getAllByRole("button", { name: "选择 unread-book" })[0]!)
+    expect(screen.getByRole("button", { name: "标记已看" }).hasAttribute("disabled")).toBe(true)
+    fireEvent.click(screen.getByRole("button", { name: "移出媒体库" }))
+    expect(removeLibraryItem).not.toHaveBeenCalled()
+    expect(screen.getByRole("alert").textContent).toContain("保留磁盘文件")
+    getLibraryBrowseItems.mockResolvedValue([])
+    fireEvent.click(screen.getByRole("button", { name: "确认移出 1 项" }))
+    await waitFor(() => expect(removeLibraryItem).toHaveBeenCalledWith("unread-book"))
+    await waitFor(() => expect(screen.queryByText("unread-book")).toBeNull())
+  })
   it("selects cards from all-category shelves instead of navigating, and clears the selection on category changes", async () => {
     renderPage()
     await screen.findByText("movie-a")

@@ -327,6 +327,22 @@ describe("getWorkDownloadState", () => {
     await expect(createDownloadForMediaItem("media-1", client as HavenClient)).resolves.toBe(created)
   })
 
+  it("creates an HLS download only when the backend exposes its implemented capability", async () => {
+    const stream: ResourceSummaryDto = {
+      resourceId: "hls-1", resourceType: "hls_stream", availability: "available",
+      mimeType: "application/vnd.apple.mpegurl", size: null,
+      storageDisplayName: null, sourceDisplayName: null,
+      isOffline: false, isLocal: false, requiresReauthorization: false,
+      canDownload: true, canOnlineRead: true, streamKind: "hls",
+    }
+    const target: StorageLocationDto = { locationId: "storage-1", displayName: "离线库", providerType: "local", status: "connected" }
+    const created = { ...BASE_TASK, state: "queued" as const, sourceResourceId: "hls-1" }
+    const downloadCreate = vi.fn().mockResolvedValue(created)
+    const client = { ...clientWith([], { schemaVersion: 1, items: [stream] }, [target]), downloadCreate }
+    await expect(createDownloadForMediaItem("media-1", client as HavenClient)).resolves.toBe(created)
+    expect(downloadCreate).toHaveBeenCalledWith({ sourceResourceId: "hls-1", targetStorageId: "storage-1" })
+  })
+
   it("keeps an explicitly online-readable stream playable without making it downloadable", async () => {
     const stream: ResourceSummaryDto = {
       resourceId: "stream-1",

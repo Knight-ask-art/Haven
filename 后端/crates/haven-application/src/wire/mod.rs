@@ -9,10 +9,14 @@
 pub mod cloud_storage;
 pub mod dto;
 mod generate;
+pub mod source_rule;
+pub mod source_validation;
 
 pub use cloud_storage::*;
 pub use dto::*;
 pub use generate::generate_wire_bindings;
+pub use source_rule::*;
+pub use source_validation::*;
 
 /// 生成的 wire.ts 相对 workspace 根路径（一致性测试与 example 共用）。
 pub const WIRE_TS_RELATIVE_PATH: &str = "前端/app/src/lib/ipc/generated/wire.ts";

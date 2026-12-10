@@ -211,6 +211,7 @@ impl CastService {
         let facts = self
             .stream
             .prepare(crate::wire::SessionOpenRequest {
+                resource_id: None,
                 media_item_id: req.media_item_id.clone(),
                 engine: req.engine,
             })

@@ -34,6 +34,20 @@ pub async fn run_source_add(
     request: SourceAddRequest,
 ) -> Result<SourceAddResult, ErrorDto> {
     let added = match request.kind {
+        SourceAddKindDto::Cms10 | SourceAddKindDto::M3u => {
+            state
+                .source_registry
+                .add_video_source(
+                    &request.display_name,
+                    &request.endpoint,
+                    if request.kind == SourceAddKindDto::Cms10 {
+                        CustomSourceKind::Cms10
+                    } else {
+                        CustomSourceKind::M3u
+                    },
+                )
+                .await
+        }
         SourceAddKindDto::Opds => {
             state
                 .source_registry

@@ -17,12 +17,7 @@ pub fn locator_to_dto(locator: &Locator) -> Result<LocatorDto, AppError> {
         Locator::Video(v) => LocatorDto::Video(VideoLocatorDto {
             position_ms: v.position_ms,
         }),
-        Locator::Book(b) => LocatorDto::Book(BookLocatorDto {
-            publication_resource: b.publication_resource.clone(),
-            progression: b.progression.map(|v| v as f64),
-            text_anchor: b.text_anchor.as_ref().map(text_anchor_to_dto),
-            format_locator: b.format_locator.clone(),
-        }),
+        Locator::Book(b) => LocatorDto::Book(book_locator_to_dto(b)),
         Locator::Pdf(p) => LocatorDto::Pdf(PdfLocatorDto {
             page_index: p.page_index,
             x: p.x.map(|v| v as f64),
@@ -50,6 +45,15 @@ pub fn locator_to_dto(locator: &Locator) -> Result<LocatorDto, AppError> {
         }
     };
     Ok(dto)
+}
+
+pub(super) fn book_locator_to_dto(b: &haven_domain::locator::BookLocator) -> BookLocatorDto {
+    BookLocatorDto {
+        publication_resource: b.publication_resource.clone(),
+        progression: b.progression.map(|v| v as f64),
+        text_anchor: b.text_anchor.as_ref().map(text_anchor_to_dto),
+        format_locator: b.format_locator.clone(),
+    }
 }
 
 fn text_anchor_to_dto(anchor: &haven_domain::locator::TextAnchor) -> TextAnchorDto {

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react"
 import { ChevronLeft, ChevronRight, Minus, Plus, Search, X } from "lucide-react"
 import { cn } from "@/lib/utils"
+import { PdfNavigation } from "./PdfNavigation"
 import type { TextAnchorDto } from "@/lib/ipc/generated/wire"
 import { HavenError, toHavenError, type HavenError as HavenErrorType } from "@/lib/ipc/errors"
 import { TextLayer } from "pdfjs-dist/legacy/build/pdf.mjs"
@@ -42,6 +43,7 @@ export interface PdfReaderLocator {
 }
 
 interface PdfReaderProps {
+  mediaItemId?: string
   /** A bounded in-memory payload for legacy/local callers. */
   bytes?: ArrayBuffer
   /** Range-backed session source for remote or large local PDFs. */
@@ -160,7 +162,7 @@ function readablePdfError(error: unknown, fallback: string): HavenErrorType {
  * or raster memory. The text layer and per-page text cache are rebuilt per
  * document and bounded the same way.
  */
-export function PdfReader({ bytes, source, restoreLocator, onLocatorChange, className }: PdfReaderProps) {
+export function PdfReader({ bytes, source, mediaItemId, restoreLocator, onLocatorChange, className }: PdfReaderProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const stageRef = useRef<HTMLDivElement>(null)
   const pageScrollRef = useRef<HTMLDivElement>(null)
@@ -453,7 +455,8 @@ export function PdfReader({ bytes, source, restoreLocator, onLocatorChange, clas
     return <div className={cn("flex min-h-[240px] items-center justify-center px-6 text-center text-sm", className)}>{state.error.message}</div>
   }
 
-  const setPage = (page: number) => {
+  const setPage = (page: number, targetZoom?: number | null) => {
+    if (targetZoom != null) setZoom(clampPdfZoom(targetZoom))
     const stage = stageRef.current
     if (stage) {
       pdfScrollContainer(stage).scrollTop = 0
@@ -590,6 +593,8 @@ export function PdfReader({ bytes, source, restoreLocator, onLocatorChange, clas
           <Search className="h-4 w-4" />
         </button>
       </div>
+
+      <PdfNavigation key={requestRef.current} document={state.document} mediaItemId={mediaItemId} page={state.page} zoom={zoom} onJump={setPage} />
 
       {searchOpen && (
         <div className="sticky top-16 z-10 flex max-w-full flex-wrap items-center gap-2 rounded-full border border-current/10 bg-background/90 px-3 py-2 text-xs shadow-lg backdrop-blur-xl">

@@ -3,5 +3,6 @@ import type { EditionAvailabilityDto } from "./EditionAvailabilityDto";
 import type { MediaTypeDto } from "./MediaTypeDto";
 import type { PrimaryActionDto } from "./PrimaryActionDto";
 import type { ProgressSummaryDto } from "./ProgressSummaryDto";
+import type { SourceReferenceDto } from "./SourceReferenceDto";
 
-export type EditionSummaryDto = { editionId: string, workId: string, title: string, subtitle: string | null, mediaType: MediaTypeDto, releaseDate: string | null, language: string | null, region: string | null, mediaItemCount: number, availability: EditionAvailabilityDto, progress: ProgressSummaryDto | null, primaryAction: PrimaryActionDto | null, download: string | null, };
+export type EditionSummaryDto = { sourceReference?: SourceReferenceDto, editionId: string, workId: string, title: string, subtitle: string | null, mediaType: MediaTypeDto, releaseDate: string | null, language: string | null, region: string | null, mediaItemCount: number, availability: EditionAvailabilityDto, progress: ProgressSummaryDto | null, primaryAction: PrimaryActionDto | null, download: string | null, };

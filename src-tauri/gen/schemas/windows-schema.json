@@ -279,6 +279,36 @@
           "markdownDescription": "Enables the agent_trace_get command without any pre-configured scope."
         },
         {
+          "description": "Enables the ai_conversation_clear command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-ai-conversation-clear",
+          "markdownDescription": "Enables the ai_conversation_clear command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the ai_conversation_delete command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-ai-conversation-delete",
+          "markdownDescription": "Enables the ai_conversation_delete command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the ai_conversation_get command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-ai-conversation-get",
+          "markdownDescription": "Enables the ai_conversation_get command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the ai_conversation_list command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-ai-conversation-list",
+          "markdownDescription": "Enables the ai_conversation_list command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the ai_conversation_save command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-ai-conversation-save",
+          "markdownDescription": "Enables the ai_conversation_save command without any pre-configured scope."
+        },
+        {
           "description": "Enables the ai_provider_models_list command without any pre-configured scope.",
           "type": "string",
           "const": "allow-ai-provider-models-list",
@@ -451,6 +481,18 @@
           "type": "string",
           "const": "allow-cloud-import-pdf",
           "markdownDescription": "Enables the cloud_import_pdf command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the cloud_oauth_client_import command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-cloud-oauth-client-import",
+          "markdownDescription": "Enables the cloud_oauth_client_import command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the cloud_oauth_client_state command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-cloud-oauth-client-state",
+          "markdownDescription": "Enables the cloud_oauth_client_state command without any pre-configured scope."
         },
         {
           "description": "Enables the cloud_register_folder command without any pre-configured scope.",
@@ -735,6 +777,12 @@
           "markdownDescription": "Enables the library_list command without any pre-configured scope."
         },
         {
+          "description": "Enables the library_remove command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-library-remove",
+          "markdownDescription": "Enables the library_remove command without any pre-configured scope."
+        },
+        {
           "description": "Enables the library_scan_start command without any pre-configured scope.",
           "type": "string",
           "const": "allow-library-scan-start",
@@ -975,6 +1023,24 @@
           "markdownDescription": "Enables the source_add command without any pre-configured scope."
         },
         {
+          "description": "Enables the source_candidate_assess command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-source-candidate-assess",
+          "markdownDescription": "Enables the source_candidate_assess command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the source_m3u_import command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-source-m3u-import",
+          "markdownDescription": "Enables the source_m3u_import command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the source_registry_apply_video_preset command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-source-registry-apply-video-preset",
+          "markdownDescription": "Enables the source_registry_apply_video_preset command without any pre-configured scope."
+        },
+        {
           "description": "Enables the source_registry_list command without any pre-configured scope.",
           "type": "string",
           "const": "allow-source-registry-list",
@@ -999,6 +1065,18 @@
           "markdownDescription": "Enables the source_remove command without any pre-configured scope."
         },
         {
+          "description": "Enables the source_rule_chapter_probe command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-source-rule-chapter-probe",
+          "markdownDescription": "Enables the source_rule_chapter_probe command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the source_rule_import command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-source-rule-import",
+          "markdownDescription": "Enables the source_rule_import command without any pre-configured scope."
+        },
+        {
           "description": "Enables the source_set_credential command without any pre-configured scope.",
           "type": "string",
           "const": "allow-source-set-credential",
@@ -1009,6 +1087,18 @@
           "type": "string",
           "const": "allow-source-update",
           "markdownDescription": "Enables the source_update command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the source_validate command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-source-validate",
+          "markdownDescription": "Enables the source_validate command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the source_validation_cancel command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-source-validation-cancel",
+          "markdownDescription": "Enables the source_validation_cancel command without any pre-configured scope."
         },
         {
           "description": "Enables the source_work_import command without any pre-configured scope.",
@@ -1215,6 +1305,36 @@
           "markdownDescription": "Denies the agent_trace_get command without any pre-configured scope."
         },
         {
+          "description": "Denies the ai_conversation_clear command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-ai-conversation-clear",
+          "markdownDescription": "Denies the ai_conversation_clear command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the ai_conversation_delete command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-ai-conversation-delete",
+          "markdownDescription": "Denies the ai_conversation_delete command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the ai_conversation_get command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-ai-conversation-get",
+          "markdownDescription": "Denies the ai_conversation_get command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the ai_conversation_list command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-ai-conversation-list",
+          "markdownDescription": "Denies the ai_conversation_list command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the ai_conversation_save command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-ai-conversation-save",
+          "markdownDescription": "Denies the ai_conversation_save command without any pre-configured scope."
+        },
+        {
           "description": "Denies the ai_provider_models_list command without any pre-configured scope.",
           "type": "string",
           "const": "deny-ai-provider-models-list",
@@ -1387,6 +1507,18 @@
           "type": "string",
           "const": "deny-cloud-import-pdf",
           "markdownDescription": "Denies the cloud_import_pdf command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the cloud_oauth_client_import command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-cloud-oauth-client-import",
+          "markdownDescription": "Denies the cloud_oauth_client_import command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the cloud_oauth_client_state command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-cloud-oauth-client-state",
+          "markdownDescription": "Denies the cloud_oauth_client_state command without any pre-configured scope."
         },
         {
           "description": "Denies the cloud_register_folder command without any pre-configured scope.",
@@ -1671,6 +1803,12 @@
           "markdownDescription": "Denies the library_list command without any pre-configured scope."
         },
         {
+          "description": "Denies the library_remove command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-library-remove",
+          "markdownDescription": "Denies the library_remove command without any pre-configured scope."
+        },
+        {
           "description": "Denies the library_scan_start command without any pre-configured scope.",
           "type": "string",
           "const": "deny-library-scan-start",
@@ -1911,6 +2049,24 @@
           "markdownDescription": "Denies the source_add command without any pre-configured scope."
         },
         {
+          "description": "Denies the source_candidate_assess command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-source-candidate-assess",
+          "markdownDescription": "Denies the source_candidate_assess command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the source_m3u_import command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-source-m3u-import",
+          "markdownDescription": "Denies the source_m3u_import command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the source_registry_apply_video_preset command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-source-registry-apply-video-preset",
+          "markdownDescription": "Denies the source_registry_apply_video_preset command without any pre-configured scope."
+        },
+        {
           "description": "Denies the source_registry_list command without any pre-configured scope.",
           "type": "string",
           "const": "deny-source-registry-list",
@@ -1935,6 +2091,18 @@
           "markdownDescription": "Denies the source_remove command without any pre-configured scope."
         },
         {
+          "description": "Denies the source_rule_chapter_probe command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-source-rule-chapter-probe",
+          "markdownDescription": "Denies the source_rule_chapter_probe command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the source_rule_import command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-source-rule-import",
+          "markdownDescription": "Denies the source_rule_import command without any pre-configured scope."
+        },
+        {
           "description": "Denies the source_set_credential command without any pre-configured scope.",
           "type": "string",
           "const": "deny-source-set-credential",
@@ -1945,6 +2113,18 @@
           "type": "string",
           "const": "deny-source-update",
           "markdownDescription": "Denies the source_update command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the source_validate command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-source-validate",
+          "markdownDescription": "Denies the source_validate command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the source_validation_cancel command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-source-validation-cancel",
+          "markdownDescription": "Denies the source_validation_cancel command without any pre-configured scope."
         },
         {
           "description": "Denies the source_work_import command without any pre-configured scope.",

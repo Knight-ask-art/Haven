@@ -20,6 +20,7 @@ interface RequestRecord {
 export function useMediaSession(
   mediaItemId: string | undefined,
   engine: SessionEngineDto,
+  resourceId?: string,
 ) {
   const [state, setState] = useState<MediaSessionState>(() => idleSessionState())
   const [retryNonce, setRetryNonce] = useState(0)
@@ -43,17 +44,17 @@ export function useMediaSession(
       }
     }
 
-    const key = `${mediaItemId}:${engine}:${retryNonce}`
+    const key = JSON.stringify([mediaItemId, engine, resourceId ?? null, retryNonce])
     const previous = requestRef.current
     const request: RequestRecord = previous?.key === key
       ? {
         ...previous,
-        lease: acquireSessionLease(client, key, { mediaItemId, engine }),
+        lease: acquireSessionLease(client, key, { mediaItemId, engine, ...(resourceId ? { resourceId } : {}) }),
       }
       : {
         key,
         generation: ++generationRef.current,
-        lease: acquireSessionLease(client, key, { mediaItemId, engine }),
+        lease: acquireSessionLease(client, key, { mediaItemId, engine, ...(resourceId ? { resourceId } : {}) }),
       }
     requestRef.current = request
     if (request.key !== previous?.key) setState(openingSessionState())
@@ -72,7 +73,7 @@ export function useMediaSession(
       barrierProviderRef.current = null
       request.lease.releaseAfter(provider ? provider() : Promise.resolve())
     }
-  }, [client, mediaItemId, engine, retryNonce])
+  }, [client, mediaItemId, engine, resourceId, retryNonce])
 
   const retry = useCallback(() => {
     if (state.status === "opening") return

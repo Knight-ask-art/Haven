@@ -214,6 +214,7 @@ async fn komga_search_import_catalog_page_read_and_offline_download_route() {
         canonical_file: None,
         subtitle_tracks: Vec::new(),
         source: PreparedSessionSource::Remote {
+            generation: None,
             source_id: stable_source_id(KOMGA_SOURCE_KEY).unwrap(),
             source_key: KOMGA_SOURCE_KEY.to_owned(),
             remote_id: remote.remote_id.clone(),

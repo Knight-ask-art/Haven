@@ -6,4 +6,8 @@
  * 请求里只有用户输入：没有 header、没有凭据，也没有任何配置内容。地址可能带访问
  * 令牌，因此它只出现在请求方向上，响应里没有它。
  */
-export type TvboxConfigSaveRequest = { displayName: string, url: string, };
+export type TvboxConfigSaveRequest = { displayName: string, url: string, 
+/**
+ * Refresh uses the existing backend-owned URL, with a generation guard.
+ */
+sourceId?: string, expectedRevision?: string, };

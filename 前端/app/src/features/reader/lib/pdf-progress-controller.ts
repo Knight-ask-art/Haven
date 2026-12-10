@@ -44,6 +44,7 @@ export interface PdfProgressController {
   readonly identity: string
   locatorChange(locator: PdfProgressLocator): void
   flush(): Promise<void>
+  flushStrict(): Promise<void>
   cleanup(): Promise<void>
 }
 
@@ -58,6 +59,7 @@ export function createPdfProgressController(options: PdfProgressControllerOption
   let timer: ReturnType<typeof setTimeout> | undefined
   let drainPromise: Promise<boolean> | undefined
   let stopped = false
+  let lastFailure: unknown
   let conflictNotified = false
 
   const clearTimer = () => {
@@ -103,7 +105,9 @@ export function createPdfProgressController(options: PdfProgressControllerOption
         try {
           const result = await save(request)
           revision = result.revision
+          lastFailure = undefined
         } catch (error: unknown) {
+          lastFailure = error
           if (!handleConflict(error) && !stopped) latest = latest ?? entry
           return true
         }
@@ -149,6 +153,10 @@ export function createPdfProgressController(options: PdfProgressControllerOption
     identity,
     locatorChange,
     flush,
+    flushStrict: async () => {
+      await flush()
+      if (stopped || lastFailure !== undefined) throw lastFailure ?? new Error("进度保存已停止")
+    },
     cleanup: async () => { await flush() },
   }
 }

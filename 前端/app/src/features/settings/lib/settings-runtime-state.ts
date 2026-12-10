@@ -538,7 +538,10 @@ export function useSettingsRuntime(): {
         initialNavigationHandledRef.current = true
       }
     }).catch(() => {
-      if (active) initialNavigationHandledRef.current = true
+      if (!active || initialNavigationHandledRef.current) return
+      initialNavigationHandledRef.current = true
+      const target = resolveLaunchRoute(general)
+      if (target !== "/") navigate(target, { replace: true })
     })
     return () => {
       active = false

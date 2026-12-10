@@ -17,6 +17,8 @@ import { cn } from "@/lib/utils"
 import { getHavenClientMode, isTauriRuntime } from "@/lib/ipc/runtime"
 import { toHavenError } from "@/lib/ipc/errors"
 import { useMediaSession } from "@/features/session/useMediaSession"
+import { StoredSourcePicker } from "@/features/session/components/StoredSourcePicker"
+import { ComicStoredSources } from "../components/ComicStoredSources"
 import { getComicPageManifest } from "../ipc/comic-page-manifest-gateway"
 import { selectComicSessionView } from "../lib/comic-session-view"
 import { createComicProgressController, restoreComicProgress, type ComicProgressController } from "../lib/comic-progress-controller"
@@ -26,6 +28,7 @@ import { ComicPageResourcePool, type ComicPageResource } from "../lib/comic-page
 import { resolveComicReaderRuntimeState } from "../lib/comic-reader-runtime-state"
 import { useComicSettings } from "../lib/useComicSettings"
 import { useComicWorkCatalog } from "../lib/useComicWorkCatalog"
+import { prepareRuleComicChapter } from "../ipc/comic-rule-chapter-probe-gateway"
 import {
   comicChapterDisplayTitle,
   comicChapterNumberLabel,
@@ -305,30 +308,37 @@ function ComicEditionChip({
  * 可打开状态、状态标签、进度和后端匹配提示全部来自 DTO；卡片不推导章节号，
  * 也不在本地写入任何进度或迁移决策。
  */
-function ComicWorkChapterCard({
+export function ComicWorkChapterCard({
   chapter,
   isCurrent,
+  probeBusy,
+  probing,
   onOpen,
 }: {
   chapter: ComicWorkChapterDto
   isCurrent: boolean
+  probeBusy: boolean
+  probing: boolean
   onOpen: (mediaItemId: string) => void
 }) {
   const progress = comicChapterProgressRatio(chapter)
+  const canProbe = !chapter.canOpen && chapter.probeAction === "htmlRule"
+  const actionable = chapter.canOpen || canProbe
   const meta = [comicChapterNumberLabel(chapter), comicChapterPageCountLabel(chapter)]
     .filter((value): value is string => value !== null)
     .join(" · ")
   return (
     <button
       type="button"
-      disabled={!chapter.canOpen || isCurrent}
+      disabled={!actionable || isCurrent || (canProbe && probeBusy)}
+      aria-busy={probing}
       onClick={() => onOpen(chapter.mediaItemId)}
       aria-current={isCurrent ? "true" : undefined}
       className={cn(
         "relative w-full overflow-hidden rounded-2xl border p-[16px] text-left transition-all",
         isCurrent ? "border-white/20 bg-white/10 text-white shadow-lg" : "border-transparent bg-white/5 text-white/70",
-        chapter.canOpen && !isCurrent && "cursor-pointer hover:bg-white/10 hover:text-white",
-        !chapter.canOpen && "cursor-not-allowed opacity-60"
+        actionable && !isCurrent && "cursor-pointer hover:bg-white/10 hover:text-white",
+        !actionable && "cursor-not-allowed opacity-60"
       )}
     >
       {isCurrent && <div className="absolute bottom-0 left-0 top-0 w-1 bg-primary" />}
@@ -348,6 +358,7 @@ function ComicWorkChapterCard({
           </span>
         )}
       </div>
+      {canProbe && <p className="mt-[8px] text-xs text-white/70">{probing ? "正在检查章节…" : "检查后阅读"}</p>}
       {hasSuggestedProgressMigration(chapter) && (
         <p className="mt-2 rounded-lg bg-amber-500/10 px-2 py-1 text-[10px] font-semibold text-amber-200/90">
           跨来源匹配待确认（后端未自动迁移进度）
@@ -370,7 +381,8 @@ function ComicReaderExperience({ demoMode }: { demoMode: boolean }) {
 
   // Session + 进度：Tauri 环境接真实 useMediaSession（engine=comic）；
   // 浏览器演示环境保持既有静态演示内容。
-  const { state, retry, registerReleaseBarrier } = useMediaSession(mediaItemId, "comic")
+  const [sourceChoice, setSourceChoice] = useState<{ mediaItemId: string; resourceId?: string } | null>(null)
+  const { state, retry, registerReleaseBarrier } = useMediaSession(mediaItemId, "comic", sourceChoice?.mediaItemId === mediaItemId ? sourceChoice?.resourceId : undefined)
   const sessionView = selectComicSessionView(state, mediaItemId)
   const sessionId = state.status === "ready" ? state.session.sessionId : null
   const sessionIdentity = sessionId ? `${mediaItemId ?? ""}:${sessionId}` : null
@@ -513,6 +525,10 @@ function ComicReaderExperience({ demoMode }: { demoMode: boolean }) {
 
   const [showTools, setShowTools] = useState(true)
   const [isDrawerOpen, setIsDrawerOpen] = useState(false)
+  const chapterProbeGenerationRef = useRef(0)
+  const chapterProbeRef = useRef<{ mediaItemId: string; generation: number } | null>(null)
+  const [chapterProbingId, setChapterProbingId] = useState<string | null>(null)
+  const [chapterProbeError, setChapterProbeError] = useState<string | null>(null)
   // 生产模式的章节 Tab 消费后端 Work 目录；Demo 分支保留自身的演示章节。
   const [activeTab, setActiveTab] = useState<"pages" | "chapters">("pages")
   const visibleTab = activeTab
@@ -581,6 +597,10 @@ function ComicReaderExperience({ demoMode }: { demoMode: boolean }) {
   const bookmarkOperationRef = useRef(0)
 
   useLayoutEffect(() => {
+    chapterProbeGenerationRef.current += 1
+    chapterProbeRef.current = null
+    setChapterProbingId(null)
+    setChapterProbeError(null)
     sessionSettingsAppliedRef.current = null
     sessionSettingsTouchedRef.current = false
     markerListRequestRef.current += 1
@@ -616,6 +636,8 @@ function ComicReaderExperience({ demoMode }: { demoMode: boolean }) {
     // 卸载后不再保留重开目标与闩锁。
     pendingReopenTargetRef.current = null
     reopenInFlightRef.current = false
+    chapterProbeGenerationRef.current += 1
+    chapterProbeRef.current = null
   }, [])
 
   useEffect(() => {
@@ -669,11 +691,43 @@ function ComicReaderExperience({ demoMode }: { demoMode: boolean }) {
   }, [])
 
   // 章节跳转只使用后端给出的 mediaItemId；路由形状由 router 固定，不由章节号推导。
+  useLayoutEffect(() => {
+    if (!isDrawerOpen) {
+      chapterProbeGenerationRef.current += 1
+      chapterProbeRef.current = null
+      setChapterProbingId(null)
+      setChapterProbeError(null)
+    }
+  }, [isDrawerOpen])
   const openChapter = useCallback((targetMediaItemId: string) => {
-    setIsDrawerOpen(false)
     if (targetMediaItemId === (workCatalog?.currentMediaItemId ?? mediaItemId)) return
-    navigate(`/comic/${targetMediaItemId}`)
-  }, [mediaItemId, navigate, workCatalog])
+    const chapter = workCatalog?.chapters.find(item => item.mediaItemId === targetMediaItemId)
+    if (chapter?.canOpen) {
+      chapterProbeGenerationRef.current += 1
+      chapterProbeRef.current = null
+      setChapterProbingId(null)
+      setIsDrawerOpen(false)
+      navigate(`/comic/${chapter.mediaItemId}`)
+      return
+    }
+    if (!chapter || chapter.probeAction !== "htmlRule" || !mediaItemId || chapterProbeRef.current) return
+    const operation = { mediaItemId: chapter.mediaItemId, generation: ++chapterProbeGenerationRef.current }
+    chapterProbeRef.current = operation
+    setChapterProbingId(chapter.mediaItemId); setChapterProbeError(null)
+    void prepareRuleComicChapter({ workId: null, mediaItemId }, chapter)
+      .then(({ chapter: checked }) => {
+        if (chapterProbeGenerationRef.current !== operation.generation) return
+        workCatalogController.retry()
+        if (!checked?.canOpen) { setChapterProbeError("章节尚不可阅读，请重新读取目录后重试"); return }
+        setIsDrawerOpen(false)
+        navigate(`/comic/${checked.mediaItemId}`)
+      })
+      .catch(error => { if (chapterProbeGenerationRef.current === operation.generation) setChapterProbeError(toHavenError(error).dto.userMessage) })
+      .finally(() => {
+        if (chapterProbeRef.current === operation) chapterProbeRef.current = null
+        if (chapterProbeGenerationRef.current === operation.generation) setChapterProbingId(null)
+      })
+  }, [mediaItemId, navigate, workCatalog, workCatalogController.retry])
 
   useEffect(() => {
     const requestId = ++markerListRequestRef.current
@@ -1289,6 +1343,16 @@ function ComicReaderExperience({ demoMode }: { demoMode: boolean }) {
         </div>
 
         <div className="flex items-center gap-[8px]">
+          {!demoMode && state.status === "ready" && state.session.mediaItemId === mediaItemId && <StoredSourcePicker session={state.session} beforeSwitch={async () => {
+            const controller = progressControllerRef.current
+            if (!controller) throw new Error("章节进度尚未就绪")
+            await controller.flushStrict()
+          }} onSelect={(target, resourceId) => setSourceChoice({ mediaItemId: target, resourceId })} />}
+          {!demoMode && currentChapter && workCatalog && <ComicStoredSources chapter={currentChapter} catalog={workCatalog} beforeSwitch={async () => {
+            const controller = progressControllerRef.current
+            if (!controller) throw new Error("章节进度尚未就绪")
+            await controller.flushStrict()
+          }} onOpen={openChapter} />}
           {/* 打开抽屉：缩略图 / 章节 */}
           <button
             type="button"
@@ -1768,6 +1832,7 @@ function ComicReaderExperience({ demoMode }: { demoMode: boolean }) {
                 {workCatalogController.refreshError}
               </p>
             )}
+            {chapterProbeError && <p role="alert" className="mb-[12px] rounded-xl bg-white/5 px-[12px] py-[8px] text-xs leading-relaxed text-white/80">{chapterProbeError}</p>}
 
             {workCatalogController.state.status === "loading" && (
               <p className="py-6 text-center text-xs text-white/50">正在读取章节目录…</p>
@@ -1816,12 +1881,12 @@ function ComicReaderExperience({ demoMode }: { demoMode: boolean }) {
                       <button
                         key={label}
                         type="button"
-                        disabled={neighbour === null || !neighbour.canOpen}
+                        disabled={neighbour === null || (!neighbour.canOpen && neighbour.probeAction !== "htmlRule") || (chapterProbingId !== null && !neighbour.canOpen)}
                         onClick={() => { if (neighbour) openChapter(neighbour.mediaItemId) }}
                         title={neighbour ? comicChapterDisplayTitle(neighbour, label) : `${label}（后端未提供）`}
                         className="flex-1 cursor-pointer rounded-full bg-white/10 px-3 py-2 text-[11px] font-semibold text-white transition-colors hover:bg-white/20 disabled:cursor-not-allowed disabled:opacity-40"
                       >
-                        {label}
+                        {label}{neighbour && !neighbour.canOpen && neighbour.probeAction === "htmlRule" ? " · 检查后阅读" : ""}
                       </button>
                     ))}
                   </div>
@@ -1837,6 +1902,8 @@ function ComicReaderExperience({ demoMode }: { demoMode: boolean }) {
                       key={chapter.mediaItemId}
                       chapter={chapter}
                       isCurrent={currentChapter?.mediaItemId === chapter.mediaItemId}
+                      probeBusy={chapterProbingId !== null}
+                      probing={chapterProbingId === chapter.mediaItemId}
                       onOpen={openChapter}
                     />
                   ))}

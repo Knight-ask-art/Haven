@@ -32,6 +32,10 @@ use haven_application::services::ports::{
     WorkEnrichmentSourceRef,
 };
 
+mod html_rule;
+mod registered_video;
+mod video_source;
+
 /// SQLite 版 UnitOfWork。
 pub struct SqliteUnitOfWork {
     db: Arc<Db>,
@@ -44,6 +48,134 @@ impl SqliteUnitOfWork {
 }
 
 impl UnitOfWork for SqliteUnitOfWork {
+    fn confirm_html_rule_chapter(
+        &self,
+        plan: &haven_application::services::ports::HtmlRuleChapterProbePlan<'_>,
+    ) -> Result<u32, AppError> {
+        let mut guard = self.db.lock();
+        let tx = guard
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| tx_err("开启规则章节探测事务失败", e))?;
+        let count = html_rule::confirm_chapter(&tx, plan)?;
+        tx.commit()
+            .map_err(|e| tx_err("提交规则章节探测事务失败", e))?;
+        Ok(count)
+    }
+    fn resolve_html_rule_import(
+        &self,
+        snapshot: &haven_application::services::source_registry::HtmlRuleSnapshot,
+        key: &str,
+        external: &str,
+    ) -> Result<Option<haven_application::services::source_import::ImportedWork>, AppError> {
+        let mut guard = self.db.lock();
+        let tx = guard
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| tx_err("开启规则来源身份事务失败", e))?;
+        let result = html_rule::resolve(&tx, snapshot, key, external)?;
+        tx.commit()
+            .map_err(|e| tx_err("提交规则来源身份事务失败", e))?;
+        Ok(result)
+    }
+    fn run_html_rule_import(
+        &self,
+        plan: &haven_application::services::ports::RegisteredHtmlImportPlan<'_>,
+    ) -> Result<haven_application::services::source_import::ImportedWork, AppError> {
+        let mut guard = self.db.lock();
+        let tx = guard
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| tx_err("开启规则来源导入事务失败", e))?;
+        let result = html_rule::import(&tx, plan)?;
+        tx.commit()
+            .map_err(|e| tx_err("提交规则来源导入事务失败", e))?;
+        Ok(result)
+    }
+    fn resolve_registered_video_import(
+        &self,
+        snapshot: &haven_application::services::source_registry::RuntimeConfigurationSnapshot,
+        external_id: &str,
+        target_work_id: Option<WorkId>,
+    ) -> Result<Option<haven_application::services::source_import::ImportedWork>, AppError> {
+        let mut guard = self.db.lock();
+        let tx = guard
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|error| tx_err("开启来源身份检查事务失败", error))?;
+        let result = registered_video::resolve(&tx, snapshot, external_id, target_work_id)?;
+        tx.commit()
+            .map_err(|error| tx_err("提交来源身份检查事务失败", error))?;
+        Ok(result)
+    }
+    fn run_registered_video_import(
+        &self,
+        plan: &haven_application::services::ports::RegisteredVideoImportPlan<'_>,
+    ) -> Result<haven_application::services::source_import::ImportedWork, AppError> {
+        let mut guard = self.db.lock();
+        let tx = guard
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|error| tx_err("开启动态来源导入事务失败", error))?;
+        let result = registered_video::import(&tx, plan)?;
+        tx.commit()
+            .map_err(|error| tx_err("提交动态来源导入事务失败", error))?;
+        Ok(result)
+    }
+    fn run_video_source_import_into_work(
+        &self,
+        target: WorkId,
+        provider: &str,
+        external_id: &str,
+        known_type: bool,
+        work: &Work,
+        edition: &Edition,
+        items: &[MediaItem],
+        resources: &[Resource],
+    ) -> Result<haven_application::services::source_import::ImportedWork, AppError> {
+        let mut guard = self.db.lock();
+        let tx = guard
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|error| tx_err("开启影视换源事务失败", error))?;
+        let result = video_source::import(
+            &tx,
+            provider,
+            external_id,
+            known_type,
+            work,
+            edition,
+            items,
+            resources,
+            Some(target),
+        )?;
+        tx.commit()
+            .map_err(|error| tx_err("提交影视换源事务失败", error))?;
+        Ok(result)
+    }
+    fn run_video_source_import(
+        &self,
+        provider: &str,
+        external_id: &str,
+        allow_cross_source_match: bool,
+        work: &Work,
+        edition: &Edition,
+        items: &[MediaItem],
+        resources: &[Resource],
+    ) -> Result<haven_application::services::source_import::ImportedWork, AppError> {
+        let mut guard = self.db.lock();
+        let tx = guard
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|error| tx_err("开启影视来源导入事务失败", error))?;
+        let result = video_source::import(
+            &tx,
+            provider,
+            external_id,
+            allow_cross_source_match,
+            work,
+            edition,
+            items,
+            resources,
+            None,
+        )?;
+        tx.commit()
+            .map_err(|error| tx_err("提交影视来源导入事务失败", error))?;
+        Ok(result)
+    }
     fn run_favorite(
         &self,
         f: &dyn Fn(&dyn FavoriteTxPorts) -> Result<(), AppError>,
@@ -156,6 +288,25 @@ impl UnitOfWork for SqliteUnitOfWork {
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| tx_err("开启漫画章节刷新 Immediate 事务失败", e))?;
         let result = (|| {
+            if plan.source_key == haven_application::services::source_import::HTML_COMIC_SOURCE_KEY
+            {
+                let snapshot = plan.expected_html_rule.as_ref().ok_or_else(|| {
+                    AppError::new(
+                        "SOURCE_CONFIG_STALE",
+                        ErrorKind::Conflict,
+                        "规则来源导入缺少配置快照",
+                        true,
+                    )
+                })?;
+                html_rule::check(&tx, snapshot, &plan.source_key, &plan.remote_work_id)?;
+            } else if plan.expected_html_rule.is_some() {
+                return Err(AppError::new(
+                    "SOURCE_CONFIG_STALE",
+                    ErrorKind::Conflict,
+                    "规则来源与提交计划不符",
+                    true,
+                ));
+            }
             let current_generation: Option<i64> = match tx.query_row(
                 "SELECT generation FROM comic_chapter_catalog_states
                  WHERE source_key = ?1 AND remote_work_id = ?2",
@@ -3582,6 +3733,7 @@ mod tests {
             observed_at: now,
         };
         let plan = haven_application::services::ports::ComicChapterRefreshPlan {
+            expected_html_rule: None,
             source_key,
             remote_work_id,
             expected_generation,

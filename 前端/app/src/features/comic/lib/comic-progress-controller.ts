@@ -17,6 +17,7 @@ export interface ComicProgressController {
   /** 翻页时调用（pageIndex 从 1 开始；pageProgression 0..1 可选）。 */
   pageChange(pageIndex: number, pageProgression?: number): void
   flush(): Promise<void>
+  flushStrict(): Promise<void>
   cleanup(): Promise<void>
 }
 
@@ -31,6 +32,7 @@ export function createComicProgressController(options: ComicProgressControllerOp
   let timer: ReturnType<typeof setTimeout> | undefined
   let drainPromise: Promise<boolean> | undefined
   let stopped = false
+  let lastFailure: unknown
   let closed = false
   let conflictNotified = false
 
@@ -57,7 +59,9 @@ export function createComicProgressController(options: ComicProgressControllerOp
         try {
           const result = await save(request)
           revision = result.revision
+          lastFailure = undefined
         } catch (error: unknown) {
+          lastFailure = error
           // Ordinary failures retain the latest page for a later flush but
           // must not spin a tight retry loop; conflicts stop saving entirely.
           if (!conflict(error) && !stopped && !closed) latest = latest ?? entry
@@ -88,6 +92,10 @@ export function createComicProgressController(options: ComicProgressControllerOp
     identity,
     pageChange: update,
     flush,
+    flushStrict: async () => {
+      await flush()
+      if (stopped || lastFailure !== undefined) throw lastFailure ?? new Error("进度保存已停止")
+    },
     cleanup: async () => {
       try {
         await flush()

@@ -1,14 +1,13 @@
 // TVBox / FongMi 配置导入（Film/TV Provider 基础切片的前端交互）。
 //
-// 边界与后端一致，页面只做三件事：取回配置 → 展示形态摘要 → 登记来源。
+// 页面读取形态摘要后，由后端识别 CMS JSON 站点并原子发布独立子来源。
 // - 预览成功之前，"保存并导入"不可用；地址一改，上一次摘要立即失效，必须重新测试。
 // - 摘要只渲染聚合计数与形态分类，不渲染配置地址、原始 JSON、站点端点或第三方脚本内容。
-// - 登记后的来源默认停用，且本版本后端拒绝启用（没有已实现的影视搜索/播放路径），
-//   所以这里不提供启用开关，只如实说明当前不可用。
+// - 父容器不参与搜索；子来源独立启停。识别报告不冒充每部作品已验证可播。
 
 import { useEffect, useRef, useState } from "react"
 import type { ReactNode } from "react"
-import { Clapperboard, CircleCheck, TriangleAlert } from "lucide-react"
+import { Clapperboard, TriangleAlert } from "lucide-react"
 import { cn } from "@/lib/utils"
 import { toHavenError } from "@/lib/ipc/errors"
 import type {
@@ -26,6 +25,7 @@ import {
 } from "../ipc/sources-gateway"
 import { sourceMatchesCategory } from "../lib/source-catalog"
 import { SettingsDialog } from "./SettingsDialog"
+import { TvboxImportReport } from "./TvboxImportReport"
 
 /** 第三方实现种类的展示名（只标记，不下载、不加载、不执行）。 */
 const TVBOX_IMPLEMENTATION_LABELS: Record<TvboxConfigImplementationKindDto, string> = {
@@ -115,7 +115,7 @@ function TvboxSourceRow({ source }: { source: SourceDescriptorWire }) {
           <Clapperboard className="h-[16px] w-[16px]" strokeWidth={1.8} />
         </span>
         <div className="min-w-0 flex-1">
-          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+          <div className="flex min-w-0 flex-wrap items-center gap-[6px]">
             <p className="min-w-0 truncate text-[13px] font-semibold tracking-[-0.01em] text-[var(--haven-settings-foreground)]">{source.displayName}</p>
             <span className="rounded-md bg-black/[0.05] px-1.5 py-0.5 text-[9px] font-semibold text-[var(--haven-settings-muted-strong)]">影视</span>
             <span className="rounded-md bg-black/[0.05] px-1.5 py-0.5 text-[9px] font-semibold text-[var(--haven-settings-muted-strong)]">单一来源</span>
@@ -124,9 +124,7 @@ function TvboxSourceRow({ source }: { source: SourceDescriptorWire }) {
             影视 · 单一来源 · TVBox / FongMi 配置
           </p>
           <p className="mt-1 text-[11px] leading-5 text-[var(--haven-settings-muted)]">
-            {source.enabled
-              ? "已启用（与当前版本的约定不符，请反馈）"
-              : "已停用。本版本尚未提供影视搜索与播放能力，暂不支持启用，因此没有启用开关。"}
+            配置容器不参与搜索；已识别的子来源可在来源列表独立启用。
           </p>
         </div>
       </div>
@@ -142,8 +140,10 @@ export type TvboxConfigImporterProps = {
   openRequest?: number
   hideAddTrigger?: boolean
   showEmptyState?: boolean
+  /** Page-owned arbitration: defer reports and queued forms while another source modal is open. */
+  externalModalOpen?: boolean
   /** 让生产目录复用统一表格行；独立预览/测试仍可用默认行。 */
-  renderSourceRow?: (source: SourceDescriptorWire) => ReactNode
+  renderSourceRow?: (source: SourceDescriptorWire, actions: { refresh: () => void; busy: boolean }) => ReactNode
   showNotice: (message: string) => void
   /** 保存成功后调用，用来刷新来源注册表（新来源要出现在列表里）。 */
   onChanged: () => void
@@ -156,6 +156,7 @@ export function TvboxConfigImporter({
   openRequest,
   hideAddTrigger = false,
   showEmptyState = true,
+  externalModalOpen = false,
   renderSourceRow,
   showNotice,
   onChanged,
@@ -168,6 +169,9 @@ export function TvboxConfigImporter({
   const [saved, setSaved] = useState<{ displayName: string; result: TvboxConfigSaveResult } | null>(null)
   const [busy, setBusy] = useState<"idle" | "previewing" | "saving">("idle")
   const [error, setError] = useState<string | null>(null)
+  const inFlight = useRef(false)
+  const alive = useRef(true)
+  useEffect(() => { alive.current = true; return () => { alive.current = false } }, [])
   const lastOpenRequest = useRef(openRequest ?? 0)
 
   const trimmedUrl = url.trim()
@@ -176,7 +180,7 @@ export function TvboxConfigImporter({
   const canSave = previewReady && displayName.trim().length > 0 && busy === "idle"
 
   useEffect(() => {
-    if (openRequest === undefined || openRequest <= lastOpenRequest.current) return
+    if (openRequest === undefined || openRequest <= lastOpenRequest.current || inFlight.current || saved !== null || externalModalOpen) return
     lastOpenRequest.current = openRequest
     setDisplayName("")
     setUrl("")
@@ -184,7 +188,7 @@ export function TvboxConfigImporter({
     setSaved(null)
     setError(null)
     setOpen(true)
-  }, [openRequest])
+  }, [openRequest, busy, saved, externalModalOpen])
 
   const normalizedFilter = filterQuery.trim().toLocaleLowerCase()
   const tvboxSources = (registry?.sources ?? [])
@@ -201,76 +205,85 @@ export function TvboxConfigImporter({
   }
 
   const submitPreview = async () => {
-    if (!canPreview) return
+    if (!canPreview || inFlight.current) return
+    inFlight.current = true
     setBusy("previewing")
     setError(null)
     try {
       const facts = await previewTvboxConfig({ url: trimmedUrl })
+      if (!alive.current) return
       setPreview({ url: trimmedUrl, facts })
     } catch (caught) {
+      if (!alive.current) return
       // 失败即清空上一次摘要：留着它会让"保存"看起来仍然可用。
       setPreview(null)
       setError(toHavenError(caught).dto.userMessage)
     } finally {
-      setBusy("idle")
+      inFlight.current = false
+      if (alive.current) setBusy("idle")
     }
   }
 
   const submitSave = async () => {
-    if (!canSave || preview === null) return
+    if (!canSave || preview === null || inFlight.current) return
+    inFlight.current = true
     const name = displayName.trim()
     setBusy("saving")
     setError(null)
     try {
       const result = await saveTvboxConfig({ displayName: name, url: preview.url })
+      if (!alive.current) return
       setSaved({ displayName: name, result })
       setPreview(null)
       setDisplayName("")
       setUrl("")
       setOpen(false)
-      showNotice("TVBox 配置已导入；来源保持停用，搜索与播放尚不可用")
+      showNotice(`配置已保存，已识别 ${result.childSourceIds.length} 个子来源；新子来源请确认后启用`)
       onChanged()
     } catch (caught) {
-      setError(toHavenError(caught).dto.userMessage)
+      if (alive.current) setError(toHavenError(caught).dto.userMessage)
     } finally {
-      setBusy("idle")
+      inFlight.current = false
+      if (alive.current) setBusy("idle")
+    }
+  }
+
+  const refresh = async (source: SourceDescriptorWire) => {
+    if (inFlight.current || open || saved || externalModalOpen) return
+    const expectedRevision = source.configuration?.revision
+    if (!expectedRevision) { showNotice("配置版本不可用，请重新加载来源列表"); return }
+    inFlight.current = true; setBusy("saving")
+    try {
+      const result = await saveTvboxConfig({ displayName: source.displayName, url: "", sourceId: source.sourceId, expectedRevision })
+      if (!alive.current) return
+      setSaved({ displayName: source.displayName, result })
+      showNotice(`已刷新配置，当前识别 ${result.childSourceIds.length} 个子来源`)
+      onChanged()
+    } catch (caught) {
+      if (alive.current) showNotice(toHavenError(caught).dto.userMessage)
+    } finally {
+      inFlight.current = false
+      if (alive.current) setBusy("idle")
     }
   }
 
   return (
     <>
       {tvboxSources.map((source) => renderSourceRow
-        ? <div key={source.sourceId} className="border-b border-[var(--haven-settings-border-subtle)] last:border-b-0">{renderSourceRow(source)}</div>
-        : <TvboxSourceRow key={source.sourceId} source={source} />)}
+        ? <div key={source.sourceId} className="border-b border-[var(--haven-settings-border-subtle)] last:border-b-0">{renderSourceRow(source, { refresh: () => { void refresh(source) }, busy: busy !== "idle" })}</div>
+        : <div key={source.sourceId}><TvboxSourceRow source={source} /><button type="button" disabled={busy !== "idle"} onClick={() => { void refresh(source) }} className="mb-[12px] rounded-xl border border-[var(--haven-settings-border)] px-[12px] py-[8px] text-xs">刷新子来源</button></div>)}
       {showEmptyState && registry && tvboxSources.length === 0 && (category === "all" || category === "video") && (
         <p className="mb-3 rounded-2xl bg-black/[0.025] px-[16px] py-3 text-xs leading-5 text-[var(--haven-settings-muted)]">
           还没有导入 TVBox / FongMi 配置。
         </p>
       )}
 
-      {saved && !hideAddTrigger && (
-        <div className="mb-3 rounded-3xl border border-[var(--haven-settings-border)] bg-[var(--haven-settings-card)] px-5 py-5">
-          <div className="flex items-start gap-3">
-            <span className="mt-0.5 flex h-[32px] w-[32px] shrink-0 items-center justify-center rounded-xl bg-[#34a853]/[0.12] text-[#216e32]">
-              <CircleCheck className="h-[16px] w-[16px]" />
-            </span>
-            <div className="min-w-0">
-              <p className="text-sm font-semibold text-[#216e32]">配置已保存，来源保持停用</p>
-              <p className="mt-1 text-xs leading-5 text-[#4f7659]">
-                {saved.displayName} 已登记（{saved.result.sourceId}）。本版本尚未提供影视搜索与播放能力，该来源不会参与搜索，也不提供启用开关。
-              </p>
-            </div>
-          </div>
-          <div className="mt-[16px]">
-            <TvboxPreviewSummary facts={saved.result.preview} />
-          </div>
-        </div>
-      )}
+      {saved && !externalModalOpen && <TvboxImportReport result={saved.result} onClose={() => setSaved(null)} />}
 
-      {open ? (
-        <SettingsDialog title="导入 TVBox / FongMi 配置" description="先测试配置地址，确认摘要后再保存。只导入配置，不下载或执行第三方脚本。" onClose={resetForm} busy={busy !== "idle"}>
-          <div className="mt-5 flex flex-col gap-[16px]">
-            <label className="flex flex-col gap-1.5">
+      {open && !externalModalOpen ? (
+        <SettingsDialog title="导入 TVBox / FongMi 配置" description="先读取配置摘要，再识别 HTTP JSON 站点并加入独立子来源；不执行第三方脚本。" onClose={resetForm} busy={busy !== "idle"}>
+          <div className="mt-[20px] flex flex-col gap-[16px]">
+            <label className="flex flex-col gap-[6px]">
               <span className="text-xs font-semibold">来源名称</span>
               <span className="text-[11px] text-[var(--haven-settings-muted)]">给自己看的名字，例如“客厅电视源”。</span>
               <input
@@ -282,10 +295,10 @@ export function TvboxConfigImporter({
                 maxLength={100}
                 placeholder="客厅电视源"
                 autoComplete="off"
-                className="rounded-2xl border border-[var(--haven-settings-border)] bg-[var(--haven-settings-card)] px-[16px] py-2.5 text-sm outline-none focus:border-[var(--haven-settings-primary)]"
+                className="rounded-2xl border border-[var(--haven-settings-border)] bg-[var(--haven-settings-card)] px-[16px] min-h-[40px] py-[10px] text-sm outline-none focus:border-[var(--haven-settings-primary)]"
               />
             </label>
-            <label className="flex flex-col gap-1.5">
+            <label className="flex flex-col gap-[6px]">
               <span className="text-xs font-semibold">配置地址</span>
               <span className="text-[11px] leading-5 text-[var(--haven-settings-muted)]">
                 TVBox / FongMi 的 JSON 配置地址。地址仅用于配置请求，不在摘要或来源列表回显。
@@ -305,7 +318,7 @@ export function TvboxConfigImporter({
                 placeholder="https://example.org/tvbox.json"
                 autoComplete="url"
                 spellCheck={false}
-                className="rounded-2xl border border-[var(--haven-settings-border)] bg-[var(--haven-settings-card)] px-[16px] py-2.5 text-sm outline-none focus:border-[var(--haven-settings-primary)]"
+                className="rounded-2xl border border-[var(--haven-settings-border)] bg-[var(--haven-settings-card)] px-[16px] min-h-[40px] py-[10px] text-sm outline-none focus:border-[var(--haven-settings-primary)]"
               />
             </label>
             {error && (
@@ -348,7 +361,8 @@ export function TvboxConfigImporter({
           </div>
           <button
             type="button"
-            onClick={() => { setOpen(true); setSaved(null) }}
+            disabled={busy !== "idle" || saved !== null}
+            onClick={() => { if (!inFlight.current && saved === null) setOpen(true) }}
             className="rounded-full bg-[var(--haven-settings-primary)] px-[16px] py-[8px] text-xs font-semibold text-[var(--haven-settings-primary-foreground)]"
           >
             导入配置

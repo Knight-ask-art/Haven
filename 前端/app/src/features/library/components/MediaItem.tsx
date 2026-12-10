@@ -55,10 +55,9 @@ export function MediaItem({ item, onHover, density = "regular", selectionMode = 
   const navigate = useNavigate()
   const isCompact = density === "compact"
   const allowExternal = getHavenClientMode() !== "tauri"
-  const canBatchComplete = Boolean(item.progressMediaItemId && item.progressLocator)
   const activate = () => {
     if (selectionMode) {
-      if (canBatchComplete) onSelect?.(item.id)
+      onSelect?.(item.id)
       return
     }
     navigate(`/work/${item.id}`)
@@ -94,16 +93,12 @@ export function MediaItem({ item, onHover, density = "regular", selectionMode = 
         {selectionMode && (
           <button
             type="button"
-            aria-label={canBatchComplete
-              ? (selected ? `取消选择 ${item.title}` : `选择 ${item.title}`)
-              : `${item.title}没有可用的阅读定位`}
+            aria-label={selected ? `取消选择 ${item.title}` : `选择 ${item.title}`}
             aria-pressed={selected}
-            disabled={!canBatchComplete}
             onClick={(event) => { event.stopPropagation(); onSelect?.(item.id) }}
             className={cn(
               "absolute left-3 top-3 z-20 flex h-8 w-8 items-center justify-center rounded-full border-2 shadow-lg",
               selected ? "border-primary bg-primary text-primary-foreground" : "border-white bg-black/45 text-transparent",
-              !canBatchComplete && "cursor-not-allowed opacity-45",
             )}
           >
             <span aria-hidden="true">✓</span>
