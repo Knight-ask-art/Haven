@@ -373,11 +373,30 @@ describe("MediaDetailPage download lifecycle", () => {
 
   it("refreshes both detail and editions after reset", async () => {
     renderPage()
-    await screen.findByText("作品 A")
+    await screen.findByText("暂无可用版本")
+    expect(work.getWorkDetail).toHaveBeenCalledTimes(1)
+    expect(editions.loadAllEditionsByWork).toHaveBeenCalledTimes(1)
+
+    const reset = deferred<void>()
+    const refreshedDetail = deferred<{ id: string }>()
+    progress.resetProgress.mockReturnValueOnce(reset.promise)
+    work.getWorkDetail.mockReturnValueOnce(refreshedDetail.promise)
     await openMore()
     fireEvent.click(screen.getByRole("button", { name: "重置进度" }))
-    await waitFor(() => expect(work.getWorkDetail).toHaveBeenCalledTimes(2))
+    expect(progress.resetProgress).toHaveBeenCalledExactlyOnceWith("media-A")
+    expect(work.getWorkDetail).toHaveBeenCalledTimes(1)
+    expect(editions.loadAllEditionsByWork).toHaveBeenCalledTimes(1)
+
+    await act(async () => reset.resolve())
+    await waitFor(() => expect(work.getWorkDetail).toHaveBeenNthCalledWith(2, "A"))
+    // The refreshed Work decides which catalog to request; the old Work must not unblock it.
+    expect(editions.loadAllEditionsByWork).toHaveBeenCalledTimes(1)
+
+    await act(async () => refreshedDetail.resolve({ id: "A" }))
+    await screen.findByText("暂无可用版本")
+    expect(work.getWorkDetail).toHaveBeenCalledTimes(2)
     expect(editions.loadAllEditionsByWork).toHaveBeenCalledTimes(2)
+    expect(editions.loadAllEditionsByWork).toHaveBeenNthCalledWith(2, "A")
   })
 })
 
