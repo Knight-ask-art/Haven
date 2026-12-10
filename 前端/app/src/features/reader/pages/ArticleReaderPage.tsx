@@ -308,6 +308,9 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
   const aiTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const progressControllerRef = useRef<ArticleProgressController | null>(null)
   const pdfProgressControllerRef = useRef<PdfProgressController | null>(null)
+  // Keep the last owner even through teardown: a missing controller alone
+  // does not prove that this session never had progress to save.
+  const progressSessionRef = useRef<string | null>(null)
   const restoredProgressRef = useRef<string | null>(null)
   const restoredPdfProgressRef = useRef<string | null>(null)
   const resourceRequestRef = useRef(0)
@@ -636,6 +639,7 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
         ? createArticleProgressController({ session: state.session, retry })
         : null
     if (!controller) return
+    progressSessionRef.current = state.session.sessionId
     if (contentState.status === "pdf_ready") pdfProgressControllerRef.current = controller as PdfProgressController
     else progressControllerRef.current = controller as ArticleProgressController
     registerReleaseBarrier(() => controller.cleanup())
@@ -1148,8 +1152,16 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
         <div className="flex items-center gap-1">
           {tauriRuntime && state.status === "ready" && state.session.mediaItemId === mediaItemId && <StoredSourcePicker session={state.session} editions beforeSwitch={async () => {
             const controller = progressControllerRef.current ?? pdfProgressControllerRef.current
-            if (!controller) throw new Error("阅读进度尚未就绪")
-            await controller.flushStrict()
+            const hadProgressController = progressSessionRef.current === state.session.sessionId
+            if (controller && hadProgressController) {
+              await controller.flushStrict()
+              return
+            }
+            // A settled, unreadable first load has no new locator to flush.
+            // A pending read or a previously readable session is not that case.
+            const noReadableContent = contentMatchesSession && (contentState.status === "empty"
+              || contentState.status === "retryable_error" || contentState.status === "terminal_error")
+            if (controller || hadProgressController || !noReadableContent) throw new Error("阅读进度尚未就绪")
           }} onSelect={(target, resourceId, engine) => {
             setSourceChoice({ mediaItemId: target, resourceId })
             if (target !== mediaItemId) navigate(`/${engine === "reader" ? "reader" : "article"}/${target}`)
