@@ -713,7 +713,7 @@ impl AppState {
                 download_batch.clone(),
                 remote_acquisition,
             )),
-            Arc::new(LocalOfflineResourceFiles),
+            Arc::new(LocalOfflineResourceFiles::new(repos.clone())),
             download_sink.clone(),
             Arc::new(settings.clone()),
             download_batch.clone(),
