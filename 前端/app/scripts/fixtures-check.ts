@@ -815,6 +815,7 @@ const searchableBuiltinSourceIds = new Set([
   "openalex",
   "cms10",
   // Native participants/catalog routes use the fixed video provider table.
+  "cms10_360",
   "cms10_ikun",
   "cms10_modu",
   "cms10_uku",

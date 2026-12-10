@@ -14,6 +14,7 @@ const mocks = vi.hoisted(() => ({
   mode: "mock" as HavenClientMode,
   boards: [] as TrendingBoardDto[],
   searchLocalLibrary: vi.fn(),
+  applyVideoSourcePreset: vi.fn(),
   startSourceSearch: vi.fn<typeof StartSourceSearch>(),
   cancelSourceSearch: vi.fn(),
   importSourceWork: vi.fn(),
@@ -24,6 +25,7 @@ const mocks = vi.hoisted(() => ({
 }))
 
 vi.mock("@/lib/ipc/runtime", () => ({ getHavenClientMode: () => mocks.mode }))
+vi.mock("@/features/settings/ipc/sources-gateway", () => ({ applyVideoSourcePreset: mocks.applyVideoSourcePreset }))
 vi.mock("../ipc/search-gateway", () => ({ searchLocalLibrary: mocks.searchLocalLibrary }))
 vi.mock("../ipc/source-search-gateway", () => ({
   startSourceSearch: mocks.startSourceSearch,
@@ -104,6 +106,7 @@ it("folds incidental matches, groups video sources, and imports the selected ori
 
 beforeEach(() => {
   mocks.mode = "mock"
+  mocks.applyVideoSourcePreset.mockReset().mockResolvedValue({ enabled:true })
   mocks.boards = []
   mocks.searchLocalLibrary.mockReset().mockResolvedValue(localItems)
   mocks.startSourceSearch.mockReset().mockImplementation(async (_query, onEvent) => {
@@ -145,10 +148,10 @@ describe("SearchPage result presentation and existing actions", () => {
     mocks.recordSearchHistory.mockImplementation(() => new Promise((resolve) => { finishRecord = resolve }))
     await renderPage("/search")
     await act(async () => {
-      fireEvent.change(screen.getByPlaceholderText("搜索本地媒体库"), { target: { value: "三体" } })
-      fireEvent.keyDown(screen.getByPlaceholderText("搜索本地媒体库"), { key: "Enter" })
+      fireEvent.change(screen.getByPlaceholderText("搜索媒体库和已启用的在线来源"), { target: { value: "三体" } })
+      fireEvent.keyDown(screen.getByPlaceholderText("搜索媒体库和已启用的在线来源"), { key: "Enter" })
     })
-    await act(async () => { fireEvent.change(screen.getByPlaceholderText("搜索本地媒体库"), { target: { value: "" } }) })
+    await act(async () => { fireEvent.change(screen.getByPlaceholderText("搜索媒体库和已启用的在线来源"), { target: { value: "" } }) })
     fireEvent.click(screen.getByRole("button", { name: "清空全部" }))
     expect(mocks.clearSearchHistory).not.toHaveBeenCalled()
     await act(async () => { finishRecord(["旧搜索", "三体"]) })
@@ -172,11 +175,11 @@ describe("SearchPage result presentation and existing actions", () => {
     vi.useFakeTimers()
     try {
       await renderPage("/search")
-      fireEvent.change(screen.getByPlaceholderText("搜索本地媒体库"), { target: { value: "三体" } })
+      fireEvent.change(screen.getByPlaceholderText("搜索媒体库和已启用的在线来源"), { target: { value: "三体" } })
       await act(async () => { vi.advanceTimersByTime(1000) })
       expect(mocks.startSourceSearch).not.toHaveBeenCalled()
       expect(mocks.searchLocalLibrary).not.toHaveBeenCalled()
-      await act(async () => { fireEvent.keyDown(screen.getByPlaceholderText("搜索本地媒体库"), { key: "Enter" }) })
+      await act(async () => { fireEvent.keyDown(screen.getByPlaceholderText("搜索媒体库和已启用的在线来源"), { key: "Enter" }) })
       expect(mocks.startSourceSearch).toHaveBeenCalledTimes(1)
     } finally { vi.useRealTimers() }
   })
@@ -196,7 +199,7 @@ describe("SearchPage result presentation and existing actions", () => {
     await act(async () => { fireEvent.change(screen.getByRole("combobox", { name: "搜索分类" }), { target: { value: category } }) })
     expect(mocks.startSourceSearch).not.toHaveBeenCalled()
     await act(async () => {
-      fireEvent.change(screen.getByPlaceholderText("搜索本地媒体库"), { target: { value: "三体" } })
+      fireEvent.change(screen.getByPlaceholderText("搜索媒体库和已启用的在线来源"), { target: { value: "三体" } })
       fireEvent.click(screen.getByRole("button", { name: /^搜索$/ }))
     })
     expect(mocks.searchLocalLibrary).toHaveBeenLastCalledWith("三体", category, expect.any(AbortSignal))
@@ -206,7 +209,7 @@ describe("SearchPage result presentation and existing actions", () => {
   it("clears submitted results and URL when the input is erased by keyboard", async () => {
     await renderPage()
     await act(async () => {
-      fireEvent.change(screen.getByPlaceholderText("搜索本地媒体库"), { target: { value: "" } })
+      fireEvent.change(screen.getByPlaceholderText("搜索媒体库和已启用的在线来源"), { target: { value: "" } })
     })
     expect(screen.getByRole("heading", { name: "热门排行" })).toBeTruthy()
     expect(screen.queryByRole("region", { name: "本地媒体库" })).toBeNull()
@@ -216,7 +219,7 @@ describe("SearchPage result presentation and existing actions", () => {
 
   it("accepts 200 Unicode characters and explains longer input without submitting it", async () => {
     await renderPage("/search");
-    const input = screen.getByPlaceholderText("搜索本地媒体库");
+    const input = screen.getByPlaceholderText("搜索媒体库和已启用的在线来源");
     const query = "📚".repeat(200);
     fireEvent.change(input, { target: { value: query } });
     fireEvent.keyDown(input, { key: "Enter" });
@@ -494,7 +497,7 @@ describe("SearchPage result presentation and existing actions", () => {
 
   it("dispatches a changed-keyword submit exactly once", async () => {
     await renderPage()
-    await act(async () => { fireEvent.change(screen.getByPlaceholderText("搜索本地媒体库"), { target: { value: "沙丘" } }) })
+    await act(async () => { fireEvent.change(screen.getByPlaceholderText("搜索媒体库和已启用的在线来源"), { target: { value: "沙丘" } }) })
     await act(async () => { fireEvent.click(screen.getByRole("button", { name: "搜索" })) })
     expect(mocks.startSourceSearch).toHaveBeenCalledTimes(2)
     expect(mocks.startSourceSearch.mock.calls[1][0]).toBe("沙丘")
@@ -519,7 +522,7 @@ describe("SearchPage result presentation and existing actions", () => {
     })
     await renderPage()
     await act(async () => { fireEvent.click(screen.getByRole("button", { name: "导入媒体库：三体" })) })
-    await act(async () => { fireEvent.change(screen.getByPlaceholderText("搜索本地媒体库"), { target: { value: "沙丘" } }) })
+    await act(async () => { fireEvent.change(screen.getByPlaceholderText("搜索媒体库和已启用的在线来源"), { target: { value: "沙丘" } }) })
     await act(async () => { fireEvent.click(screen.getByRole("button", { name: "搜索" })) })
     expect((screen.getByRole("button", { name: "导入媒体库：沙丘" }) as HTMLButtonElement).disabled).toBe(false)
     const currentLocation = screen.getByTestId("location").textContent
@@ -541,7 +544,7 @@ describe("SearchPage result presentation and existing actions", () => {
     })
     await renderPage()
     await act(async () => { fireEvent.click(screen.getByRole("button", { name: "导入媒体库：三体" })) })
-    await act(async () => { fireEvent.change(screen.getByPlaceholderText("搜索本地媒体库"), { target: { value: "沙丘" } }) })
+    await act(async () => { fireEvent.change(screen.getByPlaceholderText("搜索媒体库和已启用的在线来源"), { target: { value: "沙丘" } }) })
     await act(async () => { fireEvent.click(screen.getByRole("button", { name: "搜索" })) })
     await act(async () => { fireEvent.click(screen.getByRole("button", { name: "导入媒体库：沙丘" })) })
     await act(async () => { rejectOld(new Error("旧来源请求失败")) })
@@ -582,4 +585,25 @@ describe("SearchPage result presentation and existing actions", () => {
     expect(mocks.importSourceWork).toHaveBeenCalledTimes(2)
     expect(screen.getByTestId("location").textContent).toBe("/work/imported-work")
   })
+})
+
+it("distinguishes no playable video sources from an unsuccessful title search and offers explicit recovery", async () => {
+  mocks.startSourceSearch.mockImplementationOnce(async (_query, emit) => {
+    emit(event("started"))
+    emit({ ...event("warning"), data: {sourceId:null, works:[], code:"NO_VIDEO_PLAYBACK_SOURCE", message:null} })
+    emit(event("completed"))
+    return { operationId:"op-test", taskId:"task-test", alreadyRunning:false }
+  })
+  await renderPage("/search?category=video&q=片名")
+  expect(screen.getByText(/没有已启用且已配置的影视播放来源/)).toBeTruthy()
+  expect(screen.getByRole("button", {name:"启用未设置的内置影视源"})).toBeTruthy()
+  expect(screen.queryByText(/可尝试其他关键词/)).toBeNull()
+  expect(mocks.applyVideoSourcePreset).not.toHaveBeenCalled()
+  mocks.applyVideoSourcePreset.mockRejectedValueOnce(new Error("failed"))
+  await act(async () => { fireEvent.click(screen.getByRole("button", {name:"启用未设置的内置影视源"})) })
+  expect(screen.getByText(/未能启用影视源，请重试/)).toBeTruthy()
+  expect(mocks.startSourceSearch).toHaveBeenCalledTimes(1)
+  await act(async () => { fireEvent.click(screen.getByRole("button", {name:"启用未设置的内置影视源"})) })
+  expect(mocks.startSourceSearch).toHaveBeenCalledTimes(2)
+  expect(screen.queryByText(/没有已启用且已配置的影视播放来源/)).toBeNull()
 })

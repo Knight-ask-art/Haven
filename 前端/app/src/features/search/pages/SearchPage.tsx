@@ -355,8 +355,9 @@ export function SearchPage() {
             setShowSuggest(true)
           }}
           disabled={clientMode === "unavailable"}
-          placeholder={clientMode === "unavailable" ? "搜索服务未启用" : "搜索本地媒体库"}
+          placeholder={clientMode === "unavailable" ? "搜索服务未启用" : "搜索媒体库和已启用的在线来源"}
         />
+        {clientMode !== "unavailable" && <p className="mt-1 px-6 text-xs text-muted-foreground">提交后，搜索词也会发送给已启用的在线来源。</p>}
         {searchInputTooLong && <p role="alert" className="mt-2 px-6 text-sm text-destructive">搜索词过长，请缩短到 200 个字符以内。</p>}
         {historyLoadFailed && (
           <div role="alert" className="mt-2 flex items-center gap-3 px-6 text-xs text-muted-foreground">
@@ -548,8 +549,8 @@ function LocalSearchEmpty() {
   return (
     <section className="mx-auto flex min-h-[256px] w-full max-w-[1200px] flex-col items-center justify-center text-center">
       <Search className="h-8 w-8 text-muted-foreground" aria-hidden="true" />
-      <p className="mt-[16px] text-sm font-semibold text-foreground">搜索本地媒体库</p>
-      <p className="mt-[8px] text-xs text-muted-foreground">输入作品标题或原名，按 Enter 查看结果。</p>
+      <p className="mt-[16px] text-sm font-semibold text-foreground">搜索媒体库和已启用的在线来源</p>
+      <p className="mt-[8px] text-xs text-muted-foreground">提交后会将搜索词发给已启用的在线来源。</p>
     </section>
   )
 }

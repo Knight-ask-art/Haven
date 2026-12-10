@@ -24,6 +24,11 @@
   ],
   "sources": [
     {
+      "sourceId": "cms10_360", "displayName": "360 影视", "categories": ["video"], "mode": "single",
+      "kinds": ["search", "online_read", "offline_download"],
+      "notes": "独立的内置 360 来源开关，不占用用户的 CMS10 地址。搜索成功不代表所选集数能播放。"
+    },
+    {
       "sourceId": "cms10_haohua", "displayName": "豪华影视", "categories": ["video"], "mode": "single",
       "kinds": ["search", "online_read", "offline_download"],
       "notes": "内置标题搜索与 HLS 片源。已抽测详情、完整时长清单与分片；部分作品与红牛、金鹰、光速共用 CDN，不保证独立播放线路或正片内容，受来源和网络影响。"

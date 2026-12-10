@@ -753,6 +753,22 @@ async fn run_dispatch(
         });
     }
 
+    if query.category == Some(crate::wire::QueryCategory::Video)
+        && !jobs.iter().any(|job| {
+            job.descriptor
+                .kinds
+                .contains(&crate::wire::SourceKindDto::OnlineRead)
+        })
+    {
+        emitter.emit(
+            SearchSourceEventKind::Warning,
+            None,
+            Vec::new(),
+            Some("NO_VIDEO_PLAYBACK_SOURCE".into()),
+            Some("没有已启用且已配置的影视播放来源".into()),
+        );
+    }
+
     jobs.sort_by(|a, b| {
         a.priority
             .cmp(&b.priority)
@@ -1535,13 +1551,59 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn starting_search_on_an_empty_database_initializes_video_resources() {
+    async fn no_enabled_video_provider_is_not_reported_as_a_title_miss() {
+        let sink = Arc::new(CaptureSink {
+            events: Mutex::new(Vec::new()),
+        });
+        let emitter = Arc::new(TaskEmitter {
+            operation_id: "empty-video".into(),
+            sink: sink.clone(),
+            emit_lock: Mutex::new(0),
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        let terminal = run_dispatch(
+            Vec::new(),
+            DispatchQuery {
+                text: "fixture".into(),
+                category: Some(crate::wire::QueryCategory::Video),
+                limit: 2,
+            },
+            Vec::new(),
+            emitter,
+            Arc::new(Mutex::new(vec![])),
+            no_health(),
+        )
+        .await;
+        assert_eq!(terminal, None);
+        let events = sink.events.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0].data.code.as_deref(),
+            Some("NO_VIDEO_PLAYBACK_SOURCE")
+        );
+        assert!(events[0].data.source_id.is_none());
+    }
+
+    #[tokio::test]
+    async fn video_search_runs_after_explicit_builtin_opt_in() {
         let db = Arc::new(haven_infrastructure::Db::open_in_memory().unwrap());
         let repos = Arc::new(haven_infrastructure::db::repos::SqliteRepositories::new(db));
         let registry = SourceRegistryService::new(repos);
+        assert!(
+            !registry
+                .list()
+                .await
+                .unwrap()
+                .sources
+                .iter()
+                .find(|s| s.source_id == "cms10_360")
+                .unwrap()
+                .enabled
+        );
+        registry.apply_video_preset().await.unwrap();
         let calls = Arc::new(AtomicUsize::new(0));
         let participant = Arc::new(ImmediateParticipant {
-            id: "cms10".to_owned(),
+            id: "cms10_360".to_owned(),
             calls: calls.clone(),
         });
         let sink = Arc::new(CaptureSink {
@@ -1562,7 +1624,7 @@ mod tests {
         let cms10 = seeded
             .sources
             .iter()
-            .find(|source| source.source_id == "cms10")
+            .find(|source| source.source_id == "cms10_360")
             .expect("空库搜索必须包含 CMS10 来源");
         assert!(cms10.enabled);
         assert!(cms10.endpoint_configured);

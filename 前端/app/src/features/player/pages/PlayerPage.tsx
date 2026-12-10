@@ -34,7 +34,9 @@ import { useNotice } from "@/app/notice-center/notice-context"
 import { usePlayerEpisodeActions } from "../hooks/usePlayerEpisodeActions"
 import { observePlaybackHealth } from "../lib/playback-health"
 import { nativeHlsLoadPolicies } from "../lib/hls-load-policies"
-import { sourceSwitchInitialPosition, sourceSwitchNavigationState } from "../lib/source-switch-position"
+import { uniqueOfflineAlternative, comparableVideoDuration } from "../lib/episode-recovery"
+import { listStoredResources } from "@/features/session/ipc/stored-source-gateway"
+import { sourceSwitchDuration, sourceSwitchInitialPosition, sourceSwitchNavigationState } from "../lib/source-switch-position"
 import { useVideoSources } from "../hooks/useVideoSources"
 import {
   episodeBadgeLabel,
@@ -253,9 +255,17 @@ export function PlayerPage() {
   const [isFullscreen, setIsFullscreen] = useState(false)
   const [showControls, setShowControls] = useState(true)
   const [isSidePanelOpen, setIsSidePanelOpen] = useState(true)
+  const [hlsStage, setHlsStage] = useState<"native" | "manifest" | "fragment" | "decode" | "playing">("manifest")
+  const [recoveryNote, setRecoveryNote] = useState<string | null>(null)
+  const autoTriedItem = useRef<string | null>(null)
+  const switchGeneration = useRef(0)
   const [playbackError, setPlaybackError] = useState<PlaybackMediaErrorView | null>(null)
   const [isBookmarked, setIsBookmarked] = useState(false)
   const [bookmarkMarkerId, setBookmarkMarkerId] = useState<string | null>(null)
+  type BookmarkIntent = { kind: "create"; seconds: number } | { kind: "delete"; markerId: string }
+  const [bookmarkFailure, setBookmarkFailure] = useState<BookmarkIntent | "list" | null>(null)
+  const [bookmarkReload, setBookmarkReload] = useState(0)
+  const bookmarkBusy = useRef(false)
   const [isBookmarkPending, setIsBookmarkPending] = useState(false)
   const [markersLoaded, setMarkersLoaded] = useState(false)
   const [sessionMarkers, setSessionMarkers] = useState<MarkerDto[]>([])
@@ -339,8 +349,13 @@ export function PlayerPage() {
       sessionView.status !== "ready" ||
       sessionForProgress === null
     ) return
-    restoreVideoProgress(video, sessionForProgress, restoredProgressRef, initialPosition)
-  }, [initialPosition, playbackSettings.autoResume, playbackSettings.status, sessionForProgress, sessionView.status])
+    const timelineMatches = !switchedPosition || initialPosition !== switchedPosition
+      || comparableVideoDuration(sourceSwitchDuration(location.state) ?? NaN, video.duration)
+    // A matched episode is not a matched cut. Unknown/different duration uses
+    // the target’s own resume settings and never seeks to the prior version.
+    if (!timelineMatches && (playbackSettings.status === "loading" || !playbackSettings.autoResume)) return
+    restoreVideoProgress(video, sessionForProgress, restoredProgressRef, timelineMatches ? initialPosition : undefined)
+  }, [initialPosition, switchedPosition, location.state, playbackSettings.autoResume, playbackSettings.status, sessionForProgress, sessionView.status])
 
   useEffect(() => {
     restoreProgressIfAllowed()
@@ -395,6 +410,10 @@ export function PlayerPage() {
       setIsPlaying(false)
       setPlaybackError({ code: "RESOURCE_UNAVAILABLE", state: "failed", title: "片源加载超时",
         message: "连续 45 秒没有播放进展。可以重试，或在右上角切换其他片源。", retryable: true })
+    }, 45_000, () => {
+      if (videoRef.current !== video || !productionMode || activePlaybackSourceRef.current !== sessionContentUri) return
+      setHlsStage("playing")
+      reportFirstContentRendered(mediaItemId)
     })
     // buffered 轮询
     const bufferedTimer = window.setInterval(() => {
@@ -410,13 +429,15 @@ export function PlayerPage() {
       stopHealth()
       window.clearInterval(bufferedTimer)
     }
-  }, [sessionContentUri])
+  }, [sessionContentUri, productionMode, mediaItemId])
 
   // Clear media element state whenever the route or validated session changes.
   useLayoutEffect(() => {
     screenshotAbortRef.current?.abort()
     screenshotAbortRef.current = null
     screenshotBusyRef.current = false
+    switchGeneration.current += 1
+    setHlsStage("manifest")
     activePlaybackSourceRef.current = sessionContentUri
     metadataReadyRef.current = false
     restoredProgressRef.current = null
@@ -424,6 +445,8 @@ export function PlayerPage() {
     markerListRequestRef.current += 1
     setIsBookmarked(false)
     setBookmarkMarkerId(null)
+    setBookmarkFailure(null)
+    bookmarkBusy.current = false
     setIsBookmarkPending(false)
     setSessionMarkers([])
     setMarkersLoaded(false)
@@ -434,6 +457,54 @@ export function PlayerPage() {
     videoRef.current?.pause()
     videoRef.current?.load()
   }, [mediaItemId, sessionContentUri])
+
+  useEffect(() => {
+    autoTriedItem.current = null
+    setRecoveryNote(null)
+    return () => { switchGeneration.current += 1 }
+  }, [mediaItemId])
+
+  useEffect(() => {
+    if (!productionMode || !playbackError || !mediaItemId || state.status !== "ready"
+      || !state.session.streamKind || state.session.mediaItemId !== mediaItemId
+      || !state.session.resourceId || autoTriedItem.current === mediaItemId) return
+    const origin = state.session.resourceId
+    const generation = switchGeneration.current
+    let active = true
+    const current = () => active && generation === switchGeneration.current
+    void (async () => {
+      const alternative = uniqueOfflineAlternative(await listStoredResources(mediaItemId), origin)
+      if (!current() || !alternative || autoTriedItem.current === mediaItemId) return
+      autoTriedItem.current = mediaItemId
+      const controller = progressControllerRef.current
+      if (!controller) return
+      if (metadataReadyRef.current && videoRef.current) controller.timeupdate(videoRef.current.currentTime)
+      await controller.flushStrict()
+      if (!current()) return
+      setRecoveryNote("该集的在线片源失败，已尝试本集唯一的本地离线副本。")
+      setSourceChoice({ mediaItemId, resourceId: alternative })
+    })().catch(() => { if (current()) setRecoveryNote("无法安全切换，已保留当前来源。可手动选择其他片源。") })
+    return () => { active = false }
+  }, [productionMode, playbackError, mediaItemId, state])
+
+  const switchEdition = async (target: string) => {
+    const generation = ++switchGeneration.current
+    autoTriedItem.current = mediaItemId ?? null
+    const controller = progressControllerRef.current
+    try {
+      if (!controller) throw new Error("进度不可用")
+      const video = videoRef.current
+      const position = metadataReadyRef.current ? video?.currentTime : undefined
+      const oldDuration = video?.duration
+      if (position !== undefined) controller.timeupdate(position)
+      await controller.flushStrict()
+      if (generation !== switchGeneration.current) return
+      cancelPendingAutoAdvance()
+      navigate(`/player/${target}`, { state: position === undefined ? undefined : sourceSwitchNavigationState(target, position, oldDuration) })
+    } catch {
+      if (generation === switchGeneration.current) setRecoveryNote("当前进度未保存，已保留原片源。请重试切源。")
+    }
+  }
 
   useEffect(() => () => {
     screenshotAbortRef.current?.abort()
@@ -528,6 +599,16 @@ export function PlayerPage() {
           hls.on(Hls.Events.SUBTITLE_TRACKS_UPDATED, onSubtitleTracksUpdated)
           hls.on(Hls.Events.SUBTITLE_TRACKS_CLEARED, onSubtitleTracksCleared)
           hls.on(Hls.Events.SUBTITLE_TRACK_LOADED, onSubtitleTrackLoaded)
+          // Observe the selected episode's *actual* grant-bound requests. Do not
+          // issue a parallel upstream preflight or promote search sample facts.
+          hls.on(Hls.Events.LEVEL_LOADED, () => {
+            if (!destroyed && hlsRef.current === hls) setHlsStage(stage => stage === "manifest" ? "fragment" : stage)
+          })
+          hls.on(Hls.Events.FRAG_LOADED, (_e, data) => {
+            if (!destroyed && hlsRef.current === hls && data.frag.type === "main"
+              && typeof data.frag.sn === "number" && data.payload.byteLength > 0)
+              setHlsStage(stage => stage === "playing" ? stage : "decode")
+          })
           hls.loadSource(sessionContentUri)
           hls.attachMedia(video)
           // 暴露最后一次错误细节供 CDP 诊断（不落盘，仅内存）。
@@ -591,11 +672,13 @@ export function PlayerPage() {
             setIsPlaying(false)
           })
         } else {
-          // 环境原生支持 HLS 时直接回退 src。
+          // 原生 HLS 不公开分段事件，不猜测后端读取阶段。
+          setHlsStage("native")
           video.src = sessionContentUri
         }
       })
       .catch(() => {
+        if (destroyed || videoRef.current !== video) return
         setPlaybackError({
           code: "RESOURCE_OPEN_FAILED",
           state: "failed",
@@ -614,21 +697,17 @@ export function PlayerPage() {
   useEffect(() => {
     const requestId = ++markerListRequestRef.current
     if (!productionMode || !mediaItemId || sessionView.status !== "ready") return
-
-    void listMarkers(mediaItemId)
-      .then((markers) => {
-        if (markerListRequestRef.current === requestId) {
-          setSessionMarkers(markers)
-          setMarkersLoaded(true)
-        }
-      })
-      .catch(() => {
-        if (markerListRequestRef.current === requestId) {
-          setSessionMarkers([])
-          setMarkersLoaded(true)
-        }
-      })
-  }, [mediaItemId, productionMode, sessionContentUri, sessionView.status])
+    setMarkersLoaded(false)
+    void listMarkers(mediaItemId).then((markers) => {
+      if (markerListRequestRef.current !== requestId) return
+      setSessionMarkers(markers)
+      setMarkersLoaded(true)
+      setBookmarkFailure(null)
+    }, () => {
+      if (markerListRequestRef.current === requestId) setBookmarkFailure("list")
+    })
+    return () => { markerListRequestRef.current += 1; bookmarkOperationRef.current += 1 }
+  }, [bookmarkReload, mediaItemId, productionMode, sessionContentUri, sessionView.status])
 
   useEffect(() => {
     if (!productionMode || !mediaItemId || sessionView.status !== "ready" || isBookmarkPending || !markersLoaded) return
@@ -637,64 +716,35 @@ export function PlayerPage() {
     setBookmarkMarkerId(marker?.markerId ?? null)
   }, [currentTime, isBookmarkPending, markersLoaded, mediaItemId, productionMode, sessionMarkers, sessionView.status])
 
-  const toggleVideoBookmark = () => {
-    if (!mediaItemId || sessionView.status !== "ready" || isBookmarkPending || (productionMode && !markersLoaded)) return
-    if (productionMode && isBookmarked && bookmarkMarkerId === null) return
-
-    const nextIsBookmarked = !isBookmarked
-    const removingMarkerId = bookmarkMarkerId
-    setIsBookmarked(nextIsBookmarked)
-    if (!nextIsBookmarked) setBookmarkMarkerId(null)
-
-    // Browser preview owns only an ephemeral projection and must never issue Marker IPC.
-    if (!productionMode) return
-
-    markerListRequestRef.current += 1
+  const persistBookmark = async (intent: BookmarkIntent) => {
+    if (!mediaItemId || sessionView.status !== "ready" || bookmarkBusy.current || !markersLoaded) return
     const operation = ++bookmarkOperationRef.current
+    bookmarkBusy.current = true
     setIsBookmarkPending(true)
-    if (nextIsBookmarked) {
-      const positionSeconds = videoRef.current?.currentTime ?? currentTime
-      void createMarker({
-        mediaItemId,
-        locator: videoMarkerLocator(videoSecondsToMilliseconds(positionSeconds)),
-        markerType: "bookmark",
-        title: null,
-        excerpt: null,
-        note: null,
-      })
-        .then((marker) => {
-          if (bookmarkOperationRef.current !== operation) return
-          setSessionMarkers((current) => [...current.filter((item) => item.markerId !== marker.markerId), marker])
-          setBookmarkMarkerId(marker.markerId)
-        })
-        .catch(() => {
-          if (bookmarkOperationRef.current !== operation) return
-          setIsBookmarked(false)
-          setBookmarkMarkerId(null)
-        })
-        .finally(() => {
-          if (bookmarkOperationRef.current === operation) setIsBookmarkPending(false)
-        })
-      return
+    setBookmarkFailure(null)
+    try {
+      if (intent.kind === "create") {
+        const marker = await createMarker({ mediaItemId, locator: videoMarkerLocator(videoSecondsToMilliseconds(intent.seconds)),
+          markerType: "bookmark", title: null, excerpt: null, note: null })
+        if (bookmarkOperationRef.current === operation) setSessionMarkers((prev) => [...prev.filter((m) => m.markerId !== marker.markerId), marker])
+      } else {
+        await deleteMarker(intent.markerId)
+        if (bookmarkOperationRef.current === operation) setSessionMarkers((prev) => prev.filter((m) => m.markerId !== intent.markerId))
+      }
+    } catch {
+      if (bookmarkOperationRef.current === operation) setBookmarkFailure(intent)
+    } finally {
+      if (bookmarkOperationRef.current === operation) {
+        bookmarkBusy.current = false
+        setIsBookmarkPending(false)
+      }
     }
-
-    if (removingMarkerId === null) {
-      setIsBookmarked(true)
-      setIsBookmarkPending(false)
-      return
-    }
-    const removedMarker = sessionMarkers.find((marker) => marker.markerId === removingMarkerId) ?? null
-    setSessionMarkers((current) => current.filter((marker) => marker.markerId !== removingMarkerId))
-    void deleteMarker(removingMarkerId)
-      .catch(() => {
-        if (bookmarkOperationRef.current !== operation) return
-        if (removedMarker) setSessionMarkers((current) => [...current, removedMarker])
-        setIsBookmarked(true)
-        setBookmarkMarkerId(removingMarkerId)
-      })
-      .finally(() => {
-        if (bookmarkOperationRef.current === operation) setIsBookmarkPending(false)
-      })
+  }
+  const toggleVideoBookmark = () => {
+    if (!productionMode) { setIsBookmarked((previous) => !previous); return }
+    void persistBookmark(isBookmarked && bookmarkMarkerId
+      ? { kind: "delete", markerId: bookmarkMarkerId }
+      : { kind: "create", seconds: videoRef.current?.currentTime ?? currentTime })
   }
 
   useEffect(() => {
@@ -1038,15 +1088,9 @@ export function PlayerPage() {
           autoPlay
           playsInline
           onTimeUpdate={() => {
-            if (videoRef.current) {
+            if (metadataReadyRef.current && videoRef.current) {
               setCurrentTime(videoRef.current.currentTime)
               progressControllerRef.current?.timeupdate(videoRef.current.currentTime)
-            }
-          }}
-          onCanPlay={(event) => {
-            if (productionMode && sessionView.status === "ready" && sessionContentUri
-              && event.currentTarget.dataset.sessionSource === activePlaybackSourceRef.current) {
-              reportFirstContentRendered(mediaItemId)
             }
           }}
           onLoadedMetadata={(event) => {
@@ -1067,8 +1111,8 @@ export function PlayerPage() {
             setPlaybackError(null)
           }}
           onPlay={() => setIsPlaying(true)}
-          onPause={() => { setIsPlaying(false); if (videoRef.current) void progressControllerRef.current?.pause(videoRef.current.currentTime) }}
-          onSeeked={() => { if (videoRef.current) void progressControllerRef.current?.seeked(videoRef.current.currentTime) }}
+          onPause={() => { setIsPlaying(false); if (metadataReadyRef.current && videoRef.current) void progressControllerRef.current?.pause(videoRef.current.currentTime) }}
+          onSeeked={() => { if (metadataReadyRef.current && videoRef.current) void progressControllerRef.current?.seeked(videoRef.current.currentTime) }}
           onEnded={handleVideoEnded}
           onError={(event) => {
             if (sessionView.status !== "ready") return
@@ -1124,6 +1168,7 @@ export function PlayerPage() {
             <div className="max-w-sm space-y-3">
               <p className="text-base font-semibold">{playbackError.title}</p>
               <p className="text-sm text-white/60">{playbackError.message}</p>
+              {streamKind === "hls" && <p className="text-xs text-white/75">本集最近阶段：{hlsStage === "native" ? "系统播放器未报告分段状态" : hlsStage === "manifest" ? "尚未读到媒体清单" : hlsStage === "fragment" ? "清单可读，尚未读到媒体分片" : hlsStage === "decode" ? "分片可读，尚未确认播放" : "曾正常播放，后续中断"}。</p>}
               {playbackError.retryable && (
                 <button
                   type="button"
@@ -1148,13 +1193,27 @@ export function PlayerPage() {
           </div>
         )}
 
+        {streamKind === "hls" && hlsStage !== "playing" && !playbackError && <p role="status" className="pointer-events-none absolute bottom-24 rounded-lg bg-black/80 px-3 py-1 text-sm text-white">
+          {hlsStage === "native" ? "正在等待系统播放器开始播放…" : hlsStage === "manifest" ? "正在读取本集播放清单…" : hlsStage === "fragment" ? "清单已读取，正在读取媒体分片…" : "分片已读取，等待实际播放…"}
+        </p>}
+        {recoveryNote && <div role="status" className="absolute bottom-36 z-40 rounded-lg bg-black/80 px-3 py-1 text-sm text-white">{recoveryNote}</div>}
+        {bookmarkFailure && <div role="alert" className="absolute left-4 top-4 z-50 rounded-lg bg-black/90 p-3 text-sm text-white">
+          {bookmarkFailure === "list" ? "书签读取失败。" : bookmarkFailure.kind === "create" ? "书签没有保存。" : "书签没有删除。"}
+          <button className="ml-2 underline" onClick={() => {
+            if (bookmarkFailure === "list") { setBookmarkFailure(null); setBookmarkReload((v) => v + 1) }
+            else void persistBookmark(bookmarkFailure)
+          }}>重试</button>
+        </div>}
+
         {/* HUD 控制界面 Overlay */}
         {productionMode && state.status === "ready" && state.session.mediaItemId === mediaItemId && <div className="absolute left-5 top-20 z-40 text-white"><StoredSourcePicker session={state.session} beforeSwitch={async () => {
+          switchGeneration.current += 1
+          autoTriedItem.current = mediaItemId ?? null
           const controller = progressControllerRef.current
           if (!controller) throw new Error("播放进度尚未就绪")
-          controller.timeupdate(videoRef.current?.currentTime ?? currentTime)
+          if (metadataReadyRef.current && videoRef.current) controller.timeupdate(videoRef.current.currentTime)
           await controller.flushStrict()
-        }} onSelect={(target, resourceId) => setSourceChoice({ mediaItemId: target, resourceId })} /></div>}
+        }} onSelect={(target, resourceId) => { switchGeneration.current += 1; autoTriedItem.current = target; setSourceChoice({ mediaItemId: target, resourceId }) }} /></div>}
         {productionMode && (videoSources.sources.length > 1 || videoSources.error) && <div className="absolute right-5 top-5 z-40 max-w-[min(320px,70vw)] rounded-xl bg-black/80 p-3 text-sm text-white">
           {videoSources.sources.length > 0 && <label className="flex items-center gap-2">
             <span className="shrink-0">播放来源</span>
@@ -1163,8 +1222,7 @@ export function PlayerPage() {
               onChange={(event) => {
                 void videoSources.select(event.target.value).then((target) => {
                   if (!target) return
-                  cancelPendingAutoAdvance()
-                  navigate(`/player/${target}`, { state: sourceSwitchNavigationState(target, videoRef.current?.currentTime ?? currentTime) })
+                  void switchEdition(target)
                 })
               }}>
               {videoSources.sources.map((source, index) => <option key={source.editionId} value={source.editionId}>{source.subtitle ?? `${source.title} · 版本 ${index + 1}`}</option>)}
@@ -1233,8 +1291,7 @@ export function PlayerPage() {
             select: videoSources.select,
             importAlternative: videoSources.importAlternative,
             onMatched: (target) => {
-              cancelPendingAutoAdvance()
-              navigate(`/player/${target}`, { state: sourceSwitchNavigationState(target, videoRef.current?.currentTime ?? currentTime) })
+              void switchEdition(target)
             },
           } : undefined}
           onSelectEpisode={(ep) => {

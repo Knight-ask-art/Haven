@@ -2474,24 +2474,16 @@ export class MockHavenClient implements HavenClient {
   }
 
   async sourceRegistryApplyVideoPreset(): Promise<SourceRegistrySetResult> {
-    const registry = await this.sourceRegistryList();
-    const existing = registry.sources.find((source) => source.sourceId === "cms10");
-    if (existing?.endpointConfigured && this.sourceEndpoints.get("cms10") !== "mock:builtin-video-preset") {
-      throw new HavenError({ code: "REVISION_CONFLICT", userMessage: "影视源已配置其他接口，请重新加载后查看现有配置", retryable: false });
-    }
-    // Mock 只模拟配置投影，不包含生产预设 URL，也不参与网络请求。
-    this.sourceEndpoints.set("cms10", "mock:builtin-video-preset");
-    this.sourceEnabled.set("cms10", true);
-    this.sourceEnabled.set("cms10_ikun", true);
-    this.sourceEnabled.set("cms10_modu", true);
-    return { sourceId: "cms10", enabled: true };
+    const fixed = ["cms10_360", "cms10_ikun", "cms10_modu", "cms10_haohua", "cms10_hongniu", "cms10_jinying", "cms10_guangsu"];
+    for (const id of fixed) if (!this.sourceEnabled.has(id)) this.sourceEnabled.set(id, true);
+    return { sourceId: "cms10_360", enabled: this.sourceEnabled.get("cms10_360") ?? false };
   }
 
   /** `source_registry_set_endpoint`：端点只入内存 Map；响应仅布尔投影。 */
   async sourceRegistrySetEndpoint(
     request: SourceEndpointSetRequest,
   ): Promise<SourceEndpointSetResult> {
-    if (["cms10_ikun", "cms10_modu", "cms10_uku", "cms10_xinlang"].includes(request.sourceId)) {
+    if (["cms10_360", "cms10_ikun", "cms10_modu", "cms10_uku", "cms10_xinlang", "cms10_haohua", "cms10_hongniu", "cms10_jinying", "cms10_guangsu"].includes(request.sourceId)) {
       throw new HavenError({ code: "INVALID_ARGUMENT", userMessage: "该内置来源使用固定接口，可启用或停用", retryable: false });
     }
     const registry = await this.sourceRegistryList();

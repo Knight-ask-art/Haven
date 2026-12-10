@@ -4,11 +4,13 @@ export function observePlaybackHealth(
   onBuffering: (value: boolean) => void,
   onTimeout: () => void,
   budgetMs = 45_000,
+  onFirstAdvancingFrame?: () => void,
 ): () => void {
   let disposed = false
   let failed = false
   let monitoring = true // Includes initial manifest/media startup before play.
   let lastProgressAt = Date.now()
+  let firstFrameReported = false
   let lastTime = video.currentTime
   let seeking = false
   let spinner: ReturnType<typeof setTimeout> | null = null
@@ -31,6 +33,10 @@ export function observePlaybackHealth(
     if (seeking || video.seeking || video.paused) return
     if (video.currentTime > lastTime + 0.05) {
       lastProgressAt = Date.now()
+      if (!firstFrameReported && !failed && !disposed && video.readyState >= 2 && video.videoWidth > 0) {
+        firstFrameReported = true
+        onFirstAdvancingFrame?.()
+      }
       clearSpinner()
     }
     lastTime = video.currentTime

@@ -56,3 +56,18 @@ describe("playback health", () => {
     stop()
   })
 })
+
+it("does not credit canplay, a seek or undecoded audio-only time as rendered video", () => {
+  const media = video(), first = vi.fn()
+  Object.defineProperty(media, "readyState", {value:3})
+  Object.defineProperty(media, "videoWidth", {value:0, configurable:true})
+  const cleanup = observePlaybackHealth(media, vi.fn(), vi.fn(), 45000, first)
+  media.dispatchEvent(new Event("canplay"))
+  media.currentTime=1; media.dispatchEvent(new Event("timeupdate"))
+  Object.defineProperty(media, "videoWidth", {value:640})
+  media.dispatchEvent(new Event("seeking")); media.currentTime=200; media.dispatchEvent(new Event("timeupdate")); media.dispatchEvent(new Event("seeked"))
+  expect(first).not.toHaveBeenCalled()
+  media.currentTime=201; media.dispatchEvent(new Event("timeupdate"))
+  media.currentTime=202; media.dispatchEvent(new Event("timeupdate"))
+  expect(first).toHaveBeenCalledTimes(1); cleanup()
+})
