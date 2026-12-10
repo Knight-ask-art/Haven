@@ -62,7 +62,7 @@ describe("PDF navigation", () => {
     fireEvent.click(view.getByText("PDF 目录与书签"))
     await waitFor(() => expect(view.getByText("Chapter · 第 5 页")).toBeTruthy())
     fireEvent.click(view.getByText("Chapter · 第 5 页"))
-    expect(onJump).toHaveBeenCalledWith(5)
+    expect(onJump).toHaveBeenCalledWith(5, undefined, null)
     fireEvent.click(view.getByText("保存本页书签"))
     await waitFor(() => expect(view.getByRole("alert").textContent).toContain("保存失败"))
     expect(view.getByText("保存本页书签").hasAttribute("disabled")).toBe(false)

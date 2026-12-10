@@ -9,7 +9,8 @@ interface Props {
   mediaItemId?: string
   page: number
   zoom: number
-  onJump: (page: number, zoom?: number | null, point?: PdfOutlinePoint) => void
+  // The third argument identifies an outline selection, including a page-top target.
+  onJump: (page: number, zoom?: number | null, outlinePoint?: PdfOutlinePoint | null) => void
 }
 
 export function PdfNavigation({ document, mediaItemId, page, zoom, onJump }: Props) {
@@ -84,8 +85,7 @@ export function PdfNavigation({ document, mediaItemId, page, zoom, onJump }: Pro
       {outlineStatus && <p className="py-[8px] opacity-60">{outlineStatus}</p>}
       {outline.map((entry, index) => <button type="button" key={index} disabled={entry.page === null} onClick={() => {
         if (entry.page === null) return
-        if (entry.point) onJump(entry.page, undefined, entry.point)
-        else onJump(entry.page)
+        onJump(entry.page, undefined, entry.point ?? null)
       }} style={{ paddingLeft: `${entry.depth * 16 + 8}px` }} className="block w-full py-[8px] text-left hover:bg-current/5 disabled:opacity-45">{entry.title}{entry.page !== null ? ` · 第 ${entry.page} 页` : " · 无可用页码"}</button>)}
       <h2 className="mt-[16px] font-semibold">PDF 书签</h2>
       {!mediaItemId ? <p className="py-[8px] opacity-60">当前资源没有可保存书签的媒体条目</p> : !loaded ? <p className="py-[8px] opacity-60">{error ? "书签暂不可用" : "正在读取书签…"}</p> : markers.length === 0 ? <p className="py-[8px] opacity-60">尚无 PDF 书签</p> : markers.map((marker) => marker.locator.kind === "pdf" && <button type="button" key={marker.markerId} disabled={marker.locator.data.pageIndex >= document.numPages} onClick={() => { if (marker.locator.kind === "pdf") onJump(marker.locator.data.pageIndex + 1, marker.locator.data.zoom) }} className="block w-full py-[8px] text-left hover:bg-current/5 disabled:opacity-45">{marker.title ?? `第 ${marker.locator.data.pageIndex + 1} 页`}</button>)}

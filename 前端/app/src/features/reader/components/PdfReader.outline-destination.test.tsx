@@ -83,7 +83,7 @@ beforeEach(() => {
   })
   io.destroy.mockReset().mockResolvedValue(undefined)
   const getContext = function (this: HTMLCanvasElement) {
-    return { canvas: this, clearRect: vi.fn() }
+    return { canvas: this, clearRect: vi.fn(), measureText: () => ({ width: 30, fontBoundingBoxAscent: 8, fontBoundingBoxDescent: 2 }) }
   }
   vi.spyOn(HTMLCanvasElement.prototype, "getContext")
     .mockImplementation(getContext as unknown as typeof HTMLCanvasElement.prototype.getContext)
@@ -283,4 +283,114 @@ describe("internal PDF outline coordinates", () => {
     await waitFor(() => expect(fixture.onLocatorChange).toHaveBeenLastCalledWith(expect.objectContaining({ pageIndex: 0 })))
   })
 
+})
+
+
+describe("independent C25 current navigation ownership", () => {
+  it.each(["Fit page", "No complete point"])(
+    "keeps the explicitly chosen same-page %s at the top after a previously started search completes",
+    async (title) => {
+      const fixture = reader()
+      const horizontal = await showOutline(fixture)
+      fireEvent.click(getButton("Upper · 第 2 页"))
+      await waitFor(() => expect(fixture.onLocatorChange).toHaveBeenCalledTimes(2))
+      expect(fixture.scroller.scrollTop).toBe(112)
+
+      const pdf = await tasks[0].promise
+      const first = await pdf.getPage(1)
+      const content = await first.getTextContent()
+      let finishSearch!: (value: typeof content) => void
+      const read = vi.spyOn(first, "getTextContent").mockReturnValueOnce(new Promise(resolve => { finishSearch = resolve }))
+      fireEvent.click(getButton("打开全文搜索"))
+      const search = screen.getByRole("textbox", { name: "PDF 全文搜索" })
+      fireEvent.change(search, { target: { value: "anchor" } })
+      fireEvent.keyDown(search, { key: "Enter" })
+      await waitFor(() => expect(read).toHaveBeenCalledTimes(1))
+
+      const explicit = getButton(title + " · 第 2 页")
+      explicit.focus()
+      fireEvent.click(explicit, { detail: 0 })
+      expect(fixture.scroller.scrollTop).toBe(0)
+      expect(horizontal.scrollLeft).toBe(0)
+      expect(document.activeElement).toBe(explicit)
+      await act(async () => finishSearch({
+        ...content,
+        items: [{ str: "anchor", dir: "ltr", width: 10, height: 10, transform: [1, 0, 0, 1, 0, 0], fontName: "synthetic", hasEOL: false }],
+      }))
+      expect(await screen.findByText(/第 1\/1 处 · 第 1 页/)).toBeTruthy()
+      // React had a complete chance to publish any jump and its rendered locator.
+      await act(async () => {})
+      expect({
+        page: Number((screen.getByRole("spinbutton", { name: "跳转到指定页" }) as HTMLInputElement).value),
+        pageRequests: raster.mock.calls.map(([page]) => page),
+        locatorPages: fixture.onLocatorChange.mock.calls.map(([locator]) => locator.pageIndex),
+        focus: document.activeElement === explicit,
+      }).toEqual({ page: 2, pageRequests: [1, 2], locatorPages: [0, 1], focus: true })
+    },
+  )
+})
+
+
+it("a late same-page search highlight does not scroll off the latest explicitly chosen page top", async () => {
+  const fixture = reader()
+  const horizontal = await showOutline(fixture)
+  const createRange = document.createRange.bind(document)
+  vi.spyOn(document, "createRange").mockImplementation(() => {
+    const range = createRange()
+    Object.defineProperty(range, "getClientRects", { value: () => [rect(405, 687, 32, 10)] })
+    return range
+  })
+  const getContext = function (this: HTMLCanvasElement) {
+    return { canvas: this, clearRect: vi.fn(), measureText: () => ({ width: 30, fontBoundingBoxAscent: 8, fontBoundingBoxDescent: 2 }) }
+  }
+  vi.spyOn(HTMLCanvasElement.prototype, "getContext")
+    .mockImplementation(getContext as unknown as typeof HTMLCanvasElement.prototype.getContext)
+
+  const pdf = await tasks[0].promise
+  const second = await pdf.getPage(2)
+  const source = await second.getTextContent()
+  const synthetic = {
+    ...source,
+    styles: { synthetic: { fontFamily: "sans-serif", ascent: 0.8, descent: -0.2, vertical: false } },
+    items: [{ str: "anchor", dir: "ltr", width: 30, height: 10, transform: [10, 0, 0, 10, 340, 150], fontName: "synthetic", hasEOL: false }],
+  }
+  let finishSearch!: (value: typeof source) => void
+  const read = vi.spyOn(second, "getTextContent").mockResolvedValue(synthetic)
+    .mockReturnValueOnce(new Promise(resolve => { finishSearch = resolve }))
+  fireEvent.click(getButton("打开全文搜索"))
+  const search = screen.getByRole("textbox", { name: "PDF 全文搜索" })
+  fireEvent.change(search, { target: { value: "anchor" } })
+  fireEvent.keyDown(search, { key: "Enter" })
+  await waitFor(() => expect(read).toHaveBeenCalledTimes(1))
+  const fit = getButton("Fit page · 第 2 页")
+  fit.focus()
+  fireEvent.click(fit, { detail: 0 })
+  await waitFor(() => expect(fixture.onLocatorChange).toHaveBeenCalledTimes(2))
+  expect(document.querySelector(".pdf-text-layer span")?.textContent).toBe("anchor")
+  expect(fixture.scroller.scrollTop).toBe(0)
+  await act(async () => finishSearch(synthetic))
+  expect(await screen.findByText(/第 1\/1 处 · 第 2 页/)).toBeTruthy()
+  expect({
+    top: fixture.scroller.scrollTop,
+    left: horizontal.scrollLeft,
+    locators: fixture.onLocatorChange.mock.calls.map(([locator]) => locator.pageIndex),
+    focused: document.activeElement === fit,
+  }).toEqual({ top: 0, left: 0, locators: [0, 1], focused: true })
+
+  // A normal control can take focus without reactivating the suppressed result.
+  const pageInput = screen.getByRole("spinbutton", { name: "跳转到指定页" })
+  pageInput.focus()
+  fireEvent.keyDown(pageInput, { key: "Enter" })
+  await act(async () => {})
+  expect(fixture.scroller.scrollTop).toBe(0)
+  // The page field retains its existing Enter/blur contract.
+  expect(document.activeElement).not.toBe(fit)
+
+  // Explicitly submitting a new search may take ownership and scroll again.
+  search.focus()
+  fireEvent.keyDown(search, { key: "Enter" })
+  await waitFor(() => expect(fixture.scroller.scrollTop).toBe(287))
+  expect(horizontal.scrollLeft).toBe(152)
+  expect(fixture.onLocatorChange.mock.calls.map(([locator]) => locator.pageIndex)).toEqual([0, 1])
+  expect(document.activeElement).toBe(search)
 })

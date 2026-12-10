@@ -87,7 +87,7 @@ type PdfSearchUiState =
   | { status: "idle" }
   | { status: "scanning"; scanned: number }
   | { status: "error"; message: string }
-  | { status: "done"; query: string; hits: PdfSearchHit[]; flat: Array<{ pageNumber: number; occurrence: number }>; totalMatches: number; activeIndex: number }
+  | { status: "done"; query: string; hits: PdfSearchHit[]; flat: Array<{ pageNumber: number; occurrence: number }>; totalMatches: number; activeIndex: number; outlineIntent: number }
 
 const MAX_CANVAS_PIXELS = 16_000_000
 const MAX_CANVAS_SIDE = 8_192
@@ -528,7 +528,7 @@ export function PdfReader({ bytes, source, mediaItemId, restoreLocator, onLocato
     })))
     // Keep displaying the active match, but its late text layer must not
     // scroll away from a newer explicit outline selection.
-    if (rectangles[0] && !outlinePlacementRef.current) {
+    if (rectangles[0] && searchState.outlineIntent === outlineIntentRef.current) {
       const pageScroll = pageScrollRef.current
       if (pageScroll) {
         const pageScrollRect = pageScroll.getBoundingClientRect()
@@ -563,7 +563,7 @@ export function PdfReader({ bytes, source, mediaItemId, restoreLocator, onLocato
     setZoom(nextZoom)
   }
 
-  const setPage = (page: number, targetZoom?: number | null, outlinePoint?: PdfOutlinePoint) => {
+  const setPage = (page: number, targetZoom?: number | null, outlinePoint?: PdfOutlinePoint | null) => {
     const current = requestedViewRef.current
     if (!current || documentRef.current !== state.document) return
     const requestedPage = clampPdfPage(page, state.numPages)
@@ -573,7 +573,8 @@ export function PdfReader({ bytes, source, mediaItemId, restoreLocator, onLocato
     outlinePlacementRef.current = outlinePoint && view
       ? { requestId: requestRef.current, document: state.document, view, point: outlinePoint, consumed: false }
       : null
-    if (outlinePlacementRef.current) outlineIntentRef.current += 1
+    // null represents an explicit outline destination that uses page top.
+    if (outlinePoint !== undefined) outlineIntentRef.current += 1
     if (targetZoom != null) setZoom(requestedZoom)
     const stage = stageRef.current
     if (stage) {
@@ -646,7 +647,7 @@ export function PdfReader({ bytes, source, mediaItemId, restoreLocator, onLocato
       })
       if (!isCurrentSearch()) return
       const flat = flattenPdfSearchHits(hits)
-      setSearchState({ status: "done", query: normalizePdfQuery(query), hits, flat, totalMatches: flat.length, activeIndex: 0 })
+      setSearchState({ status: "done", query: normalizePdfQuery(query), hits, flat, totalMatches: flat.length, activeIndex: 0, outlineIntent })
       if (flat[0] && outlineIntentRef.current === outlineIntent) setPage(flat[0].pageNumber)
     } catch {
       if (isCurrentSearch()) {
@@ -658,7 +659,7 @@ export function PdfReader({ bytes, source, mediaItemId, restoreLocator, onLocato
   const jumpSearchHit = (delta: number) => {
     if (searchState.status !== "done" || searchState.flat.length === 0) return
     const nextIndex = (searchState.activeIndex + delta + searchState.flat.length) % searchState.flat.length
-    setSearchState({ ...searchState, activeIndex: nextIndex })
+    setSearchState({ ...searchState, activeIndex: nextIndex, outlineIntent: outlineIntentRef.current })
     setPage(searchState.flat[nextIndex].pageNumber)
   }
 
