@@ -4,7 +4,7 @@
 //! 来源删除后的迟到观测，以及「版本变化后从空窗口重新开始」。
 
 use haven_application::services::source_config_cache::InMemorySourceConfigCache;
-use haven_application::services::source_registry::SourceHealthRecorder;
+use haven_application::services::source_registry::{FIXED_360_ID, SourceHealthRecorder};
 use haven_application::wire::{
     SourceHealthDto, SourceRegistrySetRequest, SourceSetCredentialRequest,
 };
@@ -84,11 +84,14 @@ async fn a_to_b_to_a_endpoint_changes_invalidate_stale_outcomes() {
     );
 }
 
-/// 影视预设重新启用来源时同样不能恢复旧候选；端点未变则保留健康历史。
+/// 用户主动选择预设后可以单独关闭、打开固定源；预设不撤销关闭选择，开关不改写端点健康。
 #[tokio::test]
-async fn preset_reenable_revokes_old_candidates_but_keeps_endpoint_health() {
+async fn video_preset_respects_disable_and_explicit_reenable_preserves_health() {
     let (registry, _repos) = registry_with_health();
-    let source_id = "cms10";
+    let source_id = FIXED_360_ID;
+    assert!(!descriptor_of(&registry, source_id).await.enabled);
+    assert!(registry.apply_video_preset().await.unwrap().enabled);
+    assert!(descriptor_of(&registry, source_id).await.enabled);
     let before = registry.enabled_sources_snapshot().await.unwrap();
     let endpoint_revision = current_revision(&registry, source_id).await;
     registry
@@ -109,8 +112,21 @@ async fn preset_reenable_revokes_old_candidates_but_keeps_endpoint_health() {
         before.revisions.get(source_id)
     );
     assert!(!descriptor_of(&registry, source_id).await.enabled);
-    registry.apply_video_preset().await.unwrap();
+    assert!(!registry.apply_video_preset().await.unwrap().enabled);
+    let kept = registry.enabled_sources_snapshot().await.unwrap();
+    assert_eq!(kept.revisions, disabled.revisions);
+    let projected = descriptor_of(&registry, source_id).await;
+    assert!(!projected.enabled);
+    assert_eq!(projected.health, SourceHealthDto::Ok);
+    assert_eq!(projected.success_rate, Some(1.0));
 
+    registry
+        .set(SourceRegistrySetRequest {
+            source_id: source_id.into(),
+            enabled: true,
+        })
+        .await
+        .unwrap();
     let after = registry.enabled_sources_snapshot().await.unwrap();
     assert_ne!(
         before.revisions.get(source_id),
