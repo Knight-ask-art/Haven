@@ -1,0 +1,17 @@
+/* The native dialog owns the top layer; only the entry button belongs to the page layout. */
+.settings-dialog:has(.first-content-dialog) { width: min(100%, 38rem); }
+.settings-dialog:has(.first-content-dialog--sample) { width: min(100%, 58rem); }
+.first-content-dialog { display: grid; gap: .9rem; min-width: 0; font-size: .875rem; line-height: 1.55; overflow-wrap: anywhere; }
+.first-content-actions { display: flex; flex-wrap: wrap; gap: .5rem; }
+.first-content-actions button,.first-content-dialog--sample > button,.first-content-reopen,.first-content-note button {
+  display: inline-flex; align-items: center; gap: .4rem; width: fit-content; max-width: 100%; min-height: 2.5rem;
+  border: 1px solid var(--border); border-radius: .65rem; padding: .45rem .75rem; font-size: .875rem; cursor: pointer;
+}
+.first-content-actions button:disabled { cursor: wait; opacity: .55; }
+.first-content-dialog .first-content-primary { color: var(--primary-foreground); background: var(--primary); border-color: var(--primary); }
+.first-content-reopen,.first-content-note { color: var(--foreground); background: var(--background); }
+.first-content-reopen:hover,.first-content-actions button:not(.first-content-primary):hover { background: var(--accent); color: var(--accent-foreground); }
+.first-content-note { display: inline-block; padding: .5rem .7rem; border-radius: .65rem; font-size: .875rem; }
+.first-content-reopen:focus-visible,.first-content-note button:focus-visible { outline: 2px solid var(--ring); outline-offset: 3px; }
+.first-content-result { padding: .4rem .7rem; border-inline-start: 2px solid var(--primary); }
+.first-content-result span { display: block; color: var(--muted-foreground); }

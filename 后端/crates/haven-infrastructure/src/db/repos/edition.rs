@@ -63,6 +63,14 @@ const SELECT_COLUMNS: &str = "id, work_id, title, subtitle, edition_type, releas
 
 #[async_trait]
 impl EditionRepository for SqliteEditionRepository {
+    async fn source_reference(&self, id: EditionId) -> Result<Option<(String, String)>, AppError> {
+        use rusqlite::OptionalExtension;
+        let conn = self.db.lock();
+        conn.query_row(
+            "SELECT provider, external_id FROM video_source_import_provenance WHERE edition_id = ?1",
+            [id.to_string()], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional().map_err(map_db_error("读取版本来源身份失败"))
+    }
     async fn get(&self, id: EditionId) -> Result<Option<Edition>, AppError> {
         let conn = self.db.lock();
         let mut stmt = conn

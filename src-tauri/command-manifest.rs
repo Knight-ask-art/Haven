@@ -85,6 +85,7 @@ define_commands!(
         commands::app_info::open_cache_directory
     ),
     ("library_list", "allow-library-list", commands::library::library_list),
+    ("library_remove", "allow-library-remove", commands::library::library_remove),
     ("progress_save", "allow-progress-save", commands::progress::progress_save),
     (
         "progress_mark_completed",
@@ -93,6 +94,7 @@ define_commands!(
     ),
     ("favorite_set", "allow-favorite-set", commands::favorite::favorite_set),
     ("home_get", "allow-home-get", commands::home::home_get),
+    ("home_continue", "allow-home-continue", commands::home::home_continue),
     (
         "storage_location_list",
         "allow-storage-location-list",
@@ -177,6 +179,31 @@ define_commands!(
         "agent_trace_get",
         "allow-agent-trace-get",
         commands::agent::agent_trace_get
+    ),
+    (
+        "ai_conversation_list",
+        "allow-ai-conversation-list",
+        commands::ai_conversation::ai_conversation_list
+    ),
+    (
+        "ai_conversation_get",
+        "allow-ai-conversation-get",
+        commands::ai_conversation::ai_conversation_get
+    ),
+    (
+        "ai_conversation_save",
+        "allow-ai-conversation-save",
+        commands::ai_conversation::ai_conversation_save
+    ),
+    (
+        "ai_conversation_delete",
+        "allow-ai-conversation-delete",
+        commands::ai_conversation::ai_conversation_delete
+    ),
+    (
+        "ai_conversation_clear",
+        "allow-ai-conversation-clear",
+        commands::ai_conversation::ai_conversation_clear
     ),
     ("settings_get", "allow-settings-get", commands::settings::settings_get),
     (
@@ -346,6 +373,7 @@ define_commands!(
         "allow-history-clear",
         commands::history::history_clear
     ),
+    ("history_delete", "allow-history-delete", commands::history::history_delete),
     (
         "search_history_list",
         "allow-search-history-list",
@@ -475,8 +503,18 @@ define_commands!(
         "allow-source-registry-set-endpoint",
         commands::source_runtime::source_registry_set_endpoint
     ),
+    (
+        "source_registry_apply_video_preset",
+        "allow-source-registry-apply-video-preset",
+        commands::source_registry::source_registry_apply_video_preset
+    ),
     // V2-H 收尾批次（自定义 OPDS 书源；契约 §36.2 演进）。
     ("source_add", "allow-source-add", commands::source_custom::source_add),
+    ("source_m3u_import", "allow-source-m3u-import", commands::source_m3u::source_m3u_import),
+    ("source_rule_import", "allow-source-rule-import", commands::source_rule::source_rule_import),
+    ("source_rule_chapter_probe", "allow-source-rule-chapter-probe", commands::source_rule::source_rule_chapter_probe),
+    ("source_validate", "allow-source-validate", commands::source_validation::source_validate),
+    ("source_validation_cancel", "allow-source-validation-cancel", commands::source_validation::source_validation_cancel),
     (
         "source_update",
         "allow-source-update",
@@ -491,6 +529,11 @@ define_commands!(
         "source_set_credential",
         "allow-source-set-credential",
         commands::source_custom::source_set_credential
+    ),
+    (
+        "source_candidate_assess",
+        "allow-source-candidate-assess",
+        commands::source_assessment::source_candidate_assess
     ),
     (
         "source_work_import",
@@ -693,6 +736,8 @@ define_commands!(
     ),
     // 只读云盘：内部 UUID / 租约句柄；不暴露 Provider ID、凭据或远端删除。
     ("cloud_storage_list", "allow-cloud-storage-list", commands::cloud_storage::cloud_storage_list),
+    ("cloud_oauth_client_state", "allow-cloud-oauth-client-state", commands::cloud_oauth_client::cloud_oauth_client_state),
+    ("cloud_oauth_client_import", "allow-cloud-oauth-client-import", commands::cloud_oauth_client::cloud_oauth_client_import),
     ("cloud_account_connect_begin", "allow-cloud-account-connect-begin", commands::cloud_storage::cloud_account_connect_begin),
     ("cloud_account_connect_poll", "allow-cloud-account-connect-poll", commands::cloud_storage::cloud_account_connect_poll),
     ("cloud_account_connect_complete", "allow-cloud-account-connect-complete", commands::cloud_storage::cloud_account_connect_complete),

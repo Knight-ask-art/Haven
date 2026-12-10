@@ -14,6 +14,10 @@
   </p>
 
   <p>
+    <strong><a href="https://github.com/Knight-ask-art/Haven/releases/latest">Download for Windows</a></strong>
+  </p>
+
+  <p>
     <img src="https://img.shields.io/badge/Tauri-2-24C8DB?logo=tauri&logoColor=white" alt="Tauri 2" />
     <img src="https://img.shields.io/badge/React-19-61DAFB?logo=react&logoColor=111827" alt="React 19" />
     <img src="https://img.shields.io/badge/Rust-1.94.1-000000?logo=rust&logoColor=white" alt="Rust 1.94.1" />
@@ -21,6 +25,14 @@
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-2ea44f" alt="MIT License" /></a>
   </p>
 </div>
+
+## Download for Windows
+
+**[Download the desktop app from GitHub Releases](https://github.com/Knight-ask-art/Haven/releases/latest)**. Under **Assets**, choose a Windows installer (`.exe` or `.msi`), not a **Source code** archive. You do not need Node.js or Rust to run the desktop app.
+
+On first launch with an empty library, Haven opens a first-run dialog. Add a local folder containing a PDF, then open a document when scanning finishes. You can dismiss the dialog and reopen it from Home or the empty Library. There is no account, sign-in, AI setup, or cloud-drive connection required. If your release does not yet show the first-run dialog, add and scan the folder from **Settings → Storage**, then open it in **Library**.
+
+To preview the interface or build from source, see [Developer preview and builds](#developer-preview-and-builds).
 
 ## Overview
 
@@ -123,19 +135,21 @@ or bounded uploads instead of ordinary JSON IPC.
 used by the Browser Mock client. These are contract samples, not desktop
 acceptance screenshots, diagnostic logs, or real user data.
 
-## Quick start (Windows)
+## Developer preview and builds
 
-Install Node.js 22, Rust 1.94.1 from [rust-toolchain.toml](rust-toolchain.toml),
-and the Windows build tools required by Tauri 2:
+### Browser UI preview (Mock)
+
+Install Node.js 22. The development server uses demo data. It does not read local folders and cannot verify real scans, SQLite, or resume after restart.
 
 ```powershell
 cd 前端/app
-npm install
+npm ci
 npm run dev
 ```
 
-To build an independent custom-protocol desktop executable without a
-`localhost:1420` development server:
+### Standalone Windows desktop build
+
+Also install Rust 1.94.1 from [rust-toolchain.toml](rust-toolchain.toml) and the Windows build tools required by Tauri 2. Build a standalone custom-protocol desktop executable without a `localhost:1420` server:
 
 ```powershell
 cd 前端/app
@@ -148,6 +162,8 @@ cargo build --locked --features custom-protocol
 The root `build.ps1` script performs the dependency installation, frontend
 build, and Tauri build in one command. Use `-SkipInstall` when dependencies are
 already present.
+
+Before release, use the [Windows first-run checklist](docs/operations/windows-first-run.md) to verify the installer, a real PDF scan, and resume after restarting. Browser preview does not cover these checks.
 
 ## Development checks
 

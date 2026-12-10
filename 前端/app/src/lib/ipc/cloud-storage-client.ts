@@ -15,6 +15,7 @@
 import { HavenError, toHavenError } from "./errors.js"
 
 import type {
+  CloudOAuthClientStateDto as CloudOAuthClientStateWire,
   CloudConnectStatusDto as CloudConnectStatusWire,
   CloudAccountDto as CloudAccountWire,
   CloudConnectAttemptDto as CloudConnectAttemptWire,
@@ -30,6 +31,7 @@ import type {
   CloudImportPdfRequest as CloudImportPdfRequestWire,
 } from "./generated/wire"
 export type {
+  CloudOAuthClientStateDto as CloudOAuthClientStateWire,
   CloudConnectStatusDto as CloudConnectStatusWire,
   CloudAccountDto as CloudAccountWire,
   CloudConnectAttemptDto as CloudConnectAttemptWire,
@@ -77,6 +79,17 @@ function isClosedRecord(value: unknown, fields: readonly string[]): value is Rec
 
 function isCanonicalUuid(value: unknown): value is string {
   return typeof value === "string" && CANONICAL_UUID_PATTERN.test(value)
+}
+
+export function guardCloudOAuthClientState(value: unknown): value is CloudOAuthClientStateWire {
+  if (!isClosedRecord(value, ["configured", "source", "clientId", "changeAllowed", "blockedReason", "errorCode"])) return false
+  return typeof value.configured === "boolean"
+    && (value.source === "none" || value.source === "build" || value.source === "imported")
+    && (value.clientId === null || (typeof value.clientId === "string" && value.clientId.length <= 512 && /^[A-Za-z0-9._-]+\.apps\.googleusercontent\.com$/.test(value.clientId)))
+    && typeof value.changeAllowed === "boolean"
+    && (value.blockedReason === null || value.blockedReason === "connectedAccounts" || value.blockedReason === "authorizationInProgress")
+    && (value.errorCode === null || (typeof value.errorCode === "string" && /^[A-Z][A-Z0-9_]{0,79}$/.test(value.errorCode)))
+    && (!value.configured || (value.source !== "none" && value.clientId !== null && value.errorCode === null))
 }
 
 function isNullableCanonicalUuid(value: unknown): value is string | null {
@@ -223,6 +236,8 @@ export function guardCloudLocationId(value: unknown): value is string {
  * 由 `HavenClient` 继承（Tauri 环境走真实 invoke，Mock 环境显式失败）。
  */
 export interface CloudStorageClient {
+  cloudOAuthClientState(): Promise<CloudOAuthClientStateWire>
+  cloudOAuthClientImport(): Promise<CloudOAuthClientStateWire>
   /** 本机授权可用性 + 全部账户（含断开墓碑）。 */
   cloudStorageList(): Promise<CloudStorageListWire>
   cloudAccountConnectBegin(request: CloudConnectBeginRequestWire): Promise<CloudConnectAttemptWire>
@@ -282,6 +297,8 @@ async function readCloudResponse<T>(
  */
 export function createCloudStorageIpc(transport: CloudStorageTransport): CloudStorageClient {
   return {
+    cloudOAuthClientState: () => readCloudResponse(transport, "cloud_oauth_client_state", undefined, guardCloudOAuthClientState),
+    cloudOAuthClientImport: () => readCloudResponse(transport, "cloud_oauth_client_import", undefined, guardCloudOAuthClientState),
     cloudStorageList: () =>
       readCloudResponse(transport, "cloud_storage_list", undefined, guardCloudStorageList),
 

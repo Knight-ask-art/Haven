@@ -78,6 +78,11 @@ pub(crate) struct OAuthAttemptRegistry {
 }
 
 impl OAuthAttemptRegistry {
+    pub(crate) fn has_live(&self) -> bool {
+        let mut inner = self.lock();
+        expire_due(&mut inner, UtcMillis::now());
+        inner.attempts.values().any(|entry| entry.state.is_live())
+    }
     pub(crate) fn new() -> Self {
         Self {
             inner: Mutex::new(RegistryInner::default()),

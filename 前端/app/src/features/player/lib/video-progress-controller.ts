@@ -20,6 +20,7 @@ export interface VideoProgressController {
   seeked(positionSeconds: number): Promise<void>
   ended(positionSeconds: number): Promise<void>
   flush(): Promise<void>
+  flushStrict(): Promise<void>
   cleanup(): Promise<void>
 }
 
@@ -45,6 +46,7 @@ export function createVideoProgressController(options: VideoProgressControllerOp
   let timer: ReturnType<typeof setTimeout> | undefined
   let drainPromise: Promise<boolean> | undefined
   let stopped = false
+  let lastFailure: unknown
   let closed = false
   let conflictNotified = false
 
@@ -81,7 +83,9 @@ export function createVideoProgressController(options: VideoProgressControllerOp
         try {
           const result = await save(request)
           revision = result.revision
+          lastFailure = undefined
         } catch (error: unknown) {
+          lastFailure = error
           // Ordinary failures retain the latest position for a later flush but
           // must not spin a tight retry loop; conflicts stop saving entirely.
           if (!conflict(error) && !stopped && !closed) latest = latest ?? position
@@ -113,6 +117,10 @@ export function createVideoProgressController(options: VideoProgressControllerOp
     seeked: (position) => { update(position); return flush() },
     ended: (position) => { completed = true; update(position, "completed"); latestCompletion = "completed"; return flush() },
     flush,
+    flushStrict: async () => {
+      await flush()
+      if (stopped || lastFailure !== undefined) throw lastFailure ?? new Error("进度保存已停止")
+    },
     cleanup: async () => {
       try {
         await flush()

@@ -64,21 +64,13 @@ describe("AIWorkbenchPreviewPage", () => {
     expect(workbench.querySelector('nav[aria-label="全局浮动导航栏"]')).toBeNull()
   })
 
-  it("shows fixed preview records without presenting them as real executions", () => {
+  it("starts with no fabricated execution records", () => {
     renderPreview()
-
     fireEvent.click(screen.getByRole("button", { name: "执行记录" }))
-
     const recordsPage = screen.getByRole("region", { name: "执行记录" })
-    expect(screen.getByRole("heading", { name: "执行记录" })).toBeTruthy()
-    expect(within(recordsPage).getByRole("heading", { name: "长篇阅读字号调整" })).toBeTruthy()
-    expect(within(recordsPage).getByText(
-      "设计预览：以下为固定示例，不代表真实工具调用，也不会修改或保存设置。",
-    )).toBeTruthy()
-    expect(within(recordsPage).getByRole("button", { name: "查看示例记录：调整长篇阅读字号" })).toBeTruthy()
-    expect(within(recordsPage).getByRole("button", { name: "查看示例记录：查找适合长文的字体" })).toBeTruthy()
-    expect(within(recordsPage).queryByRole("heading", { name: "暂无执行记录" })).toBeNull()
-    expect(screen.queryByRole("textbox", { name: "描述你想调整的设置" })).toBeNull()
+    expect(within(recordsPage).getByRole("heading", { name: "暂无执行记录" })).toBeTruthy()
+    expect(within(recordsPage).getByText("0 条记录")).toBeTruthy()
+    expect(within(recordsPage).queryByRole("button", { name: /查看示例记录/ })).toBeNull()
   })
 
   it("opens the AI workbench settings preview and returns to the same conversation", () => {
@@ -225,54 +217,22 @@ describe("AIWorkbenchPreviewPage", () => {
     expect(screen.getByText("当前上下文：")).toBeTruthy()
   })
 
-  it("opens a successful record, returns to the list, and preserves the conversation", () => {
+  it("keeps new and historical sessions empty after local preview feedback, including an in-flight switch", async () => {
+    vi.useFakeTimers()
     renderPreview()
-
+    fireEvent.change(screen.getByRole("textbox", { name: "描述你想调整的设置" }), { target: { value: "仅本地预览" } })
+    fireEvent.click(screen.getByRole("button", { name: "发送预览消息" }))
+    fireEvent.click(screen.getByRole("button", { name: "新建对话" }))
+    await act(async () => { await vi.advanceTimersByTimeAsync(650) })
     fireEvent.click(screen.getByRole("button", { name: "执行记录" }))
-    fireEvent.click(screen.getByRole("button", { name: "查看示例记录：调整长篇阅读字号" }))
-
-    const detail = screen.getByRole("region", { name: "执行记录详情" })
-    expect(within(detail).getByRole("heading", { name: "调整长篇阅读字号" })).toBeTruthy()
-    expect(detail.querySelector(".ai-workbench-preview__execution-status")?.getAttribute("data-state"))
-      .toBe("completed")
-    expect(within(detail).getByText("示例时间 · 10:42")).toBeTruthy()
-    expect(within(detail).getByText("示意耗时 2.4 秒")).toBeTruthy()
-    expect(within(detail).getByText("读取阅读偏好")).toBeTruthy()
-    expect(within(detail).getByText("整理调整建议")).toBeTruthy()
-    expect(within(detail).getByText(
-      "建议正文使用 20 px 字号、1.8 倍行距；当前没有应用任何改动。",
-    )).toBeTruthy()
-    expect(within(detail).getByText(/固定预览样例/)).toBeTruthy()
-
-    fireEvent.click(within(detail).getByRole("button", { name: "返回执行记录列表" }))
-    expect(screen.getByRole("button", { name: "查看示例记录：调整长篇阅读字号" })).toBeTruthy()
-
+    expect(screen.getByRole("heading", { name: "暂无执行记录" })).toBeTruthy()
     fireEvent.click(screen.getByRole("button", { name: "返回对话" }))
-
-    expect(screen.getByRole("log", { name: "对话内容" })).toBeTruthy()
-    expect(screen.getByRole("heading", { name: "长篇阅读字号调整" })).toBeTruthy()
-    expect(screen.getByRole("textbox", { name: "描述你想调整的设置" })).toBeTruthy()
-  })
-
-  it("shows a failed example with an explicit error and no settings changes", () => {
-    renderPreview()
-
+    fireEvent.click(within(openHistory()).getByRole("button", { name: /长篇阅读字号调整/ }))
     fireEvent.click(screen.getByRole("button", { name: "执行记录" }))
-    fireEvent.click(screen.getByRole("button", { name: "查看示例记录：查找适合长文的字体" }))
-
-    const detail = screen.getByRole("region", { name: "执行记录详情" })
-    expect(within(detail).getByRole("heading", { name: "查找适合长文的字体" })).toBeTruthy()
-    expect(within(detail).getByRole("heading", { name: "执行未完成" })).toBeTruthy()
-    expect(within(detail).getByText("示例时间 · 10:38")).toBeTruthy()
-    expect(within(detail).getByText("示意耗时 0.8 秒")).toBeTruthy()
-    expect(within(detail).getByText(
-      "示例错误：字体建议无法生成；没有更改任何阅读设置。",
-    )).toBeTruthy()
-    expect(within(detail).getByRole("button", { name: "返回执行记录列表" })).toBeTruthy()
-
-    fireEvent.click(within(detail).getByRole("button", { name: "回到对话" }))
-    expect(screen.getByRole("log", { name: "对话内容" })).toBeTruthy()
-    expect(screen.getByRole("heading", { name: "长篇阅读字号调整" })).toBeTruthy()
+    expect(screen.getByRole("heading", { name: "暂无执行记录" })).toBeTruthy()
+    fireEvent.click(screen.getByRole("button", { name: "返回对话" }))
+    expect(screen.getByRole("log").textContent).toContain("仅本地预览")
+    expect(screen.getByRole("log").textContent).toContain("这条消息已在当前页面本地展示")
   })
 
   it("keeps the AI workbench navigation visible without a collapse control", () => {

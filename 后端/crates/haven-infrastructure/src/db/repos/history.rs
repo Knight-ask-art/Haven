@@ -131,15 +131,19 @@ impl HistoryRepository for SqliteHistoryRepository {
     }
 
     async fn recent(&self, limit: u32) -> Result<Vec<HistoryEntry>, AppError> {
+        self.recent_page(limit, 0).await
+    }
+
+    async fn recent_page(&self, limit: u32, offset: u32) -> Result<Vec<HistoryEntry>, AppError> {
         let conn = self.db.lock();
         let mut stmt = conn
             .prepare(&format!(
                 "SELECT {SELECT_COLUMNS} FROM history_entries
-                 ORDER BY last_active_at DESC LIMIT ?1"
+                 ORDER BY last_active_at DESC, id DESC LIMIT ?1 OFFSET ?2"
             ))
             .map_err(map_db_error("查询最近历史失败"))?;
         let rows = stmt
-            .query_map(rusqlite::params![limit], row_to_history_entry)
+            .query_map(rusqlite::params![limit, offset], row_to_history_entry)
             .map_err(map_db_error("查询最近历史失败"))?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .map_err(map_db_error("查询最近历史失败"))
@@ -216,6 +220,37 @@ mod tests {
             last_active_at: haven_common::UtcMillis(1_000),
             completed_at: None,
         }
+    }
+
+    #[tokio::test]
+    async fn history_pages_and_single_delete_do_not_clear_personal_state() {
+        let db = Arc::new(Db::open_in_memory().unwrap());
+        let repo = SqliteHistoryRepository::new(db.clone());
+        let (w, e, m) = seed_chain(&db);
+        let first = sample_entry(w, e, m);
+        repo.save(&first).await.unwrap();
+        db.lock()
+            .execute(
+                "INSERT INTO favorites(work_id, created_at) VALUES (?1,1)",
+                [w.to_string()],
+            )
+            .unwrap();
+        for counter in 0..200 {
+            let (w, e, m) = seed_chain(&db);
+            let mut other = sample_entry(w, e, m);
+            other.last_active_at = haven_common::UtcMillis(2_000 + counter);
+            repo.save(&other).await.unwrap();
+        }
+        let older = repo.recent_page(200, 200).await.unwrap();
+        assert_eq!(older[0].id, first.id);
+        assert!(repo.delete(first.id).await.unwrap());
+        assert_eq!(repo.recent_page(200, 0).await.unwrap().len(), 200);
+        assert_eq!(
+            db.lock()
+                .query_row("SELECT COUNT(*) FROM favorites", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
     }
 
     #[tokio::test]

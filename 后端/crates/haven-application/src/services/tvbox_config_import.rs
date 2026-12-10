@@ -1,30 +1,19 @@
-//! TVBox / FongMi 配置的**保存/导入**用例（Film/TV Provider 基础切片第二步）。
+//! TVBox / FongMi 配置保存与显式刷新用例。
 //!
-//! 它把三件已经存在的事情按固定顺序接起来：
-//! 1. **[`TvboxConfigImportPort`]**：仓库既有的受控 HTTP 获取 + 解析器校验。端口返回
-//!    原始字节与安全摘要；URL 策略、逐跳 DNS 固定、重定向上限、大小上限与解析规则
-//!    全部在端口实现里，本模块不复制第二份。
-//! 2. **[`SourceRegistryService`]**：来源身份与启用状态。`sourceId` 由注册表生成，
-//!    本模块不自己拼 ID、不写 settings；注册后的来源**默认停用**（fail closed）。
-//! 3. **[`SourceConfigCache`]**：把「最后一次成功获取的原始配置」写进 Rust/SQLite。
-//!    缓存只认 `sourceId`，不参与身份判定，也不进共享 settings JSON。
+//! 受控 import port 先完成获取、解析和有界协议识别，再把 typed 站点事实交给 Registry。
+//! Registry 在同一 SourcesPayload 事务中发布父容器、子来源身份和已识别配置；父容器保持
+//! 停用，新子来源默认停用。刷新以父来源版本作 CAS；识别超时或预算不足时保留原组。
 //!
-//! 顺序是有意的：
-//! - 取回与解析**先于任何写入**。失败时不会注册来源，也不会覆盖已有的 last-known-good。
-//! - 注册先于缓存。缓存写入失败时回滚刚完成的注册，而不是留下一个「已登记但没有配置」
-//!   的来源——那种状态会让用户重试时撞上「该端点已存在」，永久卡住。
-//! - 注册与缓存写入在注册表**同一份**外部 I/O 租约内完成（取回之后取得、函数返回前一直
-//!   持有）。于是一次合规的来源移除无法插进「已注册、原始配置还没落缓存」之间，留下一个
-//!   既没有身份指向、也不在任何清理队列里的原始配置孤儿。
+//! 原始配置缓存仅作诊断，不是运行配置事实源。compiled 组发布成功后，缓存写失败通过
+//! `cache_saved=false` 如实报告，不撤销可用组，也不发起第二次 settings 补偿写入。
+//! 发布和缓存写入共享既有外部 I/O 租约，防止删除穿插后留下迟到的原文缓存。
 //!
-//! 边界（本切片不越界）：
-//! - 没有刷新、ETag、定时重取，也没有任何自动重新获取路径。
-//! - 返回给 IPC 的只有 [`crate::wire::TvboxConfigPreviewDto`] 形态摘要与稳定 `sourceId`；
-//!   配置地址、原始 JSON、站点端点、header 值、`ext` 内容与凭据都不在线上类型里。
-//! - 不解释数字 `type`，不下载/加载/执行配置声明的 JS / JAR / Python，也不调用任何
-//!   外部解析服务；这些结论仍然只由解析层给出。
+//! IPC 只返回安全摘要、稳定身份、逐行状态和缓存保存结果；不返回地址、原文、请求选项
+//! 或凭据。不执行 JS/JAR/Python，不按数字 type 或 URL 外形推断 CMS 协议；没有自动刷新。
 
 use std::sync::Arc;
+
+pub mod compiled;
 
 use async_trait::async_trait;
 
@@ -46,11 +35,16 @@ pub const MAX_TVBOX_DISPLAY_NAME_CHARS: usize = 100;
 pub struct TvboxConfigFetch {
     body: Vec<u8>,
     facts: TvboxConfigPreviewFacts,
+    identified_sites: Option<compiled::TvboxIdentifiedSites>,
 }
 
 impl TvboxConfigFetch {
     pub fn new(body: Vec<u8>, facts: TvboxConfigPreviewFacts) -> Self {
-        Self { body, facts }
+        Self {
+            body,
+            facts,
+            identified_sites: None,
+        }
     }
 
     /// 原始配置字节。仅后端使用；不得写入日志、错误或 IPC。
@@ -60,6 +54,15 @@ impl TvboxConfigFetch {
 
     pub fn facts(&self) -> &TvboxConfigPreviewFacts {
         &self.facts
+    }
+
+    pub fn with_identified_sites(mut self, sites: compiled::TvboxIdentifiedSites) -> Self {
+        self.identified_sites = Some(sites);
+        self
+    }
+
+    pub fn identified_sites(&self) -> Option<&compiled::TvboxIdentifiedSites> {
+        self.identified_sites.as_ref()
     }
 }
 
@@ -94,8 +97,7 @@ impl TvboxConfigSaveService {
         }
     }
 
-    /// 校验 → 取回并解析 → **[取得注册表同一份外部 I/O 租约]** → 注册来源（默认停用）→
-    /// 写入 last-known-good 原文。
+    /// 校验 → 取回并识别 → 取得既有外部 I/O 租约 → 原子发布组 → 尝试保存诊断原文。
     ///
     /// 租约在**取回之后、注册之前**取得，并一直持有到本函数返回（成功或失败）：注册与缓存
     /// 写入必须落在同一个独占区间里，否则一次合规的 `remove_custom_source` 可以在「来源已
@@ -103,54 +105,134 @@ impl TvboxConfigSaveService {
     /// `put` 之后才把原始配置写进去，留下一个没有任何身份指向、也不在任何清理队列里的孤儿。
     /// 远端取回**不**持租约：租约仲裁的是外部凭据 I/O 的写者，不该被一次网络获取长时间占住。
     ///
-    /// 回滚走 [`SourceRegistryService::discard_fresh_registration`]：刚登记的来源没有
-    /// 任何凭据（`credential_ref` 为 `None`），因此这条路径不接触系统凭据库，也不会
-    /// 改变 ADR-001 的删除顺序——真正带凭据的来源只走 `remove_custom_source`。
+    /// compiled 发布是成功边界：诊断缓存失败只影响结果中的 `cache_saved`，不回滚组。
+    /// 刷新在 Registry 事务内再次检查 expected revision，不能覆盖并发发布的较新配置。
     pub async fn save(
         &self,
         request: &TvboxConfigSaveRequest,
     ) -> Result<TvboxConfigSaveResult, AppError> {
         let name = validate_display_name(&request.display_name)?;
-        let url = validate_config_url(&request.url)?;
-
-        // 1. 取回 + 解析。任何失败都在写入之前返回，也不占租约。
-        let fetched = self.importer.fetch_config(url).await?;
-
-        // 2. 借注册表**同一份**外部 I/O 租约：注册 + 缓存写入在同一个独占区间里完成，
-        //    一次合规的移除因此只能拿到 `SOURCE_CREDENTIAL_BUSY`，插不进这两步之间。
-        //    守卫是命名绑定（不是 `let _`），随本函数栈帧存活到所有返回路径之后。
-        let _save_lease = self.registry.acquire_credential_lease().await?;
-
-        // 3. 注册来源。身份、前缀与 enabled 语义由注册表唯一决定（默认停用）。
-        let added = self.registry.add_tvbox_source(name, url).await?;
-
-        // 4. 落 last-known-good。失败则回滚注册，避免留下无法重试的半成品来源。
-        if let Err(error) = self
-            .cache
-            .put(&added.source_id, fetched.body(), UtcMillis::now())
-            .await
-        {
-            if let Err(rollback_error) = self
+        let replacement = match (&request.source_id, &request.expected_revision) {
+            (None, None) => None,
+            (Some(id), Some(revision))
+                if !id.is_empty()
+                    && !revision.is_empty()
+                    && id.len() <= 64
+                    && revision.len() <= 128 =>
+            {
+                Some((id.as_str(), revision.as_str()))
+            }
+            _ => return Err(invalid_argument("刷新配置需要来源身份与当前版本")),
+        };
+        let url = if let Some((id, revision)) = replacement {
+            if !request.url.trim().is_empty() {
+                return Err(invalid_argument("刷新使用已保存的配置地址，请勿传入新地址"));
+            }
+            let snapshot = self
                 .registry
-                .discard_fresh_registration(&added.source_id)
-                .await
+                .runtime_configuration_snapshot(id)
+                .await?
+                .ok_or_else(|| invalid_argument("TVBox 配置不存在"))?;
+            if snapshot.kind() != crate::services::source_registry::CustomSourceKind::Tvbox
+                || snapshot.revision() != Some(revision)
             {
                 return Err(AppError::new(
-                    "DATABASE_ERROR",
-                    ErrorKind::Database,
-                    "配置缓存写入失败，且来源登记未能自动撤销；请检查来源列表后再重试",
+                    "SOURCE_CONFIG_STALE",
+                    ErrorKind::Conflict,
+                    "配置已改变，请重新加载后刷新",
                     true,
-                )
-                .with_source(rollback_error));
+                ));
             }
-            return Err(error);
+            match snapshot.configuration() {
+                crate::services::source_registry::RuntimeSourceConfiguration::Endpoint(url) => {
+                    url.clone()
+                }
+                _ => return Err(invalid_argument("TVBox 配置类型无效")),
+            }
+        } else {
+            validate_config_url(&request.url)?.to_owned()
+        };
+        let fetched = self.importer.fetch_config(&url).await?;
+        let empty = compiled::TvboxIdentifiedSites::default();
+        let identified = fetched.identified_sites().unwrap_or(&empty);
+        if replacement.is_some()
+            && identified.rejected.iter().any(|site| {
+                matches!(
+                    site.reason,
+                    compiled::TvboxSiteRejection::ProtocolUnavailable
+                        | compiled::TvboxSiteRejection::BudgetExhausted
+                )
+            })
+        {
+            let message = if identified
+                .rejected
+                .iter()
+                .any(|site| site.reason == compiled::TvboxSiteRejection::BudgetExhausted)
+            {
+                "识别达到数量或时间上限，已保留现有子来源；超过 32 个 HTTP 站点请精简或拆分配置，超时可稍后重试"
+            } else {
+                "部分站点识别尚未完成，已保留现有子来源；请稍后重试"
+            };
+            return Err(AppError::new(
+                "SOURCE_UNAVAILABLE",
+                ErrorKind::Network,
+                message,
+                true,
+            ));
         }
-
+        let _save_lease = self.registry.acquire_credential_lease().await?;
+        let published = self
+            .registry
+            .publish_tvbox_sites(name, &url, identified, replacement)
+            .await?;
+        let cache_saved = self
+            .cache
+            .put(&published.source_id, fetched.body(), UtcMillis::now())
+            .await
+            .is_ok();
+        let mut sites = identified
+            .accepted
+            .iter()
+            .map(|site| crate::wire::TvboxSiteImportRowDto {
+                row: site.row() as u32,
+                source_id: published.site_source_ids.get(site.identity()).cloned(),
+                status: crate::wire::TvboxSiteImportStatusDto::Identified,
+            })
+            .chain(
+                identified
+                    .rejected
+                    .iter()
+                    .map(|site| crate::wire::TvboxSiteImportRowDto {
+                        row: site.row as u32,
+                        source_id: None,
+                        status: rejection_status(site.reason),
+                    }),
+            )
+            .collect::<Vec<_>>();
+        sites.sort_by_key(|site| site.row);
         Ok(TvboxConfigSaveResult {
             schema_version: 1,
-            source_id: added.source_id,
+            source_id: published.source_id,
             preview: to_wire_preview(fetched.facts),
+            child_source_ids: published.child_source_ids,
+            sites,
+            cache_saved,
         })
+    }
+}
+
+fn rejection_status(reason: compiled::TvboxSiteRejection) -> crate::wire::TvboxSiteImportStatusDto {
+    use crate::wire::TvboxSiteImportStatusDto as Status;
+    use compiled::TvboxSiteRejection as Rejected;
+    match reason {
+        Rejected::Executable => Status::ExecutableUnsupported,
+        Rejected::UnknownProtocol => Status::UnknownProtocol,
+        Rejected::UnsupportedRequestOptions => Status::RequestOptionsUnsupported,
+        Rejected::SearchDisabled => Status::SearchDisabled,
+        Rejected::InvalidEndpoint => Status::InvalidEndpoint,
+        Rejected::InvalidIdentity => Status::InvalidIdentity,
+        Rejected::ProtocolUnavailable => Status::ProtocolUnavailable,
+        Rejected::BudgetExhausted => Status::BudgetExhausted,
     }
 }
 
@@ -246,6 +328,13 @@ mod tests {
             }
         }
 
+        fn with_sites(mut self, sites: compiled::TvboxIdentifiedSites) -> Self {
+            let fetched = self.result.as_mut().expect("successful fake response");
+            fetched.facts.site_count = sites.accepted.len() + sites.rejected.len();
+            fetched.identified_sites = Some(sites);
+            self
+        }
+
         fn calls(&self) -> Vec<String> {
             self.calls.lock().expect("calls lock").clone()
         }
@@ -256,12 +345,29 @@ mod tests {
         async fn fetch_config(&self, url: &str) -> Result<TvboxConfigFetch, AppError> {
             self.calls.lock().expect("calls lock").push(url.to_owned());
             match &self.result {
-                Ok(fetched) => Ok(TvboxConfigFetch::new(
-                    fetched.body().to_vec(),
-                    fetched.facts().clone(),
-                )),
+                Ok(fetched) => {
+                    let mut copy =
+                        TvboxConfigFetch::new(fetched.body().to_vec(), fetched.facts().clone());
+                    copy.identified_sites = fetched.identified_sites().cloned();
+                    Ok(copy)
+                }
                 Err(error) => Err(error.clone()),
             }
+        }
+    }
+
+    struct BlockingImporter {
+        inner: FakeImporter,
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    #[async_trait]
+    impl TvboxConfigImportPort for BlockingImporter {
+        async fn fetch_config(&self, url: &str) -> Result<TvboxConfigFetch, AppError> {
+            self.entered.notify_one();
+            self.release.notified().await;
+            self.inner.fetch_config(url).await
         }
     }
 
@@ -395,14 +501,14 @@ mod tests {
         }
     }
 
-    /// 第二次 settings 写入失败，用来验证来源注册的补偿失败不会被吞掉。
-    struct FailRollbackSettings {
+    /// 第二次 settings 写入失败，证明缓存失败不会触发补偿写入。
+    struct FailSecondWriteSettings {
         inner: Arc<SqliteRepositories>,
         writes: AtomicUsize,
     }
 
     #[async_trait]
-    impl SettingsRepository for FailRollbackSettings {
+    impl SettingsRepository for FailSecondWriteSettings {
         async fn get(&self, section: &str) -> Result<Option<SettingsRow>, AppError> {
             SettingsRepository::get(self.inner.as_ref(), section).await
         }
@@ -470,8 +576,49 @@ mod tests {
 
     fn request(display_name: &str, url: &str) -> TvboxConfigSaveRequest {
         TvboxConfigSaveRequest {
+            source_id: None,
+            expected_revision: None,
             display_name: display_name.into(),
             url: url.into(),
+        }
+    }
+
+    fn identified(
+        row: usize,
+        key: char,
+        name: &str,
+        endpoint: &str,
+    ) -> compiled::TvboxIdentifiedSite {
+        compiled::TvboxIdentifiedSite::new(
+            row,
+            format!("key:{}", key.to_string().repeat(64)),
+            name.into(),
+            endpoint.into(),
+        )
+        .unwrap()
+    }
+
+    fn sites(endpoint: &str) -> compiled::TvboxIdentifiedSites {
+        compiled::TvboxIdentifiedSites {
+            accepted: vec![identified(1, 'a', "识别的影视站点", endpoint)],
+            rejected: Vec::new(),
+        }
+    }
+
+    async fn refresh_request(
+        registry: &SourceRegistryService,
+        parent: &str,
+    ) -> TvboxConfigSaveRequest {
+        let snapshot = registry
+            .runtime_configuration_snapshot(parent)
+            .await
+            .unwrap()
+            .unwrap();
+        TvboxConfigSaveRequest {
+            source_id: Some(parent.into()),
+            expected_revision: snapshot.revision().map(str::to_owned),
+            display_name: "刷新后的配置".into(),
+            url: String::new(),
         }
     }
 
@@ -522,6 +669,297 @@ mod tests {
             .expect("保存成功后必须存在 last-known-good");
         assert_eq!(cached.body(), CONFIG_BODY.as_bytes());
         assert!(cached.fetched_at().0 > 0);
+    }
+
+    #[tokio::test]
+    async fn identified_children_publish_as_disabled_cms_sources_with_safe_row_reports() {
+        let cache = Arc::new(InMemorySourceConfigCache::new());
+        let mut compiled = sites("https://api.example.invalid/vod");
+        compiled.accepted.push(identified(
+            2,
+            'b',
+            "第二个影视站点",
+            "http://127.0.0.1:8090/api",
+        ));
+        compiled.rejected.push(compiled::TvboxRejectedSite {
+            row: 3,
+            reason: compiled::TvboxSiteRejection::Executable,
+        });
+        let (service, _, registry) = service(
+            FakeImporter::returning(CONFIG_BODY).with_sites(compiled),
+            cache,
+        );
+        let saved = service
+            .save(&request(
+                "配置组",
+                "https://config.example.invalid/group.json",
+            ))
+            .await
+            .unwrap();
+        assert!(saved.cache_saved);
+        assert_eq!(saved.child_source_ids.len(), 2);
+        assert_eq!(
+            saved.sites.iter().map(|row| row.row).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        assert_eq!(
+            saved.sites[2].status,
+            crate::wire::TvboxSiteImportStatusDto::ExecutableUnsupported
+        );
+        assert!(saved.sites[2].source_id.is_none());
+        let list = registry.list().await.unwrap();
+        let parent = list
+            .sources
+            .iter()
+            .find(|source| source.source_id == saved.source_id)
+            .unwrap();
+        assert!(!parent.enabled);
+        assert!(parent.kinds.is_empty());
+        for id in &saved.child_source_ids {
+            let child = list
+                .sources
+                .iter()
+                .find(|source| source.source_id == *id)
+                .unwrap();
+            assert!(!child.enabled);
+            assert!(child.kinds.contains(&crate::wire::SourceKindDto::Search));
+            assert!(child.configuration.as_ref().unwrap().config_ready);
+            assert_eq!(
+                registry.custom_source_kind(id).await.unwrap(),
+                Some(CustomSourceKind::Cms10)
+            );
+        }
+        assert_eq!(
+            saved
+                .sites
+                .iter()
+                .filter(|row| row.source_id.is_some())
+                .count(),
+            2
+        );
+        let wire = serde_json::to_string(&saved).unwrap();
+        for raw in [
+            "api.example.invalid",
+            "127.0.0.1",
+            "8090",
+            "示例站点",
+            "识别的影视站点",
+        ] {
+            assert!(!wire.contains(raw));
+        }
+    }
+
+    #[tokio::test]
+    async fn refresh_reuses_the_saved_address_and_rejects_stale_versions_before_fetch() {
+        let cache = Arc::new(RecordingPutCache::new());
+        let (service, importer, registry) = service(
+            FakeImporter::returning(CONFIG_BODY)
+                .with_sites(sites("https://api.example.invalid/vod")),
+            cache.clone(),
+        );
+        let saved = service
+            .save(&request(
+                "配置组",
+                "https://config.example.invalid/group.json?access=fixture",
+            ))
+            .await
+            .unwrap();
+        let child = &saved.child_source_ids[0];
+        registry
+            .set_custom_source_enabled(child, true)
+            .await
+            .unwrap();
+        let child_before = registry
+            .runtime_configuration_snapshot(child)
+            .await
+            .unwrap()
+            .unwrap();
+        let parent_before = registry
+            .runtime_configuration_snapshot(&saved.source_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let refresh = refresh_request(&registry, &saved.source_id).await;
+        let again = service.save(&refresh).await.unwrap();
+        assert_eq!(saved.source_id, again.source_id);
+        assert_eq!(saved.child_source_ids, again.child_source_ids);
+        assert_eq!(
+            registry
+                .runtime_configuration_snapshot(child)
+                .await
+                .unwrap()
+                .unwrap(),
+            child_before
+        );
+        assert_eq!(
+            registry
+                .runtime_configuration_snapshot(&saved.source_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .revision(),
+            parent_before.revision()
+        );
+        assert_eq!(
+            registry
+                .list()
+                .await
+                .unwrap()
+                .sources
+                .iter()
+                .find(|source| source.source_id == saved.source_id)
+                .unwrap()
+                .display_name,
+            "刷新后的配置"
+        );
+        assert_eq!(
+            importer.calls(),
+            vec!["https://config.example.invalid/group.json?access=fixture"; 2]
+        );
+        let mut stale = refresh;
+        stale.expected_revision = Some("old-generation".into());
+        let error = service.save(&stale).await.unwrap_err();
+        assert_eq!(error.code().as_str(), "SOURCE_CONFIG_STALE");
+        assert_eq!(importer.calls().len(), 2);
+        assert_eq!(cache.puts(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_concurrent_refresh_during_fetch_wins_without_a_late_cache_or_group_overwrite() {
+        let cache = Arc::new(RecordingPutCache::new());
+        let (initial, _, registry) = service(
+            FakeImporter::returning(CONFIG_BODY)
+                .with_sites(sites("https://api.example.invalid/initial")),
+            cache.clone(),
+        );
+        let saved = initial
+            .save(&request(
+                "配置组",
+                "https://config.example.invalid/group.json",
+            ))
+            .await
+            .unwrap();
+        let refresh = refresh_request(&registry, &saved.source_id).await;
+        let blocked = Arc::new(BlockingImporter {
+            inner: FakeImporter::returning("late-raw-input")
+                .with_sites(sites("https://api.example.invalid/late")),
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        let late = TvboxConfigSaveService::new(blocked.clone(), registry.clone(), cache.clone());
+        let pending = {
+            let refresh = refresh.clone();
+            tokio::spawn(async move { late.save(&refresh).await })
+        };
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            blocked.entered.notified(),
+        )
+        .await
+        .unwrap();
+        let winner = TvboxConfigSaveService::new(
+            Arc::new(
+                FakeImporter::returning("winner-raw-input")
+                    .with_sites(sites("https://api.example.invalid/winner")),
+            ),
+            registry.clone(),
+            cache.clone(),
+        );
+        let published = winner.save(&refresh).await.unwrap();
+        let winning_snapshot = registry
+            .runtime_configuration_snapshot(&published.child_source_ids[0])
+            .await
+            .unwrap()
+            .unwrap();
+        blocked.release.notify_one();
+        let error = pending.await.unwrap().unwrap_err();
+        assert_eq!(error.code().as_str(), "SOURCE_CONFIG_STALE");
+        assert_eq!(cache.puts(), 2);
+        assert_eq!(
+            cache.get(&saved.source_id).await.unwrap().unwrap().body(),
+            b"winner-raw-input"
+        );
+        assert_eq!(
+            registry
+                .runtime_configuration_snapshot(&published.child_source_ids[0])
+                .await
+                .unwrap()
+                .unwrap(),
+            winning_snapshot
+        );
+        assert_eq!(published.child_source_ids, saved.child_source_ids);
+    }
+
+    #[tokio::test]
+    async fn incomplete_protocol_identification_keeps_the_enabled_group_and_its_diagnostic_input() {
+        for reason in [
+            compiled::TvboxSiteRejection::ProtocolUnavailable,
+            compiled::TvboxSiteRejection::BudgetExhausted,
+        ] {
+            let cache = Arc::new(RecordingPutCache::new());
+            let (initial, _, registry) = service(
+                FakeImporter::returning(CONFIG_BODY)
+                    .with_sites(sites("https://api.example.invalid/initial")),
+                cache.clone(),
+            );
+            let saved = initial
+                .save(&request(
+                    "配置组",
+                    "https://config.example.invalid/group.json",
+                ))
+                .await
+                .unwrap();
+            let child = &saved.child_source_ids[0];
+            registry
+                .set_custom_source_enabled(child, true)
+                .await
+                .unwrap();
+            let before = registry
+                .runtime_configuration_snapshot(child)
+                .await
+                .unwrap()
+                .unwrap();
+            let parent_before = registry
+                .runtime_configuration_snapshot(&saved.source_id)
+                .await
+                .unwrap()
+                .unwrap();
+            let mut incomplete = sites("https://api.example.invalid/should-not-replace");
+            incomplete
+                .rejected
+                .push(compiled::TvboxRejectedSite { row: 2, reason });
+            let failed_refresh = TvboxConfigSaveService::new(
+                Arc::new(FakeImporter::returning("incomplete-input").with_sites(incomplete)),
+                registry.clone(),
+                cache.clone(),
+            );
+            let error = failed_refresh
+                .save(&refresh_request(&registry, &saved.source_id).await)
+                .await
+                .unwrap_err();
+            assert_eq!(error.code().as_str(), "SOURCE_UNAVAILABLE");
+            assert_eq!(
+                registry
+                    .runtime_configuration_snapshot(child)
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                before
+            );
+            assert_eq!(
+                registry
+                    .runtime_configuration_snapshot(&saved.source_id)
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                parent_before
+            );
+            assert_eq!(cache.puts(), 1);
+            assert_eq!(
+                cache.get(&saved.source_id).await.unwrap().unwrap().body(),
+                CONFIG_BODY.as_bytes()
+            );
+        }
     }
 
     #[tokio::test]
@@ -586,7 +1024,14 @@ mod tests {
     async fn a_duplicate_endpoint_is_rejected_without_touching_the_first_cache_entry() {
         let cache = Arc::new(InMemorySourceConfigCache::new());
         let registry = registry();
-        let importer = Arc::new(FakeImporter::returning(CONFIG_BODY));
+        let mut identified = sites("https://api.example.invalid/first");
+        identified.accepted.push(self::identified(
+            2,
+            'b',
+            "第二个站点",
+            "https://api.example.invalid/second",
+        ));
+        let importer = Arc::new(FakeImporter::returning(CONFIG_BODY).with_sites(identified));
         let service = TvboxConfigSaveService::new(importer, registry.clone(), cache.clone());
         let url = "https://config.example.invalid/tvbox.json";
 
@@ -616,56 +1061,72 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_cache_write_failure_rolls_the_registration_back() {
+    async fn a_cache_write_failure_reports_diagnostics_without_revoking_the_published_group() {
         let cache = Arc::new(FailingPutCache(InMemorySourceConfigCache::new()));
-        let (service, _, registry) = service(FakeImporter::returning(CONFIG_BODY), cache);
+        let (service, _, registry) = service(
+            FakeImporter::returning(CONFIG_BODY)
+                .with_sites(sites("https://api.example.invalid/vod")),
+            cache.clone(),
+        );
 
-        let error = service
+        let saved = service
             .save(&request(
                 "电视源",
                 "https://config.example.invalid/tvbox.json",
             ))
             .await
-            .expect_err("缓存写入失败必须整体失败");
-        assert_eq!(error.code().0.as_str(), "DATABASE_ERROR");
-
-        // 回滚后没有留下半成品来源，用户可以用同一个地址重试。
+            .expect("运行配置已原子保存，诊断缓存失败不得撤销来源组");
+        assert!(!saved.cache_saved);
+        assert_eq!(saved.child_source_ids.len(), 1);
+        assert!(cache.get(&saved.source_id).await.unwrap().is_none());
+        let child = &saved.child_source_ids[0];
+        registry
+            .set_custom_source_enabled(child, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            registry.enabled_endpoint(child).await.unwrap().as_deref(),
+            Some("https://api.example.invalid/vod")
+        );
+        registry
+            .remove_custom_source(&saved.source_id, &MemoryStore, cache.as_ref())
+            .await
+            .unwrap();
         assert!(
             registry
-                .list()
+                .runtime_configuration_snapshot(child)
                 .await
                 .unwrap()
-                .sources
-                .iter()
-                .all(|source| { !source.source_id.starts_with("custom_tvbox_") })
+                .is_none()
         );
     }
 
     #[tokio::test]
-    async fn a_registry_rollback_failure_is_reported_and_leaves_the_source_recoverable() {
+    async fn a_cache_failure_never_attempts_a_second_compensation_settings_write() {
         let db = Arc::new(Db::open_in_memory().expect("内存库必须可迁移"));
         let inner = Arc::new(SqliteRepositories::new(db));
-        let settings = Arc::new(FailRollbackSettings {
+        let settings = Arc::new(FailSecondWriteSettings {
             inner,
             writes: AtomicUsize::new(0),
         });
-        let registry = SourceRegistryService::new(settings)
+        let registry = SourceRegistryService::new(settings.clone())
             .with_credential_lease(Arc::new(InMemorySourceCredentialLease::new()));
         let cache = Arc::new(FailingPutCache(InMemorySourceConfigCache::new()));
-        let importer = Arc::new(FakeImporter::returning(CONFIG_BODY));
+        let importer = Arc::new(
+            FakeImporter::returning(CONFIG_BODY)
+                .with_sites(sites("https://api.example.invalid/vod")),
+        );
         let service = TvboxConfigSaveService::new(importer, registry.clone(), cache.clone());
 
-        let error = service
+        let saved = service
             .save(&request(
                 "电视源",
                 "https://config.example.invalid/tvbox.json?token=secret",
             ))
             .await
-            .expect_err("补偿失败必须返回错误");
-        assert_eq!(error.code().as_str(), "DATABASE_ERROR");
-        assert!(error.user_message().contains("未能自动撤销"));
-        assert!(!format!("{error:?}").contains("example.invalid"));
-        assert!(!format!("{error:?}").contains("secret"));
+            .expect("缓存失败不应进入旧的回滚写路径");
+        assert!(!saved.cache_saved);
+        assert_eq!(settings.writes.load(std::sync::atomic::Ordering::SeqCst), 1);
 
         let list = registry.list().await.expect("失败后仍可读取来源列表");
         let tvbox_sources: Vec<_> = list
@@ -673,13 +1134,10 @@ mod tests {
             .iter()
             .filter(|source| source.source_id.starts_with("custom_tvbox_"))
             .collect();
-        assert_eq!(tvbox_sources.len(), 1, "未成功回滚的来源必须仍可见并清理");
-        assert!(!tvbox_sources[0].enabled, "失败路径中的来源仍须默认停用");
-
-        registry
-            .remove_custom_source(&tvbox_sources[0].source_id, &MemoryStore, cache.as_ref())
-            .await
-            .expect("用户仍可通过既有删除路径清理来源");
+        assert_eq!(tvbox_sources.len(), 1);
+        assert!(!tvbox_sources[0].enabled);
+        assert_eq!(saved.child_source_ids.len(), 1);
+        assert_eq!(settings.writes.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
@@ -776,7 +1234,14 @@ mod tests {
             SourceRegistryService::new(repos.clone()).with_credential_lease(lease.clone());
         let second = SourceRegistryService::new(repos).with_credential_lease(lease);
         let cache = Arc::new(BlockingPutCache::new());
-        let importer = Arc::new(FakeImporter::returning(CONFIG_BODY));
+        let mut identified = sites("https://api.example.invalid/first");
+        identified.accepted.push(self::identified(
+            2,
+            'b',
+            "第二个站点",
+            "https://api.example.invalid/second",
+        ));
+        let importer = Arc::new(FakeImporter::returning(CONFIG_BODY).with_sites(identified));
         let service = TvboxConfigSaveService::new(importer, registry.clone(), cache.clone());
 
         let writer = {
@@ -792,7 +1257,9 @@ mod tests {
         };
 
         // 保存已经注册了来源、正停在缓存写入中间。
-        cache.entered().await;
+        tokio::time::timeout(std::time::Duration::from_secs(2), cache.entered())
+            .await
+            .unwrap();
         let registered = registry
             .list()
             .await
@@ -802,6 +1269,20 @@ mod tests {
             .find(|source| source.source_id.starts_with("custom_tvbox_"))
             .expect("缓存写入挂起时来源必须已经注册")
             .source_id;
+        let children = registry
+            .list()
+            .await
+            .unwrap()
+            .sources
+            .into_iter()
+            .filter(|source| source.source_id.starts_with("custom_cms10_"))
+            .map(|source| source.source_id)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            children.len(),
+            2,
+            "父与全部compiled子来源应在缓存写入前同时可见"
+        );
 
         // 另一个独立装配面的合规移除必须被租约挡下，且不产生任何副作用。
         let error = second
@@ -828,6 +1309,7 @@ mod tests {
             .expect("保存任务必须正常结束")
             .expect("保存必须成功");
         assert_eq!(saved.source_id, registered);
+        assert_eq!(saved.child_source_ids.len(), 2);
         assert_eq!(
             cache.get(&registered).await.unwrap().unwrap().body(),
             CONFIG_BODY.as_bytes()
@@ -851,6 +1333,16 @@ mod tests {
                 .iter()
                 .any(|source| source.source_id == registered)
         );
+        for child in children {
+            assert!(
+                second
+                    .runtime_configuration_snapshot(&child)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "删除父配置必须级联撤销全部子来源"
+            );
+        }
     }
 
     /// 没有注入租约的装配面：保存必须在**注册来源与写缓存之前** fail closed，一个字节
@@ -947,14 +1439,13 @@ mod tests {
             "secret-value",
             "api.example.invalid",
             "示例站点",
-            "sites",
         ] {
             assert!(!rendered.contains(secret), "结果不得暴露配置地址或原始配置");
         }
     }
 
     #[tokio::test]
-    async fn the_tvbox_kind_is_registered_without_any_search_capability() {
+    async fn the_tvbox_parent_remains_a_management_container_without_search_capability() {
         let cache = Arc::new(InMemorySourceConfigCache::new());
         let (service, _, registry) = service(FakeImporter::returning(CONFIG_BODY), cache);
         let saved = service
@@ -973,7 +1464,7 @@ mod tests {
             .unwrap();
         assert!(
             descriptor.kinds.is_empty(),
-            "本切片没有任何已实现的搜索/读取能力，kinds 必须为空而不是伪造能力"
+            "父配置是管理容器，搜索/读取能力由独立子来源提供"
         );
         assert_eq!(
             descriptor.categories,

@@ -4,4 +4,9 @@ import type { SessionEngineDto } from "./SessionEngineDto";
 /**
  * 打开消费 Session 的请求。
  */
-export type SessionOpenRequest = { mediaItemId: string, engine: SessionEngineDto, };
+export type SessionOpenRequest = { 
+/**
+ * Explicit choice from this MediaItem's server-projected resource pool.
+ * Omitted clients retain the existing default selection policy.
+ */
+resourceId?: string, mediaItemId: string, engine: SessionEngineDto, };

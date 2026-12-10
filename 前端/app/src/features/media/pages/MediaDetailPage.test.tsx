@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import { MemoryRouter, Route, Routes, useNavigate, useParams } from "react-router"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { ComicWorkChapterCatalogDto } from "@/lib/ipc/generated/wire"
@@ -26,6 +26,7 @@ const editions = vi.hoisted(() => ({
   mapEditionListToDetailItems: vi.fn((): EditionListItem[] => []),
 }))
 const comicCatalog = vi.hoisted(() => ({ getComicWorkChapterCatalog: vi.fn() }))
+const chapterProbe = vi.hoisted(() => ({ prepareRuleComicChapter: vi.fn() }))
 const progress = vi.hoisted(() => ({ resetProgress: vi.fn() }))
 /** 让单个用例切换 work_get 投影出的媒介类型（生产分支按类型选择目录来源）。 */
 const detailType = vi.hoisted(() => ({ value: "movie" as "movie" | "comic" }))
@@ -52,6 +53,7 @@ vi.mock("../ipc/edition-gateway", async () => {
   return { ...editions, normalizeEditionError: toHavenError }
 })
 vi.mock("@/features/comic/ipc/comic-work-chapter-catalog-gateway", () => comicCatalog)
+vi.mock("@/features/comic/ipc/comic-rule-chapter-probe-gateway", () => chapterProbe)
 vi.mock("../lib/edition-mapper", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../lib/edition-mapper")>()),
   mapEditionListToDetailItems: editions.mapEditionListToDetailItems,
@@ -128,6 +130,7 @@ function expectRenderedOrder(texts: string[]) {
 }
 
 beforeEach(() => {
+  chapterProbe.prepareRuleComicChapter.mockReset()
   vi.stubGlobal("confirm", vi.fn(() => true))
   detailType.value = "movie"
   work.getWorkDetail.mockImplementation(async (id: string) => ({ id }))
@@ -370,11 +373,30 @@ describe("MediaDetailPage download lifecycle", () => {
 
   it("refreshes both detail and editions after reset", async () => {
     renderPage()
-    await screen.findByText("作品 A")
+    await screen.findByText("暂无可用版本")
+    expect(work.getWorkDetail).toHaveBeenCalledTimes(1)
+    expect(editions.loadAllEditionsByWork).toHaveBeenCalledTimes(1)
+
+    const reset = deferred<void>()
+    const refreshedDetail = deferred<{ id: string }>()
+    progress.resetProgress.mockReturnValueOnce(reset.promise)
+    work.getWorkDetail.mockReturnValueOnce(refreshedDetail.promise)
     await openMore()
     fireEvent.click(screen.getByRole("button", { name: "重置进度" }))
-    await waitFor(() => expect(work.getWorkDetail).toHaveBeenCalledTimes(2))
+    expect(progress.resetProgress).toHaveBeenCalledExactlyOnceWith("media-A")
+    expect(work.getWorkDetail).toHaveBeenCalledTimes(1)
+    expect(editions.loadAllEditionsByWork).toHaveBeenCalledTimes(1)
+
+    await act(async () => reset.resolve())
+    await waitFor(() => expect(work.getWorkDetail).toHaveBeenNthCalledWith(2, "A"))
+    // The refreshed Work decides which catalog to request; the old Work must not unblock it.
+    expect(editions.loadAllEditionsByWork).toHaveBeenCalledTimes(1)
+
+    await act(async () => refreshedDetail.resolve({ id: "A" }))
+    await screen.findByText("暂无可用版本")
+    expect(work.getWorkDetail).toHaveBeenCalledTimes(2)
     expect(editions.loadAllEditionsByWork).toHaveBeenCalledTimes(2)
+    expect(editions.loadAllEditionsByWork).toHaveBeenNthCalledWith(2, "A")
   })
 })
 
@@ -441,6 +463,56 @@ describe("MediaDetailPage comic chapter catalog", () => {
     fireEvent.click(await screen.findByText("幕间"))
 
     expect(await screen.findByText("漫画阅读器")).toBeTruthy()
+  })
+
+  it("checks a backend-issued probe action and opens only after the reread catalog allows it", async () => {
+    detailType.value = "comic"
+    gateway.getMediaItemDownloadInfo.mockResolvedValue(offline)
+    const chapter = comicWorkCatalog.chapters.find(item => !item.canOpen)!
+    const waiting = { ...chapter, status: "unknown" as const, canOpen: false, probeAction: "htmlRule" as const }
+    const initial = { ...comicWorkCatalog, chapters: comicWorkCatalog.chapters.map(item => item.mediaItemId === chapter.mediaItemId ? waiting : item) }
+    const ready = { ...chapter, status: "available" as const, canOpen: true, pageCount: 12 }
+    const checked = { ...initial, chapters: initial.chapters.map(item => item.mediaItemId === chapter.mediaItemId ? ready : item) }
+    const pending = deferred<{ catalog: ComicWorkChapterCatalogDto; chapter: typeof ready }>()
+    comicCatalog.getComicWorkChapterCatalog.mockResolvedValue(initial)
+    chapterProbe.prepareRuleComicChapter.mockReturnValue(pending.promise)
+    renderPageWithReader()
+    const button = await screen.findByRole("button", { name: "检查后阅读" })
+    fireEvent.click(button); fireEvent.click(button)
+    expect(chapterProbe.prepareRuleComicChapter).toHaveBeenCalledTimes(1)
+    expect(screen.queryByText("漫画阅读器")).toBeNull()
+    pending.resolve({ catalog: checked, chapter: ready })
+    expect(await screen.findByText("漫画阅读器")).toBeTruthy()
+  })
+
+  it("does not open when a completed probe still has no authoritative readable chapter", async () => {
+    detailType.value = "comic"
+    const chapter = comicWorkCatalog.chapters.find(item => !item.canOpen)!
+    const waiting = { ...chapter, status: "unknown" as const, canOpen: false, probeAction: "htmlRule" as const }
+    const initial = { ...comicWorkCatalog, chapters: comicWorkCatalog.chapters.map(item => item.mediaItemId === chapter.mediaItemId ? waiting : item) }
+    comicCatalog.getComicWorkChapterCatalog.mockResolvedValue(initial)
+    chapterProbe.prepareRuleComicChapter.mockResolvedValue({ catalog: initial, chapter: waiting })
+    renderPageWithReader()
+    fireEvent.click(await screen.findByRole("button", { name: "检查后阅读" }))
+    expect(await screen.findByText("章节尚不可阅读，请刷新目录后重试")).toBeTruthy()
+    expect(screen.queryByText("漫画阅读器")).toBeNull()
+  })
+
+  it("ignores a probe result after leaving its work", async () => {
+    detailType.value = "comic"
+    const chapter = comicWorkCatalog.chapters.find(item => !item.canOpen)!
+    const waiting = { ...chapter, status: "unknown" as const, canOpen: false, probeAction: "htmlRule" as const }
+    const initial = { ...comicWorkCatalog, chapters: comicWorkCatalog.chapters.map(item => item.mediaItemId === chapter.mediaItemId ? waiting : item) }
+    const ready = { ...chapter, status: "available" as const, canOpen: true, pageCount: 12 }
+    const pending = deferred<{ catalog: ComicWorkChapterCatalogDto; chapter: typeof ready }>()
+    comicCatalog.getComicWorkChapterCatalog.mockResolvedValue(initial)
+    chapterProbe.prepareRuleComicChapter.mockReturnValue(pending.promise)
+    renderPage()
+    fireEvent.click(await screen.findByRole("button", { name: "检查后阅读" }))
+    fireEvent.click(screen.getByRole("button", { name: "切到 B" }))
+    await screen.findByText("作品 B")
+    await act(async () => pending.resolve({ catalog: initial, chapter: ready }))
+    expect(screen.getByText("作品 B")).toBeTruthy()
   })
 
   it("filters chapters by catalog.editions without re-deriving the chapter facts", async () => {

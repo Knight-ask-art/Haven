@@ -24,6 +24,7 @@ pub async fn run_session_open(
         .map_err(|e| to_error_dto(&e))?;
     let exposes_root_content = prepared.engine != haven_application::wire::SessionEngineDto::Comic;
     let result = SessionOpenResultDto {
+        resource_id: Some(prepared.resource_id.to_string()),
         schema_version: 1,
         session_id: String::new(),
         content_uri: None,
@@ -32,7 +33,8 @@ pub async fn run_session_open(
         media_item_id: prepared.media_item_id.clone(),
         engine: prepared.engine,
         progress: prepared.progress.clone(),
-        stream_kind: None,
+        stream_kind: (prepared.mime_type.as_deref() == Some(haven_common::hls::PACKAGE_MIME))
+            .then_some(haven_application::wire::StreamKindDto::Hls),
         subtitle_tracks: None,
     };
     let media_item_id_for_history = prepared.media_item_id.clone();
@@ -204,6 +206,86 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn session_open_reports_the_resource_actually_registered() {
+        use haven_domain::contracts::{ResourceRepository, StorageLocationRepository};
+        use haven_domain::entities::{Resource, ResourceLocator, StorageLocation};
+        use haven_domain::enums::{
+            Availability, AvailabilitySource, StorageProviderType, StorageStatus,
+        };
+        use haven_domain::ids::StorageLocationId;
+
+        let state = AppState::new(Arc::new(Db::open_in_memory().unwrap()));
+        let media_item_id = seed_movie(&state).await;
+        let root = tempfile::TempDir::new().unwrap();
+        std::fs::write(root.path().join("chosen.mkv"), b"video").unwrap();
+        let now = UtcMillis::now();
+        let storage_id = StorageLocationId::new();
+        state
+            .repos
+            .storage_location
+            .save(&StorageLocation {
+                id: storage_id,
+                provider_type: StorageProviderType::Local,
+                display_name: "test".into(),
+                root_ref: root.path().to_string_lossy().into_owned(),
+                credential_ref: None,
+                status: StorageStatus::Connected,
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+        let resource_id = ResourceId::new();
+        state
+            .repos
+            .resource
+            .save(&Resource {
+                id: resource_id,
+                media_item_id,
+                resource_type: ResourceType::LocalFile,
+                source_id: None,
+                storage_location_id: Some(storage_id),
+                locator: ResourceLocator::LocalPath {
+                    path: "chosen.mkv".into(),
+                },
+                mime_type: Some("video/x-matroska".into()),
+                size: None,
+                hash: None,
+                availability: Availability::Available,
+                availability_source: AvailabilitySource::User,
+                modified_ms: None,
+                fingerprint_first: None,
+                fingerprint_last: None,
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+        let result = run_session_open(
+            &state,
+            "main",
+            "main",
+            SessionOpenRequest {
+                resource_id: Some(resource_id.to_string()),
+                media_item_id: media_item_id.to_string(),
+                engine: SessionEngineDto::Playback,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.resource_id, Some(resource_id.to_string()));
+        let closed = state
+            .session_registry
+            .remove_for_owner(&result.session_id, "main")
+            .unwrap()
+            .unwrap();
+        assert_eq!(closed.prepared.resource_id, resource_id);
+        let json = serde_json::to_string(&result).unwrap();
+        assert!(!json.contains("chosen.mkv"));
+        assert!(!json.contains(&root.path().to_string_lossy().to_string()));
+    }
+
+    #[tokio::test]
     async fn invalid_id_maps_without_path_or_resource_details() {
         let state = AppState::new(Arc::new(Db::open_in_memory().unwrap()));
         let error = run_session_open(
@@ -211,6 +293,7 @@ mod tests {
             "main",
             "main",
             SessionOpenRequest {
+                resource_id: None,
                 media_item_id: "not-an-id".into(),
                 engine: haven_application::wire::SessionEngineDto::Playback,
             },

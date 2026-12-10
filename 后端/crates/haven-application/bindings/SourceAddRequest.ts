@@ -16,4 +16,4 @@ endpoint: string,
 /**
  * 来源种类；缺省为 `opds`，与新增该字段之前的请求保持向后兼容。
  */
-kind?: "opds" | "feed" | "komga" | "kavita", };
+kind?: "opds" | "feed" | "komga" | "kavita" | "cms10" | "m3u", };

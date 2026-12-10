@@ -36,11 +36,12 @@ import { SourceCandidates } from "./SourceCandidates"
 
 type Channel = (event: SearchSourceEvent) => void
 
-function card(name: string): WorkCardDto {
+function card(name: string, query = "query"): WorkCardDto {
   return {
+    sourceImportable: true,
     workId: `content-candidate-${name}`,
     title: name,
-    originalTitle: null,
+    originalTitle: query,
     description: null,
     categories: ["comic"],
     availableMediaTypes: ["comic"],
@@ -102,6 +103,99 @@ beforeEach(() => {
 afterEach(cleanup)
 
 describe("来源订阅的索引安全与恢复", () => {
+  it("does not claim that all reading sources were empty when the user stops early", async () => {
+    let emit!: Channel
+    mocks.client.searchSourceStart.mockImplementation(async (_request, callback) => { emit = callback!; return fresh("empty-stop") })
+    render(<MemoryRouter><SourceCandidates query="三体" category="book" /></MemoryRouter>)
+    const stop = await screen.findByRole("button", { name: "停止等待，使用已找到结果" })
+    await waitFor(() => expect((stop as HTMLButtonElement).disabled).toBe(false))
+    fireEvent.click(stop)
+    act(() => emit(event("empty-stop", 1, "cancelled")))
+    expect(screen.getByText("本次查找已停止")).toBeTruthy()
+    expect(screen.queryByText("来源中暂无匹配结果")).toBeNull()
+    expect(screen.queryByRole("button", { name: "管理阅读来源" })).toBeNull()
+    expect(screen.getByRole("button", { name: "继续查找" })).toBeTruthy()
+  })
+  it("preserves partial candidates and waits for cancellation confirmation before allowing import", async () => {
+    let emit!: Channel
+    mocks.client.searchSourceStart.mockImplementation(async (_request, callback) => {
+      emit = callback!
+      emit(event("partial-search", 1, "source_result", [card("三体")]))
+      return fresh("partial-search")
+    })
+    render(<MemoryRouter><SourceCandidates query="三体" category="comic" /></MemoryRouter>)
+    const stop = await screen.findByRole("button", { name: "停止等待，使用已找到结果" })
+    await waitFor(() => expect((stop as HTMLButtonElement).disabled).toBe(false))
+    fireEvent.click(stop)
+    await waitFor(() => expect(mocks.client.searchSourceCancel).toHaveBeenCalledWith({ operationId: "partial-search" }))
+    expect((screen.getByRole("button", { name: "导入媒体库：三体" }) as HTMLButtonElement).disabled).toBe(true)
+    act(() => emit(event("partial-search", 2, "cancelled")))
+    expect(screen.getByRole("heading", { name: "三体" })).toBeTruthy()
+    expect(screen.getByText("已停止等待，保留已找到结果")).toBeTruthy()
+    fireEvent.click(screen.getByRole("button", { name: "导入媒体库：三体" }))
+    await waitFor(() => expect(mocks.client.sourceWorkImport).toHaveBeenCalledWith({ operationId: "partial-search", index: 0 }))
+  })
+  it("does not restart the same search while a source import is pending", async () => {
+    const pending = deferred<{ workId: string }>()
+    mocks.client.sourceWorkImport.mockReturnValueOnce(pending.promise)
+    mocks.client.searchSourceStart.mockImplementation(async (_request, emit) => {
+      emit!(event("stable-operation", 1, "source_result", [card("三体")]))
+      emit!(event("stable-operation", 2, "completed"))
+      return fresh("stable-operation")
+    })
+    const view = render(<MemoryRouter><SourceCandidates query="三体" category="all" retryRevision={0} /></MemoryRouter>)
+    const importButton = await screen.findByRole("button", { name: "导入媒体库：三体" })
+    await waitFor(() => expect((importButton as HTMLButtonElement).disabled).toBe(false))
+    fireEvent.click(importButton)
+    await waitFor(() => expect(mocks.client.sourceWorkImport).toHaveBeenCalledTimes(1))
+    view.rerender(<MemoryRouter><SourceCandidates query="三体" category="all" retryRevision={1} /></MemoryRouter>)
+    await act(async () => {})
+    expect(mocks.client.searchSourceStart).toHaveBeenCalledTimes(1)
+    await act(async () => { pending.resolve({ workId: "import-result" }) })
+  })
+  it.each([false, true])("imports all grouped video sources into one work, partial failure=%s", async (partial) => {
+    mocks.client.searchSourceStart.mockImplementation(async (_request: SearchSourceStartRequest, onEvent?: Channel) => {
+      for (const [index, sourceId] of ["cms10_ikun", "cms10_modu", "cms10"].entries()) {
+        const message = event("group-operation", index + 1, "source_result", [{ ...card("两京十五日"), workId: `cms10-source-candidate-${sourceId}-42`, categories: ["video"], availableMediaTypes: ["series"], releaseYear: 2026 }])
+        message.data.sourceId = sourceId
+        onEvent!(message)
+      }
+      onEvent!(event("group-operation", 4, "completed"))
+      return fresh("group-operation")
+    })
+    if (partial) mocks.client.sourceWorkImport.mockResolvedValueOnce({ workId: "import-result" }).mockRejectedValueOnce(new Error("来源暂不可用")).mockResolvedValueOnce({ workId: "import-result" })
+    render(<MemoryRouter><SourceCandidates query="两京十五日" category="video" /></MemoryRouter>)
+    const button = await screen.findByRole("button", { name: "导入媒体库：两京十五日" })
+    await waitFor(() => expect((button as HTMLButtonElement).disabled).toBe(false))
+    fireEvent.click(button)
+    fireEvent.click(button)
+    await waitFor(() => expect(mocks.client.sourceWorkImport).toHaveBeenCalledTimes(3))
+    expect(mocks.client.sourceWorkImport).toHaveBeenNthCalledWith(1, { operationId: "group-operation", index: 0 })
+    expect(mocks.client.sourceWorkImport).toHaveBeenNthCalledWith(2, { operationId: "group-operation", index: 1, targetWorkId: "import-result" })
+    expect(mocks.client.sourceWorkImport).toHaveBeenNthCalledWith(3, { operationId: "group-operation", index: 2, targetWorkId: "import-result" })
+    if (partial) {
+      expect((await screen.findByRole("alert")).textContent).toContain("已导入 2/3 个来源")
+      expect(screen.getByRole("button", { name: "查看已导入作品" })).toBeTruthy()
+      fireEvent.click(screen.getByRole("button", { name: "仅重试失败来源：两京十五日" }))
+      await waitFor(() => expect(mocks.client.sourceWorkImport).toHaveBeenCalledTimes(4))
+      expect(mocks.client.sourceWorkImport).toHaveBeenNthCalledWith(4, { operationId: "group-operation", index: 1, targetWorkId: "import-result" })
+    }
+  })
+  it("waits for the terminal search event before importing late-arriving sources", async () => {
+    let emit!: Channel
+    const make = (sourceId: string): WorkCardDto => ({ ...card("两京十五日"), workId: `cms10-source-candidate-${sourceId}-42`, categories: ["video"], availableMediaTypes: ["series"], releaseYear: 2026 })
+    mocks.client.searchSourceStart.mockImplementation(async (_request, callback) => { emit = callback!; return fresh("late-group") })
+    render(<MemoryRouter><SourceCandidates query="两京十五日" category="video" /></MemoryRouter>)
+    await waitFor(() => expect(mocks.client.searchSourceStart).toHaveBeenCalled())
+    act(() => { const first = event("late-group", 1, "source_result", [make("cms10_ikun")]); first.data.sourceId = "cms10_ikun"; emit(first) })
+    const button = screen.getByRole("button", { name: "导入媒体库：两京十五日" }) as HTMLButtonElement
+    expect(button.disabled).toBe(true)
+    fireEvent.click(button)
+    expect(mocks.client.sourceWorkImport).not.toHaveBeenCalled()
+    act(() => { const next = event("late-group", 2, "source_result", [make("cms10_modu")]); next.data.sourceId = "cms10_modu"; emit(next); emit(event("late-group", 3, "completed")) })
+    fireEvent.click(screen.getByRole("button", { name: "导入媒体库：两京十五日" }))
+    await waitFor(() => expect(mocks.client.sourceWorkImport).toHaveBeenCalledTimes(2))
+  })
   it("拒绝已完成历史的局部接入，不显示也不导入局部候选，重试后使用全新索引", async () => {
     let call = 0
     mocks.client.searchSourceStart.mockImplementation(
@@ -197,11 +291,11 @@ describe("来源订阅的索引安全与恢复", () => {
         if (request.query === "queryA") {
           // 启动返回值挂起：这些事件只能进入 Gateway 缓冲，组件尚未拿到 operationId。
           channel(event("op-A", 1, "started"))
-          channel(event("op-A", 2, "source_result", [card("late-A")]))
+          channel(event("op-A", 2, "source_result", [card("late-A", "queryA")]))
           channel(event("op-A", 3, "completed"))
           return startA.promise
         }
-        channel(event("op-B", 1, "source_result", [card("fresh-B")]))
+        channel(event("op-B", 1, "source_result", [card("fresh-B", "queryB")]))
         channel(event("op-B", 2, "completed"))
         return Promise.resolve(fresh("op-B"))
       },

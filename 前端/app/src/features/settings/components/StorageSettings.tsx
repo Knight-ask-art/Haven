@@ -42,7 +42,7 @@ export function StorageSettings({ showNotice }: { showNotice: (message: string) 
     } catch (failure) { if (alive.current) showNotice(toHavenError(failure).message) }
     finally { removeLock.current = false; if (alive.current) setRemoving(false) }
   }
-  if (view.kind === "connect") return <CloudConnectPanel key={view.accountId ?? "new"} available={available} accountId={view.accountId} onBack={() => setView({ kind: "overview" })}
+  if (view.kind === "connect") return <CloudConnectPanel key={view.accountId ?? "new"} available={available} accountId={view.accountId} onConfigurationChanged={refresh} onBack={() => setView({ kind: "overview" })}
     onAuthorized={account => { void refresh(); setView({ kind: "browse", account }) }} />
   if (view.kind === "browse") return <CloudBrowsePanel key={`${view.account.id}-${view.locationId ?? "choose"}`} account={view.account} locationId={view.locationId} onBack={() => { setView({ kind: "overview" }); void refresh() }}
     onRegistered={id => { void refresh(); setView({ kind: "browse", account: view.account, locationId: id }); showNotice("已登记云盘目录；选择 PDF 后加入媒体库") }}
@@ -55,16 +55,17 @@ export function StorageSettings({ showNotice }: { showNotice: (message: string) 
       action={<button type="button" className="storage-action" disabled={cloud.loading || cloud.busy || cloud.snapshot === null} onClick={() => setView({ kind: "connect" })}>连接 Google Drive</button>}>
       {cloud.loading && <p className="storage-message" role="status">正在读取云盘状态…</p>}
       {cloud.error && <div role="alert" className="storage-error">{cloud.error.message}<button type="button" className="storage-action" onClick={() => void refresh()}>重新读取</button></div>}
+      {cloud.failedBindingCount > 0 && !cloud.loading && <div role="alert" className="storage-error">有 {cloud.failedBindingCount} 个目录绑定未能读取，下面仅列出已读目录。<button type="button" className="storage-action" onClick={() => void cloud.reload()}>重试目录读取</button></div>}
       {cloud.snapshot?.oauthAvailable === false && !cloud.loading && !cloud.error && <p className="storage-message">当前应用未配置 Google 授权。可查看连接流程，暂不能发起授权。</p>}
       <table className="storage-table"><thead><tr><th scope="col">名称</th><th scope="col">类型</th><th scope="col">状态</th><th scope="col">操作</th></tr></thead><tbody>
         {cloud.snapshot?.accounts.length === 0 && <tr><td><strong>Google Drive</strong><span className="storage-detail">授权后添加目录，只读导入 PDF。</span></td><td>云盘</td><td>{available ? "未连接" : "未配置"}</td><td><button type="button" className="storage-action" onClick={() => setView({ kind: "connect" })}>{available ? "连接流程" : "查看连接流程"}</button></td></tr>}
-        {cloud.snapshot?.accounts.map(account => <tr key={account.id}><td><strong>{account.displayName}</strong><span className="storage-detail">Google Drive · {cloud.folders.filter(folder => folder.accountId === account.id).length} 个媒体目录</span>
+        {cloud.snapshot?.accounts.map(account => <tr key={account.id}><td><strong>{account.displayName}</strong><span className="storage-detail">Google Drive · {cloud.failedBindingCount > 0 ? "已读取 " : ""}{cloud.folders.filter(folder => folder.accountId === account.id).length} 个媒体目录</span>
           {cloud.folders.filter(folder => folder.accountId === account.id).map(folder => {
             const location = local.locations.find(item => item.locationId === folder.locationId)
             return <div key={folder.locationId} className="storage-actions"><span className="storage-detail">{location?.displayName ?? "媒体目录"}</span>
               <button type="button" className="storage-action" disabled={!account.connected || !available || removing} onClick={() => setView({ kind: "browse", account, locationId: folder.locationId })}>浏览</button>
               <button type="button" className="storage-action storage-action-danger" disabled={removing} onClick={() => setConfirmFolder(folder.locationId)}>移除</button>
-              {confirmFolder === folder.locationId && <><span className="storage-detail">只移除该目录的应用内索引。</span><button type="button" className="storage-action" onClick={() => setConfirmFolder(null)}>取消</button><button type="button" className="storage-action storage-action-danger" disabled={removing} onClick={() => void removeFolder(folder.locationId)}>确认移除</button></>}
+              {confirmFolder === folder.locationId && <><span className="storage-detail">仅从此目录入库的条目会与收藏、书签、进度及历史一起移除。共享条目、Google Drive 原文件和账户授权保留。</span><button type="button" className="storage-action" onClick={() => setConfirmFolder(null)}>取消</button><button type="button" className="storage-action storage-action-danger" disabled={removing} onClick={() => void removeFolder(folder.locationId)}>确认移除</button></>}
             </div>
           })}</td><td>Google Drive</td><td>{account.connected ? available ? "已授权 · 只读" : "已授权 · 配置未就绪" : "已断开"}</td><td><div className="storage-actions">
             {account.connected ? <button type="button" className="storage-action" disabled={!available || cloud.busy} onClick={() => setView({ kind: "browse", account })}>添加目录</button>

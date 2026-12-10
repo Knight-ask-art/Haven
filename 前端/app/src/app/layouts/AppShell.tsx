@@ -173,7 +173,7 @@ export function AppShell() {
       )}
 
       {/* Main Content Area with padding for bottom nav when present */}
-      <main className={`min-h-0 flex-1 haven-scroll ${isSettingsPage ? 'overflow-hidden' : 'overflow-y-auto'} ${mainBottomInsetClass} ${shellSidebarClass}`}>
+      <main className={`min-h-0 flex-1 haven-scroll ${isSettingsPage || isHomePage ? 'overflow-hidden' : 'overflow-y-auto'} ${mainBottomInsetClass} ${shellSidebarClass}`}>
         <Outlet />
       </main>
 

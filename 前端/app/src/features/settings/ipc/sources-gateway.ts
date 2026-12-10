@@ -34,6 +34,17 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function guardConfiguration(value: unknown): boolean {
+  if (value === undefined || value === null) return true
+  return isRecord(value) && ["opds", "feed", "komga", "kavita", "tvbox", "cms10", "m3u", "ruleBook", "ruleComic"].includes(value.protocol as string)
+    && ["url", "localFile", "tvboxSite", "ruleFile"].includes(value.inputKind as string) && typeof value.configReady === "boolean"
+    && typeof value.credentialSupported === "boolean" && (value.revision === null || typeof value.revision === "string")
+    && (value.inputKind !== "localFile" || (value.protocol === "m3u" && value.configReady && !value.credentialSupported))
+    && (value.inputKind !== "tvboxSite" || (value.protocol === "cms10" && value.configReady && !value.credentialSupported))
+    && (value.inputKind !== "ruleFile" || (["ruleBook", "ruleComic"].includes(value.protocol as string) && value.configReady && !value.credentialSupported))
+    && (!["ruleBook", "ruleComic"].includes(value.protocol as string) || value.inputKind === "ruleFile")
+}
+
 export function guardSourceRegistry(value: unknown): value is SourceRegistryDto {
   if (!isRecord(value) || value.schemaVersion !== 2 || !Array.isArray(value.sources)) {
     return false;
@@ -58,6 +69,10 @@ export function guardSourceRegistry(value: unknown): value is SourceRegistryDto 
       && SOURCE_HEALTHS.has(item.health)
       && typeof item.endpointConfigured === "boolean"
       && typeof item.credentialConfigured === "boolean"
+      && guardConfiguration(item.configuration)
+      && (!isRecord(item.configuration) || item.configuration.inputKind !== "localFile" || item.endpointConfigured === false)
+      && (!isRecord(item.configuration) || item.configuration.inputKind !== "tvboxSite" || item.endpointConfigured === false)
+      && (!isRecord(item.configuration) || item.configuration.inputKind !== "ruleFile" || item.endpointConfigured === false)
     );
   });
 }
@@ -68,12 +83,28 @@ export async function listSources(): Promise<SourceRegistryDto> {
   if (!guardSourceRegistry(value)) throw new Error("source_registry_list 返回了非法数据");
   return value;
 }
+export async function importRuleFile(request: import("@/lib/ipc/generated/wire").SourceRuleImportRequest): Promise<import("@/lib/ipc/generated/wire").SourceRuleImportResult> {
+  try {
+    const result = await getHavenClient().sourceRuleImport(request)
+    if (!isRecord(result) || result.schemaVersion !== 1 || typeof result.sourceId !== "string" || !result.sourceId || result.kind !== request.kind || result.readerMode !== (request.kind === "book" ? "continuousArticle" : "comic")) throw new Error("规则导入返回了非法数据")
+    return result
+  } catch (error) { throw toHavenError(error) }
+}
 
 export async function setSourceEnabled(
   request: SourceRegistrySetRequest,
 ): Promise<SourceRegistrySetResult> {
   try {
     return await getHavenClient().sourceRegistrySet(request);
+  } catch (error) {
+    throw toHavenError(error);
+  }
+}
+
+/** 预设地址由后端维护；前端只发出明确选择动作。 */
+export async function applyVideoSourcePreset(): Promise<SourceRegistrySetResult> {
+  try {
+    return await getHavenClient().sourceRegistryApplyVideoPreset();
   } catch (error) {
     throw toHavenError(error);
   }
@@ -155,7 +186,12 @@ export function isTvboxSourceId(sourceId: string): boolean {
 }
 
 /** `source_add` 的来源种类；与后端 `SourceAddKind` 一致，缺省为 `opds`。 */
-export type SourceAddKind = "opds" | "feed" | "komga" | "kavita";
+export type SourceAddKind = "opds" | "feed" | "komga" | "kavita" | "cms10" | "m3u";
+export async function importM3uFile(request: import("@/lib/ipc/generated/wire").SourceM3uImportRequest): Promise<import("@/lib/ipc/generated/wire").SourceM3uImportResult> {
+  const result = await getHavenClient().sourceM3uImport(request);
+  if (result.schemaVersion !== 1 || typeof result.sourceId !== "string" || !Number.isInteger(result.channelCount) || result.channelCount < 1 || result.channelCount > 5000) throw new Error("播放列表导入响应无效");
+  return result;
+}
 
 export async function addSource(request: SourceAddRequest): Promise<SourceAddResult> {
   try {
@@ -301,7 +337,9 @@ export async function previewTvboxConfig(
  * 与预览守卫同一约定：多一个键就判非法。响应的 `preview` 直接复用预览守卫，因此
  * 保存路径不会出现「预览挡住了、保存漏放行」的第二套脱敏规则。
  */
-const TVBOX_SAVE_KEYS = new Set(["schemaVersion", "sourceId", "preview"]);
+const TVBOX_SAVE_KEYS = new Set(["schemaVersion", "sourceId", "preview", "childSourceIds", "sites", "cacheSaved"]);
+const TVBOX_SITE_STATUSES = new Set(["identified", "executable_unsupported", "unknown_protocol", "request_options_unsupported", "search_disabled", "invalid_endpoint", "invalid_identity", "protocol_unavailable", "budget_exhausted"]);
+const validTvboxChildId = (value: unknown): value is string => typeof value === "string" && /^custom_cms10_[0-9a-f]{12}$/.test(value);
 
 /**
  * `tvbox_config_save` 响应守卫。
@@ -315,6 +353,23 @@ export function guardTvboxConfigSaveResult(value: unknown): value is TvboxConfig
   if (keys.length !== TVBOX_SAVE_KEYS.size) return false;
   if (!keys.every((key) => typeof key === "string" && TVBOX_SAVE_KEYS.has(key))) return false;
   const sourceId = value.sourceId;
+  if (!Array.isArray(value.childSourceIds) || value.childSourceIds.length > 32 || !value.childSourceIds.every(validTvboxChildId)
+    || new Set(value.childSourceIds).size !== value.childSourceIds.length || !Array.isArray(value.sites) || value.sites.length > 1000
+    || typeof value.cacheSaved !== "boolean") return false;
+  const children = new Set(value.childSourceIds);
+  const seenRows = new Set<number>();
+  const seenChildren = new Set<string>();
+  for (const site of value.sites) {
+    if (!isRecord(site) || Reflect.ownKeys(site).length !== 3 || !["row", "sourceId", "status"].every(key => Object.hasOwn(site, key))
+      || typeof site.row !== "number" || !Number.isInteger(site.row) || site.row < 1 || site.row > 1000 || seenRows.has(site.row)
+      || typeof site.status !== "string" || !TVBOX_SITE_STATUSES.has(site.status)) return false;
+    seenRows.add(site.row);
+    if (site.status === "identified") {
+      if (!validTvboxChildId(site.sourceId) || !children.has(site.sourceId) || seenChildren.has(site.sourceId)) return false;
+      seenChildren.add(site.sourceId);
+    } else if (site.sourceId !== null) return false;
+  }
+  if (seenChildren.size !== children.size) return false;
   return (
     value.schemaVersion === 1
     && typeof sourceId === "string"
@@ -326,11 +381,8 @@ export function guardTvboxConfigSaveResult(value: unknown): value is TvboxConfig
 }
 
 /**
- * 导入一份 TVBox / FongMi 配置：取回 → 解析 → 登记来源（默认停用）→ 缓存原文。
- *
- * 只有取回与解析都成功时才会登记来源，因此失败不会留下半成品。地址只出现在请求
- * 方向上；响应只有稳定 `sourceId` 与形态摘要。新来源默认停用 —— 本版本还没有影视
- * 搜索与播放能力，页面不应把它显示成"可用"。
+ * 识别有界的 CMS JSON 站点并原子发布父配置与独立子来源。新子来源默认停用；
+ * 协议识别不是每部作品的可播验证。响应仅含安全身份、摘要和逐项原因。
  */
 export async function saveTvboxConfig(
   request: TvboxConfigSaveRequest,

@@ -64,13 +64,13 @@ pub fn obs(
     }
 }
 
-/// 分发时会读到的配置版本（与真实分发同源）。
+/// 分发时会读到的健康版本（与真实分发同源）。
 pub async fn current_revision(registry: &SourceRegistryService, source_id: &str) -> Option<String> {
     registry
         .enabled_sources_snapshot()
         .await
         .unwrap()
-        .revisions
+        .health_revisions
         .get(source_id)
         .cloned()
 }

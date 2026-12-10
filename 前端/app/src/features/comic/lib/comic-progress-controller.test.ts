@@ -16,6 +16,15 @@ function fakeSession(mediaItemId = "0196f0d2-0000-7000-8000-000000000001"): Sess
 }
 
 describe("comic-progress-controller", () => {
+  it("blocks switching on a failed save and allows a later successful flush", async () => {
+    const failure = new Error("disk unavailable")
+    const save = vi.fn().mockRejectedValueOnce(failure).mockResolvedValue({ revision: "rev-2" })
+    const controller = createComicProgressController({ session: fakeSession(), totalPages: 45, save })
+    controller.pageChange(8)
+    await expect(controller.flushStrict()).rejects.toBe(failure)
+    await expect(controller.flushStrict()).resolves.toBeUndefined()
+    expect(save.mock.calls[1][0].locator.data.pageIndex).toBe(7)
+  })
   it("throttles page changes and flushes on cleanup", async () => {
     const saved: ProgressSaveRequest[] = []
     const save = vi.fn(async (req: ProgressSaveRequest): Promise<ProgressSaveResult> => {

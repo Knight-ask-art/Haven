@@ -4,4 +4,4 @@
  * `history_list` 请求（契约 §23.1）：最近活跃历史。
  * `limit` 为 None 时由后端取默认上限（MAX_LIMIT）。
  */
-export type HistoryListRequest = { limit: number | null, };
+export type HistoryListRequest = { limit: number | null, offset?: number, };

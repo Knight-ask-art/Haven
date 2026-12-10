@@ -20,6 +20,9 @@ import type {
   AgentSettingsProposalRejectRequest,
   AiSettingsRecommendationGenerateRequest,
   AgentSettingsProposalGetResultDto,
+  AiConversationDto,
+  AiConversationSaveRequest,
+  AgentTraceGetResultDto,
 } from "@/lib/ipc/generated/wire"
 import {
   AiAssistantDialog,
@@ -264,35 +267,35 @@ describe("栖伴纯逻辑", () => {
 
   it("轨迹节点状态覆盖 idle / 运行 / 等待 / 已应用 / 已拒绝 / 冲突 / 失败", () => {
     expect(traceNodeStatuses({ status: "idle", traceRevealed: 0 })).toEqual([
-      "pending", "pending", "pending", "pending", "pending",
+      "pending", "pending",
     ])
     expect(traceNodeStatuses({ status: "drafting", traceRevealed: 0 })).toEqual([
-      "active", "pending", "pending", "pending", "pending",
+      "active", "pending",
     ])
-    expect(traceNodeStatuses({ status: "drafting", traceRevealed: 2 })).toEqual([
-      "complete", "complete", "active", "pending", "pending",
+    expect(traceNodeStatuses({ status: "drafting", traceRevealed: 0 })).toEqual([
+      "active", "pending",
     ])
     expect(traceNodeStatuses({ status: "proposal", traceRevealed: 4 })).toEqual([
-      "complete", "complete", "complete", "complete", "active",
+      "complete", "active",
     ])
     expect(traceNodeStatuses({ status: "applied", traceRevealed: 4 })).toEqual([
-      "complete", "complete", "complete", "complete", "complete",
+      "complete", "complete",
     ])
     expect(traceNodeStatuses({ status: "rejected", traceRevealed: 4 })).toEqual([
-      "complete", "complete", "complete", "complete", "skipped",
+      "complete", "skipped",
     ])
     expect(traceNodeStatuses({ status: "conflict", traceRevealed: 4 })).toEqual([
-      "complete", "complete", "complete", "complete", "conflict",
+      "complete", "conflict",
     ])
     // 失败不是冲突：提案生成失败落在提案节点，应用失败落在批准节点。
-    expect(traceNodeStatuses({ status: "failed", traceRevealed: 3, failedStage: "proposal" })).toEqual([
-      "complete", "complete", "complete", "failed", "pending",
+    expect(traceNodeStatuses({ status: "failed", traceRevealed: 0, failedStage: "proposal" })).toEqual([
+      "failed", "pending",
     ])
     expect(traceNodeStatuses({ status: "failed", traceRevealed: 4, failedStage: "apply" })).toEqual([
-      "complete", "complete", "complete", "complete", "failed",
+      "complete", "failed",
     ])
     expect(traceNodeStatuses({ status: "failed", traceRevealed: 4, failedStage: null })).toEqual([
-      "complete", "complete", "complete", "complete", "failed",
+      "complete", "failed",
     ])
   })
 })
@@ -367,12 +370,12 @@ describe("栖伴 Dialog 语义与分区导航", () => {
     fireEvent.click(screen.getByRole("tab", { name: "执行轨迹" }))
     expect(screen.getByRole("tab", { name: "执行轨迹" }).getAttribute("aria-selected")).toBe("true")
     expect(screen.getByRole("list", { name: "执行轨迹节点" })).toBeTruthy()
-    expect(screen.getByText("读取设备能力")).toBeTruthy()
-    expect(screen.getByText("等待用户批准")).toBeTruthy()
+    expect(screen.queryByText("读取设备能力")).toBeNull()
+    expect(screen.queryByText("等待用户批准")).toBeNull()
 
     // 轨迹只包含只读步骤元数据，不出现本机路径、查询语句或密钥字段。
     const traceText = screen.getByRole("list", { name: "执行轨迹节点" }).textContent ?? ""
-    expect(traceText).toMatch(/只读/)
+    expect(traceText).toBe("")
     expect(traceText).not.toMatch(/[A-Za-z]:\\/)
     expect(traceText).not.toMatch(/SELECT |api[_-]?key/i)
 
@@ -398,6 +401,22 @@ describe("栖伴 Dialog 语义与分区导航", () => {
 })
 
 describe("栖伴提案状态机", () => {
+  it("新会话清空执行记录，同时保留已生成的提案历史", async () => {
+    renderDialog({ embedded: true, previewOnly: true })
+    fireEvent.click(screen.getByRole("button", { name: "优化阅读" }))
+    await waitFor(() => expect(proposalRegion()).toBeTruthy())
+    fireEvent.click(screen.getByRole("button", { name: "执行记录" }))
+    expect(screen.getByLabelText("生成设置提案：已完成")).toBeTruthy()
+    fireEvent.click(screen.getByRole("button", { name: "新会话" }))
+    fireEvent.click(screen.getByRole("button", { name: "执行记录" }))
+    expect(within(screen.getByRole("list", { name: "执行轨迹节点" })).queryAllByRole("listitem")).toHaveLength(0)
+    fireEvent.click(screen.getByRole("button", { name: "提案历史" }))
+    expect(screen.getByText("阅读排版优化")).toBeTruthy()
+    fireEvent.click(within(screen.getByRole("region", { name: "当前工作台会话历史" })).getByRole("button", { name: "优化阅读" }))
+    fireEvent.click(screen.getByRole("button", { name: "执行记录" }))
+    expect(screen.getByLabelText("生成设置提案：已完成")).toBeTruthy()
+  })
+
   it("快捷操作进入 proposal 状态：三项改动、作用域、digest 与三个操作", async () => {
     renderDialog({ previewOnly: true })
     await openProposal()
@@ -448,19 +467,10 @@ describe("栖伴提案状态机", () => {
   })
 
   it("轨迹在批准前停在运行/等待态，批准后才推进到完成", async () => {
-    renderDialog({ previewOnly: true, traceStepMs: 100_000 })
-    fireEvent.click(screen.getByRole("button", { name: "优化阅读" }))
-    fireEvent.click(screen.getByRole("tab", { name: "执行轨迹" }))
-
-    expect(screen.getByLabelText("读取设备能力：进行中")).toBeTruthy()
-    expect(screen.getByLabelText("生成设置提案：待处理")).toBeTruthy()
-    expect(screen.queryByRole("button", { name: "批准并应用" })).toBeNull()
-    cleanup()
-
     renderDialog({ previewOnly: true })
     await openProposal()
     fireEvent.click(screen.getByRole("tab", { name: "执行轨迹" }))
-    expect(screen.getByLabelText("读取设置快照：已完成")).toBeTruthy()
+    expect(screen.getByLabelText("生成设置提案：已完成")).toBeTruthy()
     expect(screen.getByLabelText("等待用户批准：进行中")).toBeTruthy()
 
     fireEvent.click(screen.getByRole("button", { name: "批准并应用" }))
@@ -681,7 +691,7 @@ describe("栖伴提案状态机", () => {
 
     fireEvent.click(screen.getByRole("tab", { name: "执行轨迹" }))
     expect(screen.getByLabelText("生成设置提案：失败")).toBeTruthy()
-    expect(screen.getByLabelText("未进入批准：待处理")).toBeTruthy()
+    expect(screen.queryByLabelText("未进入批准：待处理")).toBeNull()
     expect(screen.queryByLabelText(/需要处理/)).toBeNull()
     expect(screen.queryByText("等待用户批准")).toBeNull()
   })
@@ -1338,5 +1348,418 @@ describe("正式嵌入式 AI 工作台", () => {
     fireEvent.keyDown(input, { key: "Enter" })
     expect(input.value).toBe(long)
     expect(screen.queryByRole("region", { name: "设置提案" })).toBeNull()
+  })
+})
+
+/**
+ * 会话历史的假后端：与 Rust 侧同一套语义（revision CAS、消息 id 派生、轮次连续），
+ * 只是把行存在内存 Map 里；用于前端重挂载验证，不能替代真实数据库或桌面进程重启验收。
+ */
+function historyClient(store = new Map<string, AiConversationDto>(), overrides: Partial<AiAssistantAgentClient> = {}) {
+  const summarize = (conversation: AiConversationDto) => ({
+    conversationId: conversation.conversationId,
+    title: conversation.title,
+    revision: conversation.revision,
+    messageCount: conversation.messages.length,
+    lastMessagePreview: conversation.messages.at(-1)?.text.slice(0, 80) ?? null,
+    updatedAt: conversation.updatedAt,
+  })
+  const client = fakeClient({
+    aiConversationList: vi.fn(async () => ({
+      schemaVersion: 1 as const,
+      conversations: [...store.values()].map(summarize),
+    })),
+    aiConversationGet: vi.fn(async (request: { conversationId: string }) => store.get(request.conversationId) ?? null),
+    aiConversationSave: vi.fn(async (request: AiConversationSaveRequest) => {
+      const existing = store.get(request.conversationId)
+      const matches = request.expectedRevision === null
+        ? existing === undefined
+        : existing?.revision === request.expectedRevision
+      if (!matches) {
+        throw new HavenError({
+          code: "REVISION_CONFLICT",
+          userMessage: "会话已在别处更新，本次保存没有写入任何内容。请重新读取后再保存。",
+          retryable: false,
+        })
+      }
+      const now = new Date().toISOString()
+      let turn = 0
+      let previousRequest: string | null = null
+      const assistantOrdinals = new Map<string, number>()
+      const messages = request.messages.map((input, index) => {
+        if (previousRequest !== input.requestId) {
+          turn += 1
+          previousRequest = input.requestId
+          assistantOrdinals.set(input.requestId, 0)
+        }
+        const ordinal = input.role === "user" ? 1 : (assistantOrdinals.get(input.requestId) ?? 0) + 1
+        if (input.role === "assistant") assistantOrdinals.set(input.requestId, ordinal)
+        const messageId = `${input.requestId}-${input.role}-${ordinal}`
+        return {
+          messageId,
+          requestId: input.requestId,
+          turn,
+          sequence: index + 1,
+          role: input.role,
+          text: input.text,
+          status: input.status,
+          proposalId: input.proposalId,
+          redacted: false,
+          createdAt: existing?.messages.find((message) => message.messageId === messageId)?.createdAt ?? now,
+        }
+      })
+      const saved: AiConversationDto = {
+        schemaVersion: 1,
+        conversationId: request.conversationId,
+        title: request.title,
+        revision: (request.expectedRevision ?? 0) + 1,
+        pendingRequestId: request.pendingRequestId,
+        createdAt: existing?.createdAt ?? now,
+        updatedAt: now,
+        messages,
+      }
+      store.set(saved.conversationId, saved)
+      return { schemaVersion: 1 as const, conversation: saved }
+    }),
+    aiConversationDelete: vi.fn(async (request: { conversationId: string }) => ({
+      schemaVersion: 1 as const,
+      removed: store.delete(request.conversationId) ? 1 : 0,
+    })),
+    aiConversationClear: vi.fn(async () => {
+      const removed = store.size
+      store.clear()
+      return { schemaVersion: 1 as const, removed }
+    }),
+    ...overrides,
+  })
+  return { client, store }
+}
+
+/** 预置一条已保存会话（模拟上一次运行留下的记录）。 */
+function seedConversation(store: Map<string, AiConversationDto>, text: string): AiConversationDto {
+  const conversationId = crypto.randomUUID()
+  const requestId = crypto.randomUUID()
+  const saved: AiConversationDto = {
+    schemaVersion: 1,
+    conversationId,
+    title: text,
+    revision: 1,
+    pendingRequestId: null,
+    createdAt: "2026-11-28T09:00:00Z",
+    updatedAt: "2026-11-28T09:00:00Z",
+    messages: [
+      {
+        messageId: `${requestId}-user-1`,
+        requestId,
+        turn: 1,
+        sequence: 1,
+        role: "user",
+        text,
+        status: "complete",
+        proposalId: null,
+        redacted: false,
+        createdAt: "2026-11-28T09:00:00Z",
+      },
+    ],
+  }
+  store.set(conversationId, saved)
+  return saved
+}
+
+describe("AI 工作台会话历史（本机持久化）", () => {
+  it.each([false, true])("保存轮次与后端请求及轨迹共用同一 requestId，provider=%s", async (provider) => {
+    const store = new Map<string, AiConversationDto>()
+    let backendRequestId = ""
+    const capture = (request: { sessionId: string; requestId: string }) => {
+      backendRequestId = request.requestId
+      const snapshot = store.get(request.sessionId)!
+      expect(snapshot.pendingRequestId).toBe(request.requestId)
+      expect(snapshot.messages.at(-1)?.requestId).toBe(request.requestId)
+    }
+    const { client } = historyClient(store, {
+      ...(provider ? {
+        aiSettingsRecommendationGenerate: vi.fn(async (request: AiSettingsRecommendationGenerateRequest) => {
+          capture(request)
+          return { schemaVersion: 1, profileId: "gw-primary", modelId: "reader-chat-1", explanation: null, recommendedPatch: { fontSize: "large" }, proposal: proposalDto() }
+        }) as AiAssistantAgentClient["aiSettingsRecommendationGenerate"],
+      } : {
+        agentSettingsProposalCreate: vi.fn(async (request: AgentSettingsProposalCreateRequest) => { capture(request); return proposalDto() }),
+      }),
+      agentTraceGet: vi.fn(async ({ sessionId }: { sessionId: string }): Promise<AgentTraceGetResultDto> => ({ schemaVersion: 1, sessionId, events: [{ sessionId, requestId: backendRequestId, contextId: crypto.randomUUID(), contextHash: "a".repeat(64), sequence: 1, kind: "waiting_for_approval", durationMs: null, occurredAt: "2026-12-01T10:00:00Z" }] })),
+    })
+    renderDialog({ client, profileId: provider ? "gw-primary" : undefined, embedded: true })
+    fireEvent.click(screen.getByRole("button", { name: "优化阅读" }))
+    await screen.findByRole("region", { name: "设置提案" })
+    await waitFor(() => expect([...store.values()][0].messages.filter((m) => m.requestId === backendRequestId)).toHaveLength(2))
+    fireEvent.click(screen.getByRole("button", { name: "执行记录" }))
+    await screen.findByRole("region", { name: `请求 ${backendRequestId}` })
+  })
+
+  it("保存对话并在重新挂载后从本机恢复，不重放任何请求", async () => {
+    const { client, store } = historyClient()
+    const first = renderDialog({ client, embedded: true })
+    fireEvent.click(screen.getByRole("button", { name: "优化阅读" }))
+    await screen.findByRole("region", { name: "设置提案" })
+    await waitFor(() => expect(store.size).toBe(1))
+    const saved = [...store.values()][0]
+    expect(saved.messages.some((message) => message.role === "user" && message.text === "优化阅读")).toBe(true)
+    first.unmount()
+
+    // 重新打开（同一份"数据库"）：对话从本机恢复。
+    renderDialog({ client, embedded: true })
+    await waitFor(() => expect(screen.getByText("优化阅读")).toBeTruthy())
+    // 恢复只是还原文本：没有任何一次新的提案生成。
+    expect(vi.mocked(client.agentSettingsProposalCreate).mock.calls.length).toBe(1)
+  })
+
+  it("切换会话会换成那条会话的消息，执行轨迹跟随所选会话", async () => {
+    const { client, store } = historyClient()
+    const older = seedConversation(store, "把行高调大")
+    const newer = seedConversation(store, "换个主题")
+    const trace = vi.fn(async (request: { sessionId: string }) => ({
+      schemaVersion: 1 as const,
+      sessionId: request.sessionId,
+      events: [],
+    }))
+    renderDialog({ client: { ...client, agentTraceGet: trace } as AiAssistantAgentClient, embedded: true })
+
+    fireEvent.click(screen.getByRole("button", { name: "提案历史" }))
+    const history = await screen.findByRole("region", { name: "本机会话历史" })
+    fireEvent.click(within(history).getByText("换个主题"))
+    await waitFor(() => expect(screen.getByText("换个主题")).toBeTruthy())
+
+    fireEvent.click(screen.getByRole("button", { name: "执行记录" }))
+    await waitFor(() => expect(trace).toHaveBeenCalled())
+    expect(vi.mocked(trace).mock.calls.at(-1)?.[0]).toEqual({ sessionId: newer.conversationId, scope: "workbench" })
+    expect(older.conversationId).not.toBe(newer.conversationId)
+  })
+
+  it("迟到的轨迹不会泄漏到另一会话，后端事件按请求展示", async () => {
+    const { client, store } = historyClient()
+    const older = seedConversation(store, "旧轨迹会话")
+    seedConversation(store, "新轨迹会话")
+    let finishOld!: (value: AgentTraceGetResultDto) => void
+    const oldResult = new Promise<AgentTraceGetResultDto>((resolve) => { finishOld = resolve })
+    const response = (sessionId: string, requestId: string): AgentTraceGetResultDto => ({
+      schemaVersion: 1, sessionId, events: [{ sessionId, requestId, contextId: crypto.randomUUID(), contextHash: "a".repeat(64), sequence: 1, kind: "provider_request", durationMs: 7, occurredAt: "2026-12-01T10:00:00Z" }],
+    })
+    const trace = vi.fn(({ sessionId }: { sessionId: string }) => sessionId === older.conversationId ? oldResult : Promise.resolve(response(sessionId, "new-request")))
+    renderDialog({ client: { ...client, agentTraceGet: trace } as AiAssistantAgentClient, embedded: true })
+    fireEvent.click(screen.getByRole("button", { name: "提案历史" }))
+    let history = await screen.findByRole("region", { name: "本机会话历史" })
+    fireEvent.click(within(history).getByText("旧轨迹会话"))
+    await waitFor(() => expect(screen.getAllByText("旧轨迹会话").length).toBeGreaterThan(0))
+    fireEvent.click(screen.getByRole("button", { name: "执行记录" }))
+    await waitFor(() => expect(trace).toHaveBeenCalledWith({ sessionId: older.conversationId, scope: "workbench" }))
+    fireEvent.click(screen.getByRole("button", { name: "提案历史" }))
+    history = await screen.findByRole("region", { name: "本机会话历史" })
+    fireEvent.click(within(history).getByText("新轨迹会话"))
+    await waitFor(() => expect(screen.getAllByText("新轨迹会话").length).toBeGreaterThan(0))
+    fireEvent.click(screen.getByRole("button", { name: "执行记录" }))
+    await screen.findByRole("region", { name: "请求 new-request" })
+    await act(async () => { finishOld(response(older.conversationId, "old-request")); await oldResult })
+    expect(screen.queryByRole("region", { name: "请求 old-request" })).toBeNull()
+    expect(screen.getByText("记录不完整，未确认最终结果")).toBeTruthy()
+    expect(screen.getByText(/耗时 7 ms/)).toBeTruthy()
+  })
+
+  it("迟到的读取不会覆盖用户已经开始的新一轮对话", async () => {
+    const { client } = historyClient()
+    let release!: (value: AiConversationDto | null) => void
+    const slow = new Promise<AiConversationDto | null>((resolve) => { release = resolve })
+    const get = vi.fn((_request: { conversationId: string }) => slow)
+    renderDialog({ client: { ...client, aiConversationGet: get } as AiAssistantAgentClient, embedded: true })
+
+    // 首屏读取还没回来，用户已经发出了新的一轮。
+    fireEvent.click(screen.getByRole("button", { name: "优化阅读" }))
+    await screen.findByRole("region", { name: "设置提案" })
+    const requestedId = vi.mocked(get).mock.calls[0]?.[0]?.conversationId as string
+    await act(async () =>
+      release({
+        schemaVersion: 1,
+        conversationId: requestedId,
+        title: "旧会话内容",
+        revision: 1,
+        pendingRequestId: null,
+        createdAt: "2026-11-28T09:00:00Z",
+        updatedAt: "2026-11-28T09:00:00Z",
+        messages: [
+          {
+            messageId: `${crypto.randomUUID()}-user-1`,
+            requestId: crypto.randomUUID(),
+            turn: 1,
+            sequence: 1,
+            role: "user",
+            text: "旧会话内容",
+            status: "complete",
+            proposalId: null,
+            redacted: false,
+            createdAt: "2026-11-28T09:00:00Z",
+          },
+        ],
+      }),
+    )
+
+    // 迟到的旧快照没有覆盖界面：仍然只有本次对话的消息。
+    expect(screen.queryByText("旧会话内容")).toBeNull()
+    expect(screen.getAllByText("优化阅读").length).toBeGreaterThan(0)
+  })
+
+  it.each([false, true])("恢复中断消息仅允许未脱敏原文显式重试，redacted=%s", async (redacted) => {
+    const { client, store } = historyClient()
+    const conversationId = crypto.randomUUID()
+    const requestId = crypto.randomUUID()
+    store.set(conversationId, {
+      schemaVersion: 1,
+      conversationId,
+      title: "优化阅读",
+      revision: 1,
+      pendingRequestId: requestId,
+      createdAt: "2026-11-28T09:00:00Z",
+      updatedAt: "2026-11-28T09:00:00Z",
+      messages: [
+        {
+          messageId: `${requestId}-user-1`,
+          requestId,
+          turn: 1,
+          sequence: 1,
+          role: "user",
+          text: "优化阅读",
+          status: "complete",
+          proposalId: null,
+          redacted,
+          createdAt: "2026-11-28T09:00:00Z",
+        },
+      ],
+    })
+    // 工作台首屏用它的会话 id 读取；把第一个随机 id 固定成已保存的会话。
+    vi.spyOn(crypto, "randomUUID").mockReturnValueOnce(conversationId)
+    renderDialog({ client, embedded: true })
+
+    await waitFor(() => expect(screen.getByText(/上一轮生成没有完成/)).toBeTruthy())
+    // 读取快照本身没有重放请求。
+    expect(client.agentSettingsProposalCreate).not.toHaveBeenCalled()
+    if (redacted) {
+      expect(screen.queryByRole("button", { name: "重试这一轮" })).toBeNull()
+      expect(screen.getByText(/请在下方重新描述后发送/)).toBeTruthy()
+      return
+    }
+    fireEvent.click(screen.getByRole("button", { name: "重试这一轮" }))
+    await waitFor(() => expect(client.agentSettingsProposalCreate).toHaveBeenCalledTimes(1))
+    expect(vi.mocked(client.agentSettingsProposalCreate).mock.calls[0]?.[0].requestId).toBe(requestId)
+    const pendingSave = vi.mocked(client.aiConversationSave!).mock.calls.find(([request]) => request.pendingRequestId === requestId)?.[0]
+    expect(pendingSave?.messages.at(-1)?.requestId).toBe(requestId)
+  })
+
+  it("保存失败时显示错误，不静默吞掉", async () => {
+    const { client } = historyClient(new Map(), {
+      aiConversationSave: vi.fn(async () => {
+        throw new HavenError({
+          code: "DATABASE_ERROR",
+          userMessage: "本机数据库写入失败",
+          retryable: true,
+        })
+      }),
+    })
+    renderDialog({ client, embedded: true })
+    fireEvent.click(screen.getByRole("button", { name: "优化阅读" }))
+
+    const alert = await screen.findByRole("alert", { name: "会话保存失败" })
+    expect(alert.textContent).toContain("本机数据库写入失败")
+    expect(screen.getByRole("button", { name: "新会话" }).hasAttribute("disabled")).toBe(true)
+    const attempts = vi.mocked(client.aiConversationSave!).mock.calls.length
+    fireEvent.click(screen.getByRole("button", { name: "重试保存当前会话" }))
+    await waitFor(() => expect(vi.mocked(client.aiConversationSave!).mock.calls.length).toBeGreaterThan(attempts))
+    await screen.findByRole("button", { name: "放弃未保存内容并新建会话" })
+    fireEvent.click(screen.getByRole("button", { name: "放弃未保存内容并新建会话" }))
+    await waitFor(() => expect(screen.queryByRole("alert", { name: "会话保存失败" })).toBeNull())
+    expect(screen.getByRole("button", { name: "新会话" }).hasAttribute("disabled")).toBe(false)
+  })
+
+  it("删除当前会话后回到空白工作台，并移除列表项", async () => {
+    const { client, store } = historyClient()
+    seedConversation(store, "待删除的会话")
+    renderDialog({ client, embedded: true })
+
+    fireEvent.click(screen.getByRole("button", { name: "提案历史" }))
+    const history = await screen.findByRole("region", { name: "本机会话历史" })
+    fireEvent.click(within(history).getByRole("button", { name: "删除会话：待删除的会话" }))
+
+    await waitFor(() => expect(screen.queryByText("待删除的会话")).toBeNull())
+    expect(store.size).toBe(0)
+  })
+
+  it("清除全部会话后列表为空且不再声称有历史", async () => {
+    const { client, store } = historyClient()
+    seedConversation(store, "一")
+    seedConversation(store, "二")
+    renderDialog({ client, embedded: true })
+
+    fireEvent.click(screen.getByRole("button", { name: "提案历史" }))
+    await screen.findByRole("region", { name: "本机会话历史" })
+    fireEvent.click(screen.getByRole("button", { name: "清除全部会话" }))
+    expect(store.size).toBe(2)
+    fireEvent.click(screen.getByRole("button", { name: "确认清除全部会话" }))
+
+    await waitFor(() => expect(store.size).toBe(0))
+    expect(screen.getByText("还没有保存过会话。发送第一条消息后会自动保存在本机。")).toBeTruthy()
+  })
+  it("生成期间历史删除与清空禁用，不会把回复串入空会话", async () => {
+    const { client, store } = historyClient(new Map(), { agentSettingsContextGet: vi.fn(() => new Promise<never>(() => undefined)) })
+    seedConversation(store, "保留的会话")
+    renderDialog({ client, embedded: true })
+    fireEvent.click(screen.getByRole("button", { name: "优化阅读" }))
+    fireEvent.click(screen.getByRole("button", { name: "提案历史" }))
+    const history = await screen.findByRole("region", { name: "本机会话历史" })
+    const remove = within(history).getByRole("button", { name: "删除会话：保留的会话" })
+    const clear = within(history).getByRole("button", { name: "清除全部会话" })
+    expect(remove.hasAttribute("disabled")).toBe(true)
+    expect(clear.hasAttribute("disabled")).toBe(true)
+    fireEvent.click(remove); fireEvent.click(clear)
+    expect(client.aiConversationDelete).not.toHaveBeenCalled()
+    expect(client.aiConversationClear).not.toHaveBeenCalled()
+  })
+  it.each(["remove", "clearAll"] as const)("旧 %s 完成不会重置重新打开后的新对话", async (operation) => {
+    let finish!: (value: { schemaVersion: 1; removed: number }) => void
+    const pending = new Promise<{ schemaVersion: 1; removed: number }>((resolve) => { finish = resolve })
+    const { client, store } = historyClient(new Map(), { aiConversationDelete: vi.fn(() => pending), aiConversationClear: vi.fn(() => pending) })
+    const saved = seedConversation(store, "旧会话")
+    vi.spyOn(crypto, "randomUUID").mockReturnValueOnce(saved.conversationId as ReturnType<typeof crypto.randomUUID>)
+    const view = renderDialog({ client, embedded: true })
+    await screen.findAllByText("旧会话")
+    fireEvent.click(screen.getByRole("button", { name: "提案历史" }))
+    const history = await screen.findByRole("region", { name: "本机会话历史" })
+    if (operation === "remove") fireEvent.click(within(history).getByRole("button", { name: "删除会话：旧会话" }))
+    else { fireEvent.click(within(history).getByRole("button", { name: "清除全部会话" })); fireEvent.click(within(history).getByRole("button", { name: "确认清除全部会话" })) }
+    view.rerender(<AiAssistantDialog open={false} embedded client={client} traceStepMs={0} onOpenChange={view.onOpenChange} />)
+    view.rerender(<AiAssistantDialog open embedded client={client} traceStepMs={0} onOpenChange={view.onOpenChange} />)
+    fireEvent.click(screen.getByRole("button", { name: "新会话" }))
+    fireEvent.click(screen.getByRole("button", { name: "优化阅读" }))
+    // The new turn waits for the serialized history queue before backend work.
+    expect(screen.queryByRole("region", { name: "设置提案" })).toBeNull()
+    await act(async () => { if (operation === "clearAll") store.clear(); else store.delete(saved.conversationId); finish({ schemaVersion: 1, removed: 1 }); await pending })
+    await waitFor(() => expect(screen.getByRole("region", { name: "设置提案" })).toBeTruthy())
+    expect(screen.getAllByText("优化阅读").length).toBeGreaterThan(0)
+  })
+  it.each(["remove", "clearAll"] as const)("%s 成功后清除被删除会话的保存错误", async (operation) => {
+    const { client, store } = historyClient(new Map(), { aiConversationSave: vi.fn(async () => { throw new HavenError({ code: "DATABASE_ERROR", userMessage: "保存失败", retryable: true }) }) })
+    const saved = seedConversation(store, "待处理会话")
+    vi.spyOn(crypto, "randomUUID").mockReturnValueOnce(saved.conversationId as ReturnType<typeof crypto.randomUUID>)
+    renderDialog({ client, embedded: true })
+    await screen.findAllByText("待处理会话")
+    const input = screen.getByLabelText("描述你想要的设置改动")
+    fireEvent.change(input, { target: { value: "优化阅读" } })
+    fireEvent.keyDown(input, { key: "Enter" })
+    await screen.findByRole("alert", { name: "会话保存失败" })
+    await screen.findByText("提案生成失败")
+    expect(screen.queryByRole("region", { name: "设置提案" })).toBeNull()
+    expect(client.agentSettingsProposalCreate).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole("button", { name: "提案历史" }))
+    const history = await screen.findByRole("region", { name: "本机会话历史" })
+    if (operation === "remove") fireEvent.click(within(history).getByRole("button", { name: "删除会话：待处理会话" }))
+    else { fireEvent.click(within(history).getByRole("button", { name: "清除全部会话" })); fireEvent.click(within(history).getByRole("button", { name: "确认清除全部会话" })) }
+    await waitFor(() => expect(store.size).toBe(0))
+    await waitFor(() => expect(screen.queryByRole("alert", { name: "会话保存失败" })).toBeNull())
+    expect(screen.getByRole("button", { name: "新会话" }).hasAttribute("disabled")).toBe(false)
   })
 })

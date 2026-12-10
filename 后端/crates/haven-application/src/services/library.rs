@@ -26,6 +26,9 @@ pub struct LibraryService {
 }
 
 impl LibraryService {
+    pub async fn remove(&self, work_id: haven_domain::ids::WorkId) -> Result<bool, AppError> {
+        self.ports.remove_from_library(work_id).await
+    }
     pub fn new(ports: Arc<dyn LibraryPorts>) -> Self {
         Self {
             ports,
@@ -286,13 +289,20 @@ impl LibraryService {
                     // updated-time heuristic.
                     (progress.last_active_at, progress.id)
                 });
-            items.push(work_card(&WorkCardInput {
+            let mut card = work_card(&WorkCardInput {
                 work,
                 editions: &work_editions,
                 media_items: &work_media,
                 progress,
                 favorite: favorites.contains(&FavoriteTarget::Work(work.id)),
-            })?);
+            })?;
+            crate::mapper::work_card::enrich_source_categories(
+                &mut card,
+                self.ports.as_ref(),
+                work.id,
+            )
+            .await?;
+            items.push(card);
         }
         Ok(items)
     }
@@ -341,13 +351,16 @@ impl LibraryService {
             .is_favorite(&haven_domain::entities::FavoriteTarget::Work(work.id))
             .await?;
 
-        work_card(&WorkCardInput {
+        let mut card = work_card(&WorkCardInput {
             work,
             editions: &editions,
             media_items: &media_items,
             progress: progress.as_ref(),
             favorite,
-        })
+        })?;
+        crate::mapper::work_card::enrich_source_categories(&mut card, self.ports.as_ref(), work.id)
+            .await?;
+        Ok(card)
     }
 }
 

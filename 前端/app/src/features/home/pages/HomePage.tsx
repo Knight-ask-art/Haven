@@ -1,4 +1,4 @@
-import { useState, useSyncExternalStore } from "react"
+import { useRef, useState, useSyncExternalStore } from "react"
 import { Link } from "react-router"
 import {
   ArrowUpRight,
@@ -10,6 +10,8 @@ import { HavenMascot } from "../components/mascot"
 import { HOME_WALLPAPER_SURFACE_CLASS, useSystemPreference } from "@/features/settings/lib/appearance-runtime"
 import { getSettingsRuntimeSnapshot, publishSettingsRuntimeValue, subscribeSettingsRuntime } from "@/features/settings/lib/settings-runtime-state"
 import { settingsGateway } from "@/features/settings/ipc/gateway"
+import { FirstContentEntry } from "@/features/onboarding/FirstContentEntry"
+import "./home-page.css"
 
 const navLinks = [
   { label: "首页", to: "/" },
@@ -37,6 +39,8 @@ const HOME_FOREGROUND_CLASS = "text-foreground"
 export function HomePage() {
   const settings = useSyncExternalStore(subscribeSettingsRuntime, getSettingsRuntimeSnapshot, getSettingsRuntimeSnapshot)
   const [isUpdatingTheme, setIsUpdatingTheme] = useState(false)
+  const themePending = useRef(false)
+  const [themeError, setThemeError] = useState(false)
   // 与 settings-runtime-state 的 applyTheme 用同一份判断：`system` 与 `custom` 都跟随
   // 系统明暗（自定义主题自带浅色/深色两套调色板），所以这里也必须跟随，否则首页会在
   // 系统深色下继续用浅色文案与浅色背景。
@@ -45,9 +49,11 @@ export function HomePage() {
   const isDark = theme === "dark" || ((theme === "system" || theme === "custom") && prefersDark)
 
   const toggleTheme = () => {
-    if (isUpdatingTheme) return
+    if (themePending.current) return
+    themePending.current = true
     const nextTheme = isDark ? "light" : "dark"
     setIsUpdatingTheme(true)
+    setThemeError(false)
     void settingsGateway.settingsGet("appearance")
       .then((current) => settingsGateway.settingsUpdate({
         section: "appearance",
@@ -55,13 +61,13 @@ export function HomePage() {
         patch: { section: "appearance", theme: nextTheme },
       }))
       .then((result) => publishSettingsRuntimeValue(result.value))
-      .catch(() => undefined)
-      .finally(() => setIsUpdatingTheme(false))
+      .catch(() => setThemeError(true))
+      .finally(() => { themePending.current = false; setIsUpdatingTheme(false) })
   }
 
   return (
     <div className={cn(
-      "relative flex min-h-full flex-col overflow-hidden transition-colors duration-500",
+      "haven-home relative flex h-full min-h-0 flex-col overflow-hidden transition-colors duration-500",
       // 选中首页壁纸时这块不透明背景要让开，壁纸才透得出来：AppShell 把媒体层挂在
       // shell 的 -z-10 上，本层的底色是唯一压住它的东西。规则见 index.css 的
       // [data-haven-wallpaper="true"] .haven-wallpaper-surface ——没有壁纸时属性是
@@ -115,7 +121,7 @@ export function HomePage() {
           ))}
         </nav>
 
-        <div className="flex items-center gap-[8px]">
+        <div className="relative flex items-center gap-[8px]">
           <button
             type="button"
             onClick={toggleTheme}
@@ -128,11 +134,14 @@ export function HomePage() {
           >
             {isDark ? <Sun size={18} className="shrink-0" /> : <Moon size={18} className="shrink-0" />}
           </button>
+          {themeError && <p role="alert" className="absolute right-0 top-full mt-[8px] w-[210px] rounded-[8px] border border-border bg-background p-[12px] text-xs text-foreground">
+            主题切换失败，原主题已保留。<button type="button" onClick={toggleTheme} className="ml-[8px] font-semibold underline">重试</button>
+          </p>}
         </div>
       </header>
 
       <main id="main-content" className="relative z-10 mx-auto flex w-full max-w-[1440px] flex-1 flex-col px-6 pb-10 sm:px-10 lg:px-14">
-        <section className="flex flex-1 flex-col justify-center py-[24px] sm:py-[32px]">
+        <section className="haven-home__hero flex min-h-0 flex-1 flex-col justify-center">
           <div className="w-full">
             <p className={cn(
               "max-w-xl text-sm leading-7 sm:text-base",
@@ -141,7 +150,7 @@ export function HomePage() {
               收藏影视、图书、漫画与资料，也收藏那些值得再次回到的时刻。
             </p>
 
-            <div className="mt-10 flex flex-col">
+            <div className="haven-home__title flex flex-col">
               <span className={cn(
                 "text-[clamp(3.5rem,16vh,10rem)] font-semibold leading-[0.82] tracking-[-0.09em]",
                 isDark ? "text-white" : "text-[#1d1d1f]"
@@ -156,7 +165,7 @@ export function HomePage() {
               </span>
             </div>
 
-            <div className="mt-[48px] grid w-full gap-[32px] lg:grid-cols-[minmax(0,1fr)_auto] lg:items-end">
+            <div className="haven-home__message grid w-full gap-[20px] lg:grid-cols-[minmax(0,1fr)_auto] lg:items-end">
               <p className={cn(
                 "max-w-xl text-xl font-medium leading-9 tracking-[-0.02em] sm:text-2xl",
                 isDark ? "text-white/85" : "text-[#3a3a3c]"
@@ -174,7 +183,7 @@ export function HomePage() {
             </div>
           </div>
 
-          <div className="mt-[40px] flex flex-wrap items-center gap-3 sm:mt-[48px]">
+          <div className="haven-home__actions flex flex-wrap items-center gap-[12px]">
             <Link
               to="/library"
               // 主按钮走主题的 `--primary`（自定义强调色同时驱动它）：写死蓝色会让首页
@@ -194,11 +203,9 @@ export function HomePage() {
             >
               搜索一部作品
             </Link>
+            <FirstContentEntry />
           </div>
         </section>
-
-        {/* 欢迎区下方只保留留白，不渲染内容模块或占位面板。 */}
-        <div aria-hidden="true" className="h-[96px] shrink-0" />
 
         <section className={cn(
           "flex flex-col gap-6 border-t pt-6 sm:flex-row sm:items-center sm:justify-end",

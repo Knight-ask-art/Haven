@@ -16,6 +16,7 @@ use haven_application::services::agent_skill::AgentSkillService;
 use haven_application::services::agent_trace::{
     AgentTraceQueryService, InMemoryAgentTraceCollector,
 };
+use haven_application::services::ai_conversation::AiConversationService;
 use haven_application::services::ai_provider::AiProviderProfileService;
 use haven_application::services::appearance::AppearanceService;
 use haven_application::services::cache::CacheService;
@@ -138,6 +139,8 @@ pub struct AppState {
     pub search_sink: Arc<TauriSearchEventSink>,
     /// 来源候选入库（V2-B 实战批次）。
     pub source_import: SourceImportService,
+    pub source_assessment: haven_application::services::source_assessment::SourceAssessmentService,
+    pub source_validation: haven_application::services::source_validation::SourceValidationService,
     /// 报刊层级只读查询（期刊 → 卷 → 期 → 文章）。
     ///
     /// 只持有 PeriodicalRepository：查询路径不碰网络 Provider，也不写存储；
@@ -197,9 +200,17 @@ pub struct AppState {
     /// 的真实 `media_type`），不新建第二套 DB，也不引入平行读取路径。写入只发生在
     /// 真实 Reader/Player 会话闭合处；时刻取观测值，不接受调用方传入的时长。
     pub reading_overview: ReadingOverviewService,
-    /// Agent 轨迹的有界进程内 collector；未来 UI 通过 `agent_trace_get` 读取。
-    pub agent_trace: Arc<InMemoryAgentTraceCollector>,
+    /// Saved workbench conversations own durable traces; external broker sessions
+    /// use a separate bounded process-local collector, never a query fallback.
+    pub agent_trace: Arc<haven_infrastructure::db::agent_trace::SqliteAgentTraceCollector>,
+    pub external_agent_trace: Arc<InMemoryAgentTraceCollector>,
     pub agent_trace_query: AgentTraceQueryService,
+    /// AI 工作台会话历史的唯一持久化入口（UX-03）。
+    ///
+    /// 只持有组合根共享的同一个 `SqliteRepositories`：没有第二套 DB，也没有内存
+    /// 影子副本，因此重启后读取到的是磁盘上的同一份事实。它保存的只是展示状态，
+    /// 批准权威仍然是 `setting_proposals`。
+    pub ai_conversations: AiConversationService,
     /// 外部 Agent 共享的只读上下文与资源偏好提案 Application 入口。
     ///
     /// Broker 只持有该服务的 Clone，不自行创建 Repository、DB 或 Provider；
@@ -273,8 +284,15 @@ impl AppState {
         )
         .with_settings_service(settings.clone());
         let agent_context_proposals = agent_proposals.clone();
-        let agent_trace = Arc::new(InMemoryAgentTraceCollector::new());
-        let agent_trace_query = AgentTraceQueryService::new(agent_trace.clone());
+        let agent_trace = Arc::new(
+            haven_infrastructure::db::agent_trace::SqliteAgentTraceCollector::new(db.clone()),
+        );
+        let external_agent_trace = Arc::new(InMemoryAgentTraceCollector::new());
+        let agent_trace_query = AgentTraceQueryService::new(agent_trace.clone())
+            .with_external(external_agent_trace.clone(), repos.clone());
+        // 会话历史：与其它服务共用组合根的同一个 `SqliteRepositories`，
+        // 因此会话、提案与设置看到的是同一个数据库、同一套事务边界。
+        let ai_conversations = AiConversationService::new(repos.clone());
         let agent_settings = AgentSettingsIpcService::new(
             setting_proposals.clone(),
             agent_proposals,
@@ -403,6 +421,9 @@ impl AppState {
         // Remote Session 与漫画页 Provider 共享同一个受控正文来源实例；订阅源
         // Provider 必须在这里注入，否则 feed 来源的在线会话与离线获取会明确
         // 失败（fail closed），而不是回退到其它固定主机。
+        let html_rules = Arc::new(
+            haven_infrastructure::html_rule_sources::HtmlRuleProvider::new(source_registry.clone()),
+        );
         let online_catalog = Arc::new(
             haven_infrastructure::online_sources::OnlineCatalogProvider::new(online_client.clone())
                 .with_feed_provider(feed_provider.clone()),
@@ -434,12 +455,39 @@ impl AppState {
         // 组合根只构造一个 CredentialStore：自定义源凭据、Provider Profile 凭据与
         // AI Provider 凭据都是同一个系统凭据库的视图，多建实例只会多出互不相干的句柄。
         let credential_store = haven_infrastructure::credential::credential_store()?;
-        let cloud_ports = haven_infrastructure::cloud_drive::GoogleDrivePorts::new(
-            option_env!("HAVEN_GOOGLE_OAUTH_CLIENT_ID").map(str::to_owned),
-            option_env!("HAVEN_GOOGLE_OAUTH_CLIENT_SECRET")
-                .map(haven_domain::credential::SecretString::new),
-            Arc::new(crate::cloud_oauth_browser::SystemGoogleOAuthBrowser),
-        );
+        // This constructor is also used from async IPC tests. Load credentials on a
+        // separate thread so blocking initialization never nests a runtime on its caller.
+        let cloud_credential_store = credential_store.clone();
+        let cloud_ports = std::thread::Builder::new()
+            .name("haven-oauth-config".into())
+            .spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|_| ())?;
+                Ok::<_, ()>(
+                    runtime.block_on(
+                        haven_infrastructure::cloud_drive::GoogleDrivePorts::new_with_store(
+                            option_env!("HAVEN_GOOGLE_OAUTH_CLIENT_ID").map(str::to_owned),
+                            option_env!("HAVEN_GOOGLE_OAUTH_CLIENT_SECRET")
+                                .map(haven_domain::credential::SecretString::new),
+                            Arc::new(crate::cloud_oauth_browser::SystemGoogleOAuthBrowser),
+                            cloud_credential_store,
+                        ),
+                    ),
+                )
+            })
+            .ok()
+            .and_then(|worker| worker.join().ok())
+            .and_then(Result::ok)
+            .ok_or_else(|| {
+                haven_common::AppError::new(
+                    "INTERNAL_ERROR",
+                    haven_common::ErrorKind::Internal,
+                    "云盘配置初始化失败",
+                    false,
+                )
+            })?;
         let cloud_storage = Arc::new(
             haven_application::services::cloud_storage::CloudStorageService::new(
                 Arc::new(
@@ -448,7 +496,8 @@ impl AppState {
                 cloud_ports.drive,
                 cloud_ports.auth,
                 credential_store.clone(),
-            ),
+            )
+            .with_oauth_config(cloud_ports.config.expect("runtime OAuth configuration")),
         );
         let cloud_browse = Arc::new(
             haven_application::services::cloud_storage::browse::CloudBrowseService::new(
@@ -536,13 +585,29 @@ impl AppState {
             haven_infrastructure::opds::RoutingRemoteComicPageProvider::new(
                 online_catalog.clone(),
                 comic_library_pages,
-            ),
+            )
+            .with_html_rules(html_rules.clone()),
         ));
         // V2-H1：OPDS 书源——内置 Gutenberg 参与者 + 已启用自定义源动态参与者。
         let mut participants: Vec<Arc<dyn SearchSourceParticipant>> = vec![Arc::new(
             Cms10SearchParticipant::new(source_registry.clone(), cms10_client.clone())
                 .with_image_proxy(repos.clone()),
         )];
+        for (source_id, _) in haven_application::services::source_registry::BUILTIN_VIDEO_ENDPOINTS
+        {
+            participants.push(Arc::new(
+                Cms10SearchParticipant::new(source_registry.clone(), cms10_client.clone())
+                    .for_source(source_id)
+                    .with_image_proxy(repos.clone()),
+            ));
+        }
+        participants.push(Arc::new(
+            Cms10SearchParticipant::new(source_registry.clone(), cms10_client.clone())
+                .for_source(
+                    haven_application::services::source_registry::CUSTOM_CMS10_SOURCE_PREFIX,
+                )
+                .with_image_proxy(repos.clone()),
+        ));
         participants.extend(
             haven_infrastructure::metadata_sources::metadata_participants(metadata_client.clone()),
         );
@@ -593,15 +658,30 @@ impl AppState {
                 ),
             ));
         }
-        let search_source =
-            SearchSourceService::new(source_registry.clone(), participants, search_sink.clone());
+        let search_source = {
+            for kind in [
+                haven_application::services::html_rule::HtmlSourceKind::Book,
+                haven_application::services::html_rule::HtmlSourceKind::Comic,
+            ] {
+                participants.push(Arc::new(
+                    haven_infrastructure::html_rule_sources::HtmlRuleSearchParticipant::new(
+                        html_rules.clone(),
+                        kind,
+                    ),
+                ));
+            }
+            SearchSourceService::new(source_registry.clone(), participants, search_sink.clone())
+        };
         let opds_catalog = Arc::new(haven_infrastructure::opds::OpdsCatalogProvider::new(
             opds_client.clone(),
         ));
-        let remote_session = Arc::new(haven_infrastructure::opds::RoutingRemoteSessionPort::new(
-            opds_catalog.clone(),
-            online_catalog.clone(),
-        ));
+        let remote_session = Arc::new(
+            haven_infrastructure::opds::RoutingRemoteSessionPort::new(
+                opds_catalog.clone(),
+                online_catalog.clone(),
+            )
+            .with_html_rules(html_rules.clone()),
+        );
         let comic_progress_migration = ComicProgressMigrationService::new(repos.clone())
             .with_subject_service(comic_progress_subjects.clone());
         let comic_page_identity =
@@ -621,7 +701,8 @@ impl AppState {
                 opds_catalog.clone(),
                 online_catalog.clone(),
             )
-            .with_comic_library(comic_library_acquisition),
+            .with_comic_library(comic_library_acquisition)
+            .with_html_rules(html_rules.clone()),
         );
         let download = DownloadService::new(
             repos.clone(),
@@ -638,7 +719,10 @@ impl AppState {
             download_batch.clone(),
         );
         let catalog_router = haven_infrastructure::opds::RoutingSourceCatalogProvider::new(
-            Arc::new(Cms10CatalogProvider::new(cms10_client.clone())),
+            Arc::new(
+                Cms10CatalogProvider::new(cms10_client.clone())
+                    .with_registry(source_registry.clone()),
+            ),
             opds_catalog.clone(),
             online_catalog_source,
         );
@@ -652,7 +736,23 @@ impl AppState {
         )
         .with_periodical_source(periodical_provider.clone(), periodical_repository.clone())
         .with_feed_source(feed_provider.clone())
-        .with_comic_library_source(comic_library_catalog.clone());
+        .with_comic_library_source(comic_library_catalog.clone())
+        .with_html_rules(html_rules.clone());
+        let source_validation =
+            haven_application::services::source_validation::SourceValidationService::new(
+                source_registry.clone(),
+                Arc::new(
+                    haven_infrastructure::source_validation::HttpSourceValidationPort::new(
+                        credential_store.clone(),
+                        opds_client.clone(),
+                    ),
+                ),
+            );
+        let source_assessment =
+            haven_application::services::source_assessment::SourceAssessmentService::new(
+                Arc::new(source_validation.clone()),
+                source_registry.clone(),
+            );
         let registered_chapters: Arc<dyn haven_domain::contracts::ChapterSourceRepository> =
             repos.clone();
         let comic_catalog_ports: Arc<dyn ComicCatalogWorkPorts> = repos.clone();
@@ -675,7 +775,8 @@ impl AppState {
             )
             .with_periodical_source(periodical_provider, periodical_repository)
             .with_feed_source(feed_provider)
-            .with_comic_library_source(comic_library_catalog),
+            .with_comic_library_source(comic_library_catalog)
+            .with_html_rules(html_rules),
         );
         {
             let enrichment = enrichment.clone();
@@ -864,6 +965,8 @@ impl AppState {
             search_source,
             search_sink,
             source_import,
+            source_assessment,
+            source_validation,
             periodical,
             enrichment,
             metadata_sink,
@@ -890,7 +993,9 @@ impl AppState {
             appearance,
             reading_overview,
             agent_trace,
+            external_agent_trace,
             agent_trace_query,
+            ai_conversations,
             agent_context,
             agent_broker,
             agent_skills,

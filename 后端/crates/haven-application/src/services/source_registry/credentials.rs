@@ -224,6 +224,18 @@ fn is_canonical_version_profile(profile: &str) -> bool {
 /// 与种类一一对应，因此这里恢复出的种类与记录里的 `kind` 在合法数据上永远一致。来源被
 /// 删除之后，清理队列里剩下的条目只能靠它判定归属。
 pub(super) fn kind_from_source_id(source_id: &str) -> Option<CustomSourceKind> {
+    if source_id.starts_with(super::CUSTOM_RULE_BOOK_SOURCE_PREFIX) {
+        return Some(CustomSourceKind::RuleBook);
+    }
+    if source_id.starts_with(super::CUSTOM_RULE_COMIC_SOURCE_PREFIX) {
+        return Some(CustomSourceKind::RuleComic);
+    }
+    if source_id.starts_with(super::CUSTOM_CMS10_SOURCE_PREFIX) {
+        return Some(CustomSourceKind::Cms10);
+    }
+    if source_id.starts_with(super::CUSTOM_M3U_SOURCE_PREFIX) {
+        return Some(CustomSourceKind::M3u);
+    }
     // 最长前缀优先：`custom_feed_` / `custom_komga_` / `custom_kavita_` / `custom_tvbox_`
     // 都是 `custom_` 的子前缀，判定顺序不能颠倒。
     if source_id.starts_with(CUSTOM_FEED_SOURCE_PREFIX) {
@@ -487,7 +499,12 @@ impl SourceRegistryService {
             CustomSourceKind::Opds => Some(OPDS_CREDENTIAL_PROVIDER),
             CustomSourceKind::Komga => Some(KOMGA_CREDENTIAL_PROVIDER),
             CustomSourceKind::Kavita => Some(KAVITA_CREDENTIAL_PROVIDER),
-            CustomSourceKind::Feed | CustomSourceKind::Tvbox => None,
+            CustomSourceKind::Feed
+            | CustomSourceKind::Tvbox
+            | CustomSourceKind::Cms10
+            | CustomSourceKind::M3u
+            | CustomSourceKind::RuleBook
+            | CustomSourceKind::RuleComic => None,
         }
     }
 
@@ -588,6 +605,9 @@ impl SourceRegistryService {
         let source_owned = source_id.to_owned();
         let plan = self
             .mutate_sources(move |payload, _persisted| {
+                if super::tvbox::managed_parent(payload, &source_owned).is_some() {
+                    return Err(invalid_argument("TVBox 子来源请通过父配置移除，可独立停用"));
+                }
                 let Some(record) = payload
                     .custom_sources
                     .iter()

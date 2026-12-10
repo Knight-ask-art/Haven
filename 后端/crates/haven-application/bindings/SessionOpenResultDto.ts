@@ -7,7 +7,11 @@ import type { SubtitleTrackDto } from "./SubtitleTrackDto";
 /**
  * 打开消费 Session 的安全响应。受控内容 URI 由 Tauri registry 签发。
  */
-export type SessionOpenResultDto = { schemaVersion: 1, sessionId: string, 
+export type SessionOpenResultDto = { 
+/**
+ * Actual resource selected by the server, never inferred by the UI.
+ */
+resourceId?: string, schemaVersion: 1, sessionId: string, 
 /**
  * Comic 会话必须返回 null，防止整本 CBZ 绕过逐页授权；其他引擎返回受控 URI。
  */

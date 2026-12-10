@@ -43,19 +43,27 @@ pub(super) enum SourcesMutation<T> {
 
 /// `sources` 段负载 → 设置行（该段唯一的序列化点）。
 pub(super) fn payload_row(payload: &SourcesPayload) -> Result<SettingsRow, AppError> {
+    super::video::validate_payload(payload)?;
+    let data_json = serde_json::to_string(payload)
+        .map_err(|_| haven_common::validation("来源状态序列化失败"))?;
+    if data_json.len() > super::MAX_SOURCES_PAYLOAD_BYTES {
+        return Err(haven_common::validation("来源配置总量超过 8 MiB"));
+    }
     Ok(SettingsRow {
         section: SOURCES_SETTINGS_SECTION.to_owned(),
         schema_version: PAYLOAD_SCHEMA_VERSION,
         revision: new_revision(),
-        data_json: serde_json::to_string(payload)
-            .map_err(|e| haven_common::validation(format!("来源状态序列化失败: {e}")))?,
+        data_json,
         updated_at: UtcMillis::now(),
     })
 }
 
 /// 设置行 JSON → 负载。损坏的配置是数据库错误，不猜、不静默丢弃。
 pub(super) fn decode_payload(data_json: &str) -> Result<SourcesPayload, AppError> {
-    serde_json::from_str(data_json).map_err(|e| {
+    if data_json.len() > super::MAX_SOURCES_PAYLOAD_BYTES {
+        return Err(haven_common::validation("来源配置总量超过 8 MiB"));
+    }
+    let payload = serde_json::from_str(data_json).map_err(|e| {
         AppError::new(
             "DATABASE_ERROR",
             ErrorKind::Database,
@@ -63,7 +71,9 @@ pub(super) fn decode_payload(data_json: &str) -> Result<SourcesPayload, AppError
             true,
         )
         .with_source(e)
-    })
+    })?;
+    super::video::validate_payload(&payload)?;
+    Ok(payload)
 }
 
 /// 条件写失败：并发方已先行提交，本次变更不落地。

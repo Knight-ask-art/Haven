@@ -1,11 +1,12 @@
 import { useState, useMemo, useEffect, useRef, useCallback } from "react"
 import { useNavigate, useSearchParams } from "react-router"
+import { FirstContentEntry } from "@/features/onboarding/FirstContentEntry"
 import { LibraryTVExpandedSidebar } from "../components/LibraryTVExpandedSidebar"
 import { LibraryTVHeroInfo } from "../components/LibraryTVHeroInfo"
 import { LibraryTVRowShelf } from "../components/LibraryTVRowShelf"
 import { LibraryGrid } from "../components/LibraryGrid"
 import type { LibraryMediaItemData, LibrarySpotlightHandler } from "../components/MediaItem"
-import { getLibraryBrowseItems, markLibraryItemCompleted } from "../ipc/gateway"
+import { getLibraryBrowseItems, markLibraryItemCompleted, removeLibraryItem } from "../ipc/gateway"
 import { isTauriRuntime } from "@/lib/ipc/runtime"
 import { onFavoriteChanged, onLibraryChanged } from "@/lib/ipc/events"
 import { toHavenError, type HavenError } from "@/lib/ipc/errors"
@@ -32,19 +33,36 @@ export function LibraryPage() {
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set())
   const [batchSaving, setBatchSaving] = useState(false)
   const [batchMessage, setBatchMessage] = useState<string | null>(null)
+  const [confirmRemoval, setConfirmRemoval] = useState(false)
   const hoverTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const cancelHoverSpotlight = useCallback(() => {
     if (hoverTimerRef.current !== null) clearTimeout(hoverTimerRef.current)
     hoverTimerRef.current = null
   }, [])
 
-  const loadLibrary = useCallback(async () => {
+  const pageStream = useRef({ cursor: null as string | null, seen: new Set<string>(), items: [] as LibraryMediaItemData[] })
+  const loadLibrary = useCallback(async (resume = false) => {
     const requestId = ++loadRequestRef.current
     setIsLoading(true)
     setLoadError(null)
+    const stream = resume ? pageStream.current : { cursor: null, seen: new Set<string>(), items: [] as LibraryMediaItemData[] }
+    if (!resume) pageStream.current = stream
     try {
-      const items = await getLibraryBrowseItems()
-      if (loadRequestRef.current === requestId) setLibraryItems(items)
+      let streamed = false
+      const items = await getLibraryBrowseItems({
+        cursor: stream.cursor, seen: stream.seen,
+        onPage: (received, nextCursor) => {
+          if (loadRequestRef.current !== requestId) return
+          streamed = true
+          const merged = new Map(stream.items.map(item => [item.id, item]))
+          for (const item of received) merged.set(item.id, item)
+          stream.items = Array.from(merged.values())
+          stream.cursor = nextCursor
+          if (nextCursor) stream.seen.add(nextCursor)
+          setLibraryItems(stream.items)
+        },
+      })
+      if (loadRequestRef.current === requestId && !streamed) setLibraryItems(items)
     } catch (error) {
       if (loadRequestRef.current === requestId) setLoadError(toHavenError(error))
     } finally {
@@ -62,12 +80,13 @@ export function LibraryPage() {
   useEffect(() => {
     setSelectedIds((current) => {
       const available = new Set(libraryItems
-        .filter((item) => item.progressMediaItemId && item.progressLocator)
         .map((item) => item.id))
       const next = new Set([...current].filter((id) => available.has(id)))
       return next.size === current.size ? current : next
     })
   }, [libraryItems])
+
+  useEffect(() => { setConfirmRemoval(false) }, [selectedIds, selectionMode, activeCategory])
 
   // library-changed → 重新拉取（SLICE-SCAN-001：扫描终态后库内容刷新，无需重启；
   // 仅 Tauri 环境；浏览器演示目录不经此路径）。
@@ -178,7 +197,9 @@ export function LibraryPage() {
   const handleBatchComplete = useCallback(async () => {
     if (batchSaving || selectedIds.size === 0) return
     const selected = filterLibraryItemsByCategory(libraryItems, activeCategory)
-      .filter((item) => selectedIds.has(item.id))
+      .filter((item) => selectedIds.has(item.id) && item.progressMediaItemId && item.progressLocator)
+    if (selected.length === 0) return
+    const skipped = [...selectedIds].filter((id) => !selected.some((item) => item.id === id))
     setBatchSaving(true)
     setBatchMessage(null)
     try {
@@ -187,12 +208,12 @@ export function LibraryPage() {
         .flatMap((result, index) => result.status === "rejected" ? [selected[index]?.id] : [])
         .filter((id): id is string => Boolean(id)))
       const succeeded = selected.length - failedIds.size
-      setSelectedIds(failedIds)
-      if (failedIds.size === 0) {
+      setSelectedIds(new Set([...failedIds, ...skipped]))
+      if (failedIds.size === 0 && skipped.length === 0) {
         setSelectionMode(false)
         setBatchMessage(`已标记 ${succeeded} 项为已读`)
       } else {
-        setBatchMessage(`${succeeded} 项已标记，${failedIds.size} 项失败，请重试`)
+        setBatchMessage(`${succeeded} 项已标记${failedIds.size ? `，${failedIds.size} 项失败，请重试` : ""}${skipped.length ? `；${skipped.length} 项尚无可用进度，已保留选择` : ""}`)
       }
       try {
         await loadLibrary()
@@ -203,6 +224,27 @@ export function LibraryPage() {
       setBatchSaving(false)
     }
   }, [activeCategory, batchSaving, libraryItems, loadLibrary, selectedIds])
+
+  const handleBatchRemove = async () => {
+    if (batchSaving || selectedIds.size === 0) return
+    const selected = filterLibraryItemsByCategory(libraryItems, activeCategory).filter((item) => selectedIds.has(item.id))
+    setBatchSaving(true)
+    setConfirmRemoval(false)
+    try {
+      const failed = new Set<string>()
+      const reasons: string[] = []
+      // Serialize mutations so invalidation/reloads cannot flood the database.
+      for (const item of selected) {
+        try { await removeLibraryItem(item.id) }
+        catch (error) { failed.add(item.id); reasons.push(toHavenError(error).message) }
+      }
+      setSelectedIds(failed)
+      setLibraryItems((items) => items.filter((item) => !selectedIds.has(item.id) || failed.has(item.id)))
+      if (failed.size === 0) setSelectionMode(false)
+      setBatchMessage(failed.size === 0 ? `已移出 ${selected.length} 项` : `${selected.length - failed.size} 项已移出，${failed.size} 项失败：${reasons[0]}`)
+      await loadLibrary()
+    } finally { setBatchSaving(false) }
+  }
   // 直接带分类参数进入页面或数据到达时，同步 Hero 焦点（首项优先）
   useEffect(() => {
     cancelHoverSpotlight()
@@ -272,9 +314,14 @@ export function LibraryPage() {
             <span className="text-sm font-semibold">已选 {selectedIds.size} 项</span>
             <div className="flex items-center gap-2">
               <button type="button" disabled={batchSaving} onClick={() => { setSelectedIds(new Set()); setSelectionMode(false) }} className="rounded-full bg-white/10 px-3 py-1.5 text-xs font-semibold hover:bg-white/20 disabled:opacity-40">取消</button>
-              <button type="button" onClick={() => void handleBatchComplete()} disabled={batchSaving || selectedIds.size === 0} className="rounded-full bg-white px-3 py-1.5 text-xs font-bold text-black disabled:opacity-40">
+              <button type="button" onClick={() => void handleBatchComplete()} disabled={batchSaving || !libraryItems.some((item) => selectedIds.has(item.id) && item.progressMediaItemId && item.progressLocator)} className="rounded-full bg-white px-3 py-1.5 text-xs font-bold text-black disabled:opacity-40">
                 {batchSaving ? "标记中…" : "标记已看"}
               </button>
+              <button type="button" disabled={batchSaving || selectedIds.size === 0} onClick={() => confirmRemoval ? void handleBatchRemove() : setConfirmRemoval(true)} className="rounded-full bg-red-600 px-3 py-1.5 text-xs font-bold text-white disabled:opacity-40">
+                {confirmRemoval ? `确认移出 ${selectedIds.size} 项` : "移出媒体库"}
+              </button>
+              {confirmRemoval && <p role="alert" className="text-xs text-white/90">将移除作品、进度、书签和历史记录，保留磁盘文件（不会删除原文件）；有 Haven 管理的离线副本时，会保留作品与管理入口，请先单独处理副本。</p>}
+              {libraryItems.some((item) => selectedIds.has(item.id) && (!item.progressMediaItemId || !item.progressLocator)) && <p className="max-w-[240px] text-xs text-white/80">部分作品尚无可用进度，将仅标记可以处理的项目，其余保留选择。</p>}
             </div>
           </div>
         )}
@@ -301,10 +348,10 @@ export function LibraryPage() {
         )}
         {sliceState.kind === "offline_partial" && loadError && (
           <div className="px-[32px] pt-[32px] text-sm text-white/80">
-            <p>{sliceState.message || "媒体库刷新失败，当前显示的内容可能已过期"}</p>
+            <p>部分内容未加载，已读取的条目仍可浏览。{sliceState.message}</p>
             {sliceState.canRetry && (
-              <button type="button" onClick={() => void loadLibrary()} className="mt-3 font-semibold underline">
-                重试刷新
+              <button type="button" onClick={() => void loadLibrary(pageStream.current.cursor !== null)} className="mt-3 font-semibold underline">
+                {pageStream.current.cursor ? "重试剩余内容" : "重试刷新"}
               </button>
             )}
           </div>
@@ -313,6 +360,8 @@ export function LibraryPage() {
           <p className="px-[32px] pt-[32px] text-sm text-white/70">媒体库中还没有内容</p>
         )}
         
+
+        <div className="px-[32px]"><FirstContentEntry libraryEmpty={sliceState.kind === "empty"} /></div>
 
         {/* 顶部选中的媒体原信息展示 (Hero Info Section) */}
         {focusedItem && <LibraryTVHeroInfo item={focusedItem} />}

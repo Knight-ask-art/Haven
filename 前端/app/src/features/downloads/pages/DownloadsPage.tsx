@@ -315,6 +315,7 @@ export function DownloadsPage() {
         batchId,
         title: tasks[0]?.title ? `${tasks[0].title} 等 ${tasks.length} 项` : `批次 ${batchId.slice(0, 8)}`,
         tasks,
+        matchingTasks: tasks.filter(task => visibleIds.has(task.taskId)),
       })),
       singleTasks: singles,
     }
@@ -323,8 +324,8 @@ export function DownloadsPage() {
   if (runtimeState === "unavailable") return <DownloadsUnavailablePage />
 
   const activeCount = tasks.filter((task) => ACTIVE_STATES.has(task.state)).length
-  const completedCount = tasks.filter((task) => task.state === "completed").length
-  const issueCount = tasks.filter((task) => task.state === "failed" || task.state === "interrupted").length
+  const completedCount = tasks.filter((task) => matchesStatus(task, "completed")).length
+  const issueCount = tasks.filter((task) => matchesStatus(task, "failed")).length
   /**
    * 是不是"当前筛选没有匹配"，而不是"整个下载库没有任务"。
    *
@@ -468,12 +469,10 @@ export function DownloadsPage() {
         </div>
       </header>
 
-      {/* 存储配额 Banner（P1） */}
-      <div className="mx-[24px] mt-[16px] flex items-center justify-between rounded-lg border border-border/60 bg-muted/30 px-[16px] py-[10px] text-xs md:mx-[48px] lg:mx-[72px]">
-        <span className="text-muted-foreground">存储配额：本地离线内容由下载任务管理；空间不足时，请释放空间后手动重试失败的任务。</span>
-        <span className="hidden text-muted-foreground sm:block">当前版本暂不支持拖拽导入本地文件</span>
-      </div>
-
+      {issueCount > 0 && <div className="mx-[24px] mt-[16px] flex flex-wrap items-center justify-between gap-[12px] rounded-[10px] border border-border px-[16px] py-[12px] text-sm md:mx-[48px] lg:mx-[72px]">
+        <span>{issueCount} 个任务需要处理，请查看对应任务的提示。空间或目录有问题时，可前往存储管理。</span>
+        <button type="button" onClick={() => navigate("/settings/storage")} className="shrink-0 font-semibold underline">管理存储位置</button>
+      </div>}
       {visibleErrorMessage && (
         <div className="mx-[24px] mt-[16px] flex items-center justify-between gap-[16px] rounded-lg border border-destructive/30 bg-destructive/5 px-[16px] py-[12px] text-sm text-destructive md:mx-[48px] lg:mx-[72px]">
           <span>{visibleErrorMessage}</span>
@@ -501,6 +500,7 @@ export function DownloadsPage() {
                     batchId={group.batchId}
                     title={group.title}
                     tasks={group.tasks}
+                    matchingTasks={group.matchingTasks}
                     pendingTaskIds={pendingTaskIds}
                     onPause={(id) => void runAction(id, pauseDownload)}
                     onResume={(id) => void runAction(id, resumeDownload)}
@@ -578,8 +578,9 @@ function DownloadListSkeleton() {
 function matchesStatus(task: DownloadTaskDto, filter: StatusFilter): boolean {
   if (filter === "all") return true
   if (filter === "active") return ACTIVE_STATES.has(task.state)
-  if (filter === "completed") return task.state === "completed"
-  return task.state === "failed" || task.state === "interrupted"
+  const offlineIssue = task.state === "completed" && (task.offlineFileState === "missing" || task.offlineFileState === "unavailable")
+  if (filter === "completed") return task.state === "completed" && !offlineIssue
+  return task.state === "failed" || task.state === "interrupted" || offlineIssue
 }
 
 function parseCategory(value: string | null): CategoryFilter {
@@ -606,7 +607,11 @@ function userMessage(error: unknown, fallback: string): string {
   return error instanceof HavenError ? error.dto.userMessage : fallback
 }
 
-function downloadTargetRoute(task: DownloadTaskDto): string {
+export function downloadTargetRoute(task: DownloadTaskDto): string {
+  if (task.offlineFileState === "missing" || task.offlineFileState === "unavailable") {
+    if (task.editionId) return `/edition/${task.editionId}`
+    if (task.workId) return `/work/${task.workId}`
+  }
   if (!task.mediaItemId) return task.workId ? `/work/${task.workId}` : "/downloads"
   if (task.mediaType === "movie" || task.mediaType === "series" || task.mediaType === "episode") return `/player/${task.mediaItemId}`
   if (task.mediaType === "comic") return `/comic/${task.mediaItemId}`

@@ -450,11 +450,16 @@ mod tests {
             "http://169.254.169.254/latest/meta-data",
             "https://[::1]/video.mp4",
             "https://media.internal/video.mp4",
-            "https://cdn.example.com:12345/video.mp4",
         ] {
             let error = registry.register(facts(url), url, "main").unwrap_err();
             assert_eq!(error.code().as_str(), "SECURITY_POLICY_DENIED", "{url}");
         }
+        // Public media CDNs may use nonstandard service ports; the common
+        // policy still rejects unsafe destination addresses above.
+        let public_cdn = "https://cdn.example.com:12345/video.mp4";
+        assert!(registry
+            .register(facts(public_cdn), public_cdn, "main")
+            .is_ok());
     }
 
     #[test]

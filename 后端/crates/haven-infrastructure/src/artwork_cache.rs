@@ -776,7 +776,7 @@ fn infer_image_mime(bytes: &[u8]) -> Option<&'static str> {
 
 fn safe_cache_path(root: &Path, relative: &str) -> Option<PathBuf> {
     if relative.is_empty()
-        || relative.contains('\\')
+        || relative.contains(['\\', ':'])
         || relative
             .split('/')
             .any(|part| part.is_empty() || part == "." || part == "..")

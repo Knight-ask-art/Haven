@@ -130,12 +130,25 @@ impl ResourceService {
             && is_available
             && !requires_reauthorization
             && downloadable_locator(&resource, storage.as_ref());
+        let local_present = !is_local
+            || if persisted_offline {
+                !offline_file_missing
+            } else {
+                local_locator_exists(&resource, storage.as_ref())
+            };
         let can_online_read = is_available
-            && !offline_file_missing
+            && local_present
             && (online_readable_locator(&resource, media_type, storage.as_ref())
                 || self
                     .cloud_online_read(&resource, media_type, storage.as_ref())
                     .await);
+        let stream_kind = if resource.mime_type.as_deref() == Some(haven_common::hls::PACKAGE_MIME)
+            && resource.resource_type == ResourceType::LocalFile
+        {
+            Some(StreamKindDto::Hls)
+        } else {
+            stream_kind_dto(resource.resource_type)
+        };
         Ok(ResourceSummaryDto {
             resource_id: resource.id.to_string(),
             resource_type: resource_type_dto(resource.resource_type),
@@ -151,7 +164,7 @@ impl ResourceService {
             requires_reauthorization,
             can_download,
             can_online_read,
-            stream_kind: stream_kind_dto(resource.resource_type),
+            stream_kind,
         })
     }
 
@@ -192,8 +205,8 @@ fn storage_is_local(storage: Option<&haven_domain::entities::StorageLocation>) -
     })
 }
 
-/// 计算下载能力的唯一后端规则。只有登记过的本地存储对象或固定来源
-/// `SourceObject` 可以进入 DownloadTask；Http/播放流永远不能被当作正文下载。
+/// 计算下载能力的唯一后端规则。本地存储对象、已接入正文来源和已登记的
+/// HLS 播放资源可以进入对应下载路径；任意 HTTP 文件仍不开放通用下载。
 fn downloadable_locator(
     resource: &Resource,
     storage: Option<&haven_domain::entities::StorageLocation>,
@@ -217,19 +230,21 @@ fn downloadable_locator(
             {
                 return false;
             }
-            matches!(
-                (source_key, resource.resource_type),
-                ("mangadex", ResourceType::ComicArchive)
-                    | (KOMGA_SOURCE_KEY, ResourceType::ComicArchive)
+            (crate::services::source_import::is_public_comic_source_key(source_key)
+                && resource.resource_type == ResourceType::ComicArchive)
+                || matches!(
+                    (source_key, resource.resource_type),
+                    (KOMGA_SOURCE_KEY, ResourceType::ComicArchive)
                     | (KAVITA_SOURCE_KEY, ResourceType::ComicArchive)
-                    | ("arxiv", ResourceType::PublicationFile)
+                    | ("arxiv" | "archive", ResourceType::PublicationFile)
+                    | ("guwendao", ResourceType::ArticleSnapshot)
                     | ("europepmc", ResourceType::ArticleSnapshot)
                     | ("wikisource", ResourceType::ArticleSnapshot)
-                    | ("opds_gutenberg", ResourceType::PublicationFile)
+                    | ("opds_gutenberg" | crate::services::source_import::CUSTOM_OPDS_SOURCE_KEY, ResourceType::PublicationFile)
                     // 订阅源离线快照与在线正文共用同一个受控 provider，
                     // `DownloadTask` 已经接受该来源；能力投影必须与执行路径一致。
                     | (FEED_SOURCE_KEY, ResourceType::ArticleSnapshot)
-            )
+                )
         }
         ResourceLocator::LocalPath { .. } | ResourceLocator::StorageObject { .. } => {
             let provider_matches = match &resource.locator {
@@ -252,11 +267,9 @@ fn downloadable_locator(
                 // 文件，没有目录归档能力；投影为可下载会让任务提交后才失败。
                 && resource.resource_type != ResourceType::ImageSequence
         }
-        // HTTP resources are intentionally not downloadable through the generic
-        // resource capability.  Stream resources are only playable through the
-        // existing controlled stream/session path; allowing them here must not
-        // accidentally turn an arbitrary HTTP file into a download target.
-        ResourceLocator::Http { .. } => false,
+        // Only the implemented HLS package acquisition path can consume HTTP
+        // resources. Ordinary HTTP files retain their existing capability.
+        ResourceLocator::Http { .. } => http_hls_downloadable(resource),
     }
 }
 
@@ -336,11 +349,20 @@ pub(crate) fn http_stream_online_readable(resource: &Resource) -> bool {
     ) && parse_http_url(url, resource_stream_scope(resource).policy()).is_ok()
 }
 
-pub(crate) fn resource_stream_scope(resource: &Resource) -> StreamUrlScope {
-    use crate::services::source_import::{M3U_SOURCE_ID, source_key_for_id};
+/// The finite HLS downloader consumes only the same validated resource scope
+/// as playback. It checks ENDLIST and all required assets at acquisition time.
+pub fn http_hls_downloadable(resource: &Resource) -> bool {
+    resource.resource_type == ResourceType::HlsStream && http_stream_online_readable(resource)
+}
+
+pub fn resource_stream_scope(resource: &Resource) -> StreamUrlScope {
+    use crate::services::source_import::{M3U_SOURCE_ID, USER_CMS10_SOURCE_KEY, source_key_for_id};
 
     if matches!(resource.locator, ResourceLocator::Http { .. })
-        && resource.source_id.and_then(source_key_for_id) == Some(M3U_SOURCE_ID)
+        && matches!(
+            resource.source_id.and_then(source_key_for_id),
+            Some(M3U_SOURCE_ID | USER_CMS10_SOURCE_KEY)
+        )
     {
         StreamUrlScope::UserProvidedSource
     } else {
@@ -553,6 +575,12 @@ mod tests {
         let edition_id = EditionId::new();
         let media_item_id = MediaItemId::new();
         let storage_id = haven_domain::ids::StorageLocationId::new();
+        let root = tempfile::Builder::new()
+            .prefix("private-media-")
+            .tempdir()
+            .unwrap();
+        let movie = root.path().join("movie.mkv");
+        std::fs::write(&movie, [0_u8; 42]).unwrap();
         repos
             .work
             .save(&Work {
@@ -619,7 +647,7 @@ mod tests {
                 id: storage_id,
                 provider_type: StorageProviderType::Local,
                 display_name: "电影库".into(),
-                root_ref: "C:\\private\\root".into(),
+                root_ref: root.path().to_str().unwrap().to_owned(),
                 credential_ref: None,
                 status: StorageStatus::Connected,
                 created_at: now,
@@ -636,7 +664,7 @@ mod tests {
                 source_id: None,
                 storage_location_id: Some(storage_id),
                 locator: ResourceLocator::LocalPath {
-                    path: "C:\\private\\root\\movie.mkv".into(),
+                    path: movie.to_str().unwrap().to_owned(),
                 },
                 mime_type: Some("video/x-matroska".into()),
                 size: Some(42),
@@ -652,7 +680,8 @@ mod tests {
             .await
             .unwrap();
 
-        let result = ResourceService::new(repos)
+        let service = ResourceService::new(repos);
+        let result = service
             .list_by_media_item(ResourceListByMediaItemRequest {
                 media_item_id: media_item_id.to_string(),
             })
@@ -671,127 +700,149 @@ mod tests {
         assert!(!json.contains("private"));
         assert!(!json.contains("locator"));
         assert!(!json.contains("movie.mkv"));
-    }
 
-    #[tokio::test]
-    async fn remote_mangadex_resource_projects_download_and_online_capabilities() {
-        let db = std::sync::Arc::new(Db::open_in_memory().unwrap());
-        let repos = std::sync::Arc::new(SqliteRepositories::new(db));
-        let now = haven_common::UtcMillis(1);
-        let work_id = WorkId::new();
-        let edition_id = EditionId::new();
-        let media_item_id = MediaItemId::new();
-        repos
-            .work
-            .save(&Work {
-                id: work_id,
-                canonical_title: "火影忍者".into(),
-                original_title: None,
-                sort_title: None,
-                description: None,
-                work_type: WorkType::Standalone,
-                release_year: None,
-                language: None,
-                director: None,
-                actor: None,
-                status: WorkStatus::Completed,
-                rating_value: None,
-                rating_scale: None,
-                artwork: Default::default(),
-                created_at: now,
-                updated_at: now,
-            })
-            .await
-            .unwrap();
-        repos
-            .edition
-            .save(&Edition {
-                id: edition_id,
-                work_id,
-                title: "火影忍者".into(),
-                subtitle: None,
-                edition_type: MediaType::Comic,
-                release_date: None,
-                language: Some("zh".into()),
-                region: None,
-                publisher_or_studio: None,
-                description: None,
-                artwork: Default::default(),
-                created_at: now,
-                updated_at: now,
-            })
-            .await
-            .unwrap();
-        repos
-            .media_item
-            .save(&MediaItem {
-                id: media_item_id,
-                edition_id,
-                parent_id: None,
-                media_type: MediaType::Comic,
-                title: "第 1 章".into(),
-                index: MediaIndex::Chapter {
-                    volume: None,
-                    chapter: 1.0,
-                },
-                duration_ms: None,
-                page_count: None,
-                chapter_count: None,
-                published_at: None,
-                status: MediaItemStatus::Available,
-                created_at: now,
-                updated_at: now,
-            })
-            .await
-            .unwrap();
-
-        let source_id = crate::services::source_import::stable_source_id("mangadex").unwrap();
-        repos
-            .resource
-            .save(&Resource {
-                id: haven_domain::ids::ResourceId::new(),
-                media_item_id,
-                resource_type: ResourceType::ComicArchive,
-                source_id: Some(source_id),
-                storage_location_id: None,
-                locator: ResourceLocator::SourceObject {
-                    source_id,
-                    remote_id:
-                        "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa:bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
-                            .into(),
-                },
-                mime_type: Some("application/vnd.comicbook+zip".into()),
-                size: None,
-                hash: None,
-                // A remote locator cannot prove that an offline copy exists;
-                // the projection must not treat this tampered/stale state as
-                // a local download.
-                availability: Availability::OfflineAvailable,
-                availability_source: AvailabilitySource::User,
-                modified_ms: None,
-                fingerprint_first: None,
-                fingerprint_last: None,
-                created_at: now,
-                updated_at: now,
-            })
-            .await
-            .unwrap();
-
-        let result = ResourceService::new(repos)
+        // The persisted row is still Available, but the file has disappeared.
+        // Listing it again must not advertise an open action based on stale state.
+        std::fs::remove_file(movie).unwrap();
+        let missing = service
             .list_by_media_item(ResourceListByMediaItemRequest {
                 media_item_id: media_item_id.to_string(),
             })
             .await
             .unwrap();
-        assert_eq!(result.items.len(), 1);
-        let summary = &result.items[0];
-        assert!(!summary.is_local);
-        assert!(!summary.is_offline);
-        assert!(summary.can_download, "远端 MangaDex 资源必须可下载");
-        assert!(summary.can_online_read, "远端 MangaDex 资源必须可在线阅读");
-        let json = serde_json::to_string(summary).unwrap();
-        assert!(!json.contains("mangadex"));
-        assert!(!json.contains("aaaaaaaa"));
+        assert_eq!(missing.items.len(), 1);
+        assert_eq!(missing.items[0].resource_id, result.items[0].resource_id);
+        assert!(!missing.items[0].can_online_read);
+    }
+
+    #[tokio::test]
+    async fn remote_comic_sources_project_download_and_online_capabilities() {
+        for (source_key, remote_id) in [
+            (
+                "mangadex",
+                "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa:bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+            ),
+            ("kuaikan", "21881:682699"),
+        ] {
+            let db = std::sync::Arc::new(Db::open_in_memory().unwrap());
+            let repos = std::sync::Arc::new(SqliteRepositories::new(db));
+            let now = haven_common::UtcMillis(1);
+            let work_id = WorkId::new();
+            let edition_id = EditionId::new();
+            let media_item_id = MediaItemId::new();
+            repos
+                .work
+                .save(&Work {
+                    id: work_id,
+                    canonical_title: "火影忍者".into(),
+                    original_title: None,
+                    sort_title: None,
+                    description: None,
+                    work_type: WorkType::Standalone,
+                    release_year: None,
+                    language: None,
+                    director: None,
+                    actor: None,
+                    status: WorkStatus::Completed,
+                    rating_value: None,
+                    rating_scale: None,
+                    artwork: Default::default(),
+                    created_at: now,
+                    updated_at: now,
+                })
+                .await
+                .unwrap();
+            repos
+                .edition
+                .save(&Edition {
+                    id: edition_id,
+                    work_id,
+                    title: "火影忍者".into(),
+                    subtitle: None,
+                    edition_type: MediaType::Comic,
+                    release_date: None,
+                    language: Some("zh".into()),
+                    region: None,
+                    publisher_or_studio: None,
+                    description: None,
+                    artwork: Default::default(),
+                    created_at: now,
+                    updated_at: now,
+                })
+                .await
+                .unwrap();
+            repos
+                .media_item
+                .save(&MediaItem {
+                    id: media_item_id,
+                    edition_id,
+                    parent_id: None,
+                    media_type: MediaType::Comic,
+                    title: "第 1 章".into(),
+                    index: MediaIndex::Chapter {
+                        volume: None,
+                        chapter: 1.0,
+                    },
+                    duration_ms: None,
+                    page_count: None,
+                    chapter_count: None,
+                    published_at: None,
+                    status: MediaItemStatus::Available,
+                    created_at: now,
+                    updated_at: now,
+                })
+                .await
+                .unwrap();
+
+            let source_id = crate::services::source_import::stable_source_id(source_key).unwrap();
+            repos
+                .resource
+                .save(&Resource {
+                    id: haven_domain::ids::ResourceId::new(),
+                    media_item_id,
+                    resource_type: ResourceType::ComicArchive,
+                    source_id: Some(source_id),
+                    storage_location_id: None,
+                    locator: ResourceLocator::SourceObject {
+                        source_id,
+                        remote_id: remote_id.into(),
+                    },
+                    mime_type: Some("application/vnd.comicbook+zip".into()),
+                    size: None,
+                    hash: None,
+                    // A remote locator cannot prove that an offline copy exists;
+                    // the projection must not treat this tampered/stale state as
+                    // a local download.
+                    availability: Availability::OfflineAvailable,
+                    availability_source: AvailabilitySource::User,
+                    modified_ms: None,
+                    fingerprint_first: None,
+                    fingerprint_last: None,
+                    created_at: now,
+                    updated_at: now,
+                })
+                .await
+                .unwrap();
+
+            let result = ResourceService::new(repos)
+                .list_by_media_item(ResourceListByMediaItemRequest {
+                    media_item_id: media_item_id.to_string(),
+                })
+                .await
+                .unwrap();
+            assert_eq!(result.items.len(), 1);
+            let summary = &result.items[0];
+            assert!(!summary.is_local);
+            assert!(!summary.is_offline);
+            assert!(summary.can_download, "远端 {source_key} 资源必须可下载");
+            assert!(
+                summary.can_online_read,
+                "远端 {source_key} 资源必须可在线阅读"
+            );
+            let json = serde_json::to_string(summary).unwrap();
+            assert!(!json.contains("mangadex"));
+            assert!(!json.contains("aaaaaaaa"));
+        }
     }
 
     /// 回归（RSS/Atom Task 1）：用户登记的订阅文章以 `SourceObject` 落库后，
@@ -1027,6 +1078,26 @@ mod tests {
             ResourceType::PublicationFile,
             "https://stream.example.test/video/file.mp4"
         ));
+    }
+
+    #[test]
+    fn hls_downloads_share_playback_scope_without_enabling_generic_http_downloads() {
+        let mut resource = http_resource(
+            ResourceType::HlsStream,
+            "https://video.example.test/index.m3u8",
+        );
+        assert!(http_hls_downloadable(&resource));
+        assert!(downloadable_locator(&resource, None));
+        resource.resource_type = ResourceType::VideoStream;
+        assert!(!http_hls_downloadable(&resource));
+        assert!(!downloadable_locator(&resource, None));
+        resource.resource_type = ResourceType::HlsStream;
+        resource.locator = ResourceLocator::Http {
+            url: "http://127.0.0.1:8096/index.m3u8".to_owned(),
+        };
+        assert!(!http_hls_downloadable(&resource));
+        resource.source_id = Some(crate::services::source_import::m3u_source_id().unwrap());
+        assert!(http_hls_downloadable(&resource));
     }
 
     #[test]

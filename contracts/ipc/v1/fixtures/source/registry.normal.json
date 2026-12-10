@@ -1,6 +1,51 @@
 {
   "schemaVersion": 2,
   "sources": [
+    {"sourceId":"cms10_360","displayName":"360 影视","kinds":["search","online_read","offline_download"],"categories":["video"],"mode":"single","notes":"固定出厂来源；播放需按选集验证。","enabled":false,"health":"unknown","endpointConfigured":true,"credentialConfigured":false},
+    {"sourceId":"cms10_haohua","displayName":"豪华影视","kinds":["search","online_read","offline_download"],"categories":["video"],"mode":"single","notes":"HLS 片源，部分作品可能共用 CDN。","enabled":false,"health":"unknown","endpointConfigured":true,"credentialConfigured":false},
+    {"sourceId":"cms10_hongniu","displayName":"红牛影视","kinds":["search","online_read","offline_download"],"categories":["video"],"mode":"single","notes":"HLS 片源，部分作品可能共用 CDN。","enabled":false,"health":"unknown","endpointConfigured":true,"credentialConfigured":false},
+    {"sourceId":"cms10_jinying","displayName":"金鹰影视","kinds":["search","online_read","offline_download"],"categories":["video"],"mode":"single","notes":"HLS 片源，部分作品可能共用 CDN。","enabled":false,"health":"unknown","endpointConfigured":true,"credentialConfigured":false},
+    {"sourceId":"cms10_guangsu","displayName":"光速影视","kinds":["search","online_read","offline_download"],"categories":["video"],"mode":"single","notes":"HLS 片源，部分作品可能共用 CDN。","enabled":false,"health":"unknown","endpointConfigured":true,"credentialConfigured":false},
+    {
+      "sourceId": "cms10_ikun", "displayName": "爱坤影视", "kinds": ["search", "online_read", "offline_download"],
+      "categories": ["video"], "mode": "single", "notes": "内置独立影视片源，支持选集和有限时长 HLS 下载。",
+      "enabled": false, "health": "unknown", "endpointConfigured": true, "credentialConfigured": false
+    },
+    {
+      "sourceId": "cms10_modu", "displayName": "魔都影视", "kinds": ["search", "online_read", "offline_download"],
+      "categories": ["video"], "mode": "single", "notes": "内置独立影视片源，支持选集和有限时长 HLS 下载。",
+      "enabled": false, "health": "unknown", "endpointConfigured": true, "credentialConfigured": false
+    },
+    {
+      "sourceId": "cms10_uku", "displayName": "U酷影视（可选）", "kinds": ["search", "online_read", "offline_download"],
+      "categories": ["video"], "mode": "single", "notes": "可选影视备源，默认停用，可用性受网络和来源影响。",
+      "enabled": false, "health": "unknown", "endpointConfigured": true, "credentialConfigured": false
+    },
+    {
+      "sourceId": "cms10_xinlang", "displayName": "新浪影视（可选）", "kinds": ["search", "online_read", "offline_download"],
+      "categories": ["video"], "mode": "single", "notes": "可选影视备源，默认停用，可用性受网络和来源影响。",
+      "enabled": false, "health": "unknown", "endpointConfigured": true, "credentialConfigured": false
+    },
+    {
+      "sourceId": "guwendao", "displayName": "古文岛（公开古籍）", "kinds": ["search", "online_read", "offline_download"],
+      "categories": ["book"], "mode": "single", "notes": "公开古籍目录标题筛选与全文，使用文章阅读器。",
+      "enabled": true, "health": "unknown", "endpointConfigured": false, "credentialConfigured": false
+    },
+    {
+      "sourceId": "kuaikan", "displayName": "快看漫画（公开免费章节）", "kinds": ["search", "online_read", "offline_download"],
+      "categories": ["comic"], "mode": "single", "notes": "公开免费章节在线阅读与 CBZ 下载，不获取锁定章节。",
+      "enabled": true, "health": "unknown", "endpointConfigured": false, "credentialConfigured": false
+    },
+    {
+      "sourceId": "webtoon", "displayName": "WEBTOON 繁体中文", "kinds": ["search", "online_read", "offline_download"],
+      "categories": ["comic"], "mode": "single", "notes": "公开免费章节与图片，付费或应用专属内容不可读取。",
+      "enabled": true, "health": "unknown", "endpointConfigured": false, "credentialConfigured": false
+    },
+    {
+      "sourceId": "xkcd", "displayName": "xkcd 英文静态漫画", "kinds": ["search", "online_read", "offline_download"],
+      "categories": ["comic"], "mode": "single", "notes": "官方静态漫画归档标题筛选与单幅阅读、CBZ 下载。",
+      "enabled": true, "health": "unknown", "endpointConfigured": false, "credentialConfigured": false
+    },
     {
       "sourceId": "tvmaze",
       "displayName": "TVMaze",
@@ -76,11 +121,11 @@
     {
       "sourceId": "archive",
       "displayName": "Internet Archive",
-      "kinds": ["search"],
+      "kinds": ["search", "online_read", "offline_download"],
       "categories": ["book"],
       "mode": "single",
-      "notes": "公开图书资料搜索 API，限定文本类条目，提供作品标题和描述。",
-      "enabled": false,
+      "notes": "历史公版图书检索，公开 PDF 使用文章阅读器；受限或没有公开文件的条目不可读取。",
+      "enabled": true,
       "health": "unknown",
       "endpointConfigured": false,
       "credentialConfigured": false

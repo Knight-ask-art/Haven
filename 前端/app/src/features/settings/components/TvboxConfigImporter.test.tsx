@@ -5,7 +5,7 @@
 // 这里钉住的是「能点什么、能看见什么」：
 // - 预览成功前保存不可达；预览失败不留摘要；地址一改摘要作废；
 // - 摘要只出现聚合计数，绝不出现配置地址；
-// - 保存成功后刷新来源列表；已导入的 TVBox 来源只读、停用、没有启用开关。
+// - 保存成功后刷新来源列表并报告识别结果；父配置没有启用开关，子来源独立管理。
 
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
@@ -25,7 +25,7 @@ vi.mock("../ipc/sources-gateway", async (importOriginal) => {
 })
 
 import { HavenError } from "@/lib/ipc/errors"
-import type { SourceDescriptorDto, SourceRegistryDto, TvboxConfigPreviewDto } from "@/lib/ipc/generated/wire"
+import type { SourceDescriptorDto, SourceRegistryDto, TvboxConfigPreviewDto, TvboxConfigSaveResult } from "@/lib/ipc/generated/wire"
 import { TvboxConfigImporter, type TvboxConfigImporterProps } from "./TvboxConfigImporter"
 
 const CONFIG_URL = "https://config.example.invalid/tvbox.json"
@@ -60,7 +60,7 @@ function source(overrides: Partial<SourceDescriptorDto> = {}): SourceDescriptorD
     kinds: [],
     categories: ["video"],
     mode: "single",
-    notes: "这是你导入的 TVBox / FongMi 配置。该来源当前处于停用状态：本版本尚未提供影视搜索与播放能力。",
+    notes: "TVBox / FongMi 父配置，已识别的子来源独立管理。",
     enabled: false,
     health: "unknown",
     endpointConfigured: true,
@@ -193,13 +193,16 @@ describe("TvboxConfigImporter 的预览闸门", () => {
 })
 
 describe("TvboxConfigImporter 的保存", () => {
-  it("只调用一次保存网关，随后刷新来源并说明来源保持停用", async () => {
+  it("只调用一次保存网关，随后刷新来源并展示真实子来源报告", async () => {
     mocks.previewTvboxConfig.mockResolvedValue(facts())
     mocks.saveTvboxConfig.mockResolvedValue({
       schemaVersion: 1,
       sourceId: SOURCE_ID,
       preview: facts(),
-    })
+      childSourceIds: ["custom_cms10_0123456789ab"],
+      cacheSaved: true,
+      sites: [{ row: 1, sourceId: "custom_cms10_0123456789ab", status: "identified" }],
+    } satisfies TvboxConfigSaveResult)
     const { showNotice, onChanged } = renderImporter()
     openForm()
     fillForm("  客厅电视源  ", CONFIG_URL)
@@ -217,13 +220,13 @@ describe("TvboxConfigImporter 的保存", () => {
       displayName: "客厅电视源",
       url: CONFIG_URL,
     })
+    await screen.findByRole("dialog", { name: "TVBox 导入报告" })
     expect(onChanged).toHaveBeenCalledTimes(1)
-    expect(showNotice).toHaveBeenCalledWith("TVBox 配置已导入；来源保持停用，搜索与播放尚不可用")
-
-    const saved = await screen.findByText("配置已保存，来源保持停用")
-    expect(saved).toBeTruthy()
-    expect(screen.getByText(/尚未提供影视搜索与播放能力/)).toBeTruthy()
-    expect(screen.getByText(new RegExp(SOURCE_ID))).toBeTruthy()
+    expect(showNotice).toHaveBeenCalledWith("配置已保存，已识别 1 个子来源；新子来源请确认后启用")
+    expect(screen.getByText("已识别 CMS10 JSON 接口，已加入子来源")).toBeTruthy()
+    expect(screen.getByText(/新子来源默认停用/)).toBeTruthy()
+    fireEvent.click(screen.getByRole("button", { name: "返回来源列表" }))
+    expect(screen.queryByRole("dialog")).toBeNull()
   })
 
   it("保存失败时保留摘要与输入，可以重试，且不刷新来源", async () => {
@@ -253,9 +256,9 @@ describe("已导入的 TVBox 来源行", () => {
 
     expect(screen.getByText("客厅电视源")).toBeTruthy()
     expect(screen.getByText("影视 · 单一来源 · TVBox / FongMi 配置")).toBeTruthy()
-    expect(screen.getByText(/已停用。本版本尚未提供影视搜索与播放能力，暂不支持启用，因此没有启用开关。/)).toBeTruthy()
-    // 唯一的按钮是"导入配置"：这类来源在页面上没有任何启用/停用入口。
-    expect(screen.getAllByRole("button").map((button) => button.textContent)).toEqual(["导入配置"])
+    expect(screen.getByText("配置容器不参与搜索；已识别的子来源可在来源列表独立启用。")).toBeTruthy()
+    expect(screen.getAllByRole("button").map((button) => button.textContent)).toEqual(["刷新子来源", "导入配置"])
+    expect(screen.queryByRole("switch")).toBeNull()
     expect(screen.queryByRole("menuitem")).toBeNull()
     expect(screen.queryByText(/启用来源|停用来源/)).toBeNull()
   })
