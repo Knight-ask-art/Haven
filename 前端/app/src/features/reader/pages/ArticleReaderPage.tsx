@@ -1,3 +1,4 @@
+import { useContentBack } from "@/features/session/lib/useContentBack"
 import { reportFirstContentRendered } from "@/features/onboarding/content-opened"
 import { useMarkerNavigation } from "@/features/markers/lib/use-marker-navigation"
 import { createElement, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
@@ -189,12 +190,12 @@ export function ArticleReaderPage() {
 }
 
 function ArticleReaderUnavailable() {
-  const navigate = useNavigate()
+  const backFromContent = useContentBack()
 
   return (
     <div className="flex min-h-[100dvh] flex-col bg-[#f4eee1] text-[#3b3226]">
       <header className="flex h-[68px] items-center gap-3 border-b border-black/[0.07] px-5 sm:px-8">
-        <button type="button" onClick={() => navigate(-1)} aria-label="返回" className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full transition-colors hover:bg-black/[0.06]">
+        <button type="button" onClick={() => backFromContent()} aria-label="返回" className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full transition-colors hover:bg-black/[0.06]">
           <ArrowLeft className="h-4 w-4" />
         </button>
         <p className="text-sm font-semibold">文章阅读</p>
@@ -211,6 +212,7 @@ function ArticleReaderUnavailable() {
 
 function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleReaderMode }) {
   const navigate = useNavigate()
+  const backFromContent = useContentBack()
   const { mediaItemId } = useParams<{ mediaItemId?: string }>()
   const initialPosition = useMarkerNavigation(mediaItemId)
   const runtimeState = resolveArticleReaderRuntimeState(clientMode)
@@ -1112,7 +1114,7 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
         chromeDimmed ? "opacity-55 hover:opacity-100" : "opacity-100",
       )}>
         <div className="flex min-w-0 items-center gap-3">
-          <button type="button" onClick={() => navigate(-1)} aria-label="返回" className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full transition-colors hover:bg-black/[0.06] dark:hover:bg-white/[0.08]">
+          <button type="button" onClick={() => backFromContent()} aria-label="返回" className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full transition-colors hover:bg-black/[0.06] dark:hover:bg-white/[0.08]">
             <ArrowLeft className="h-[16px] w-[16px]" />
           </button>
           <div className="min-w-0">

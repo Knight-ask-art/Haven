@@ -496,6 +496,10 @@ impl haven_domain::contracts::ComicProgressSubjectRepository for SqliteRepositor
 
 #[async_trait::async_trait]
 impl haven_domain::contracts::MediaItemRepository for SqliteRepositories {
+    async fn has_pdf_resource(&self, id: haven_domain::ids::MediaItemId) -> Result<bool, haven_common::AppError> {
+        Ok(haven_domain::contracts::ResourceRepository::list_by_media_item(&self.resource, id).await?.iter()
+            .any(|resource| resource.mime_type.as_deref() == Some("application/pdf")))
+    }
     async fn get(
         &self,
         id: haven_domain::ids::MediaItemId,
@@ -600,6 +604,9 @@ impl haven_domain::contracts::HistoryRepository for SqliteRepositories {
     ) -> Result<Vec<haven_domain::entities::HistoryEntry>, haven_common::AppError> {
         self.history.recent(limit).await
     }
+    async fn recent_page(&self, limit: u32, offset: u32) -> Result<Vec<haven_domain::entities::HistoryEntry>, haven_common::AppError> {
+        self.history.recent_page(limit, offset).await
+    }
     async fn clear_all(&self) -> Result<(), haven_common::AppError> {
         self.history.clear_all().await
     }
@@ -688,6 +695,9 @@ impl haven_domain::contracts::MarkerRepository for SqliteRepositories {
         limit: u32,
     ) -> Result<Vec<haven_domain::entities::Marker>, haven_common::AppError> {
         self.marker.list_all(limit).await
+    }
+    async fn list_all_page(&self, limit: u32, offset: u32, kind: Option<haven_domain::enums::MarkerType>) -> Result<Vec<haven_domain::entities::Marker>, haven_common::AppError> {
+        self.marker.list_all_page(limit, offset, kind).await
     }
     async fn save(
         &self,

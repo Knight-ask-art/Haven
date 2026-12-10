@@ -2,7 +2,7 @@
 
 use tauri::State;
 
-use haven_application::wire::{ErrorDto, HomeDto};
+use haven_application::wire::{ContinueItemDto, ErrorDto, HomeDto};
 
 use crate::ipc::{run_blocking, to_error_dto};
 use crate::state::AppState;
@@ -15,6 +15,13 @@ pub async fn run_home_get(state: &AppState) -> Result<HomeDto, ErrorDto> {
 pub async fn home_get(state: State<'_, AppState>) -> Result<HomeDto, ErrorDto> {
     let state = (*state.inner()).clone();
     run_blocking(move || async move { run_home_get(&state).await }).await
+}
+
+/// Bounded, read-only startup candidates independent of shelves and favorites.
+#[tauri::command]
+pub async fn home_continue(state: State<'_, AppState>) -> Result<Vec<ContinueItemDto>, ErrorDto> {
+    let state = (*state.inner()).clone();
+    run_blocking(move || async move { state.home.build_continue_items().await.map_err(|e| to_error_dto(&e)) }).await
 }
 
 #[cfg(test)]

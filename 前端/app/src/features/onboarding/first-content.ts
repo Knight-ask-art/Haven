@@ -3,7 +3,7 @@ import { getHavenClient } from "@/lib/ipc/runtime"
 import { toHavenError } from "@/lib/ipc/errors"
 import { pickLocalDirectory } from "@/features/settings/ipc/storage-gateway"
 import { startTrackedScan } from "@/features/settings/lib/scan-store"
-import { primaryActionRoute } from "@/features/media/lib/primary-action-route"
+import { onStorageLocationRemoved } from "@/features/settings/lib/storage-location-removal"
 
 interface Flow { locationId: string | null; picking: boolean; error: string | null; offered: boolean }
 // Keep the previous dismissal key so existing users are not prompted again.
@@ -13,6 +13,9 @@ let state: Flow = { locationId: null, picking: false, error: null, offered: read
 const listeners = new Set<() => void>()
 function update(patch: Partial<Flow>) { state = { ...state, ...patch }; listeners.forEach(notify => notify()) }
 function subscribe(notify: () => void) { listeners.add(notify); return () => { listeners.delete(notify) } }
+onStorageLocationRemoved(id => {
+  if (state.locationId === id) update({ locationId: null, error: null })
+})
 export function useFirstContentFlow() { return useSyncExternalStore(subscribe, () => state) }
 /** Claim the automatic prompt, synchronously shared by both entry routes. */
 export function claimFirstContentPrompt(): boolean {
@@ -38,13 +41,9 @@ export async function scanFirstDirectory(id: string) {
   update({ locationId: id, error: null })
   try { await startTrackedScan(id) } catch (cause) { update({ error: toHavenError(cause).message }) }
 }
-export async function readFirstLibraryItem() {
+/** Only used to check whether the initial library is empty, never to attribute scan results. */
+export async function checkFirstLibraryEmpty() {
   const page = await getHavenClient().libraryList({ category: "all", mediaTypes: null, query: null,
     sort: "recently_added", cursor: null, limit: 1 })
-  const item = page.items[0]
-  if (!item) return null
-  const action = item.primaryAction
-  const route = primaryActionRoute(action)
-  return { title: item.title, route: route ?? `/work/${encodeURIComponent(item.workId)}`,
-    mediaItemId: route && action?.kind !== "open_edition" ? action?.mediaItemId ?? null : null }
+  return page.items.length === 0 && (page.total ?? 0) === 0 && page.nextCursor === null
 }

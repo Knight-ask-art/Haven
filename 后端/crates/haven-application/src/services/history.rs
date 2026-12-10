@@ -171,6 +171,16 @@ impl HistoryService {
         self.to_dtos(entries).await
     }
 
+    pub async fn recent_page(&self, limit: u32, offset: u32) -> Result<Vec<HistoryEntryDto>, AppError> {
+        let entries = self.ports.as_history()
+            .recent_page(limit.min(crate::services::library::MAX_LIMIT), offset).await?;
+        self.to_dtos(entries).await
+    }
+
+    pub async fn delete(&self, id: HistoryEntryId) -> Result<bool, AppError> {
+        self.ports.as_history().delete(id).await
+    }
+
     /// `history_clear`：只清历史，不动 Progress / Favorite / Marker（契约 §23.2）。
     /// 单条 DELETE 语句原子执行，无条目数上限（审查修复：原实现只删 10k 条）。
     pub async fn clear(&self) -> Result<(), AppError> {

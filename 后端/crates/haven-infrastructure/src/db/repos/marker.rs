@@ -112,18 +112,25 @@ impl MarkerRepository for SqliteMarkerRepository {
     }
 
     async fn list_all(&self, limit: u32) -> Result<Vec<Marker>, AppError> {
+        self.list_all_page(limit, 0, None).await
+    }
+
+    async fn list_all_page(
+        &self, limit: u32, offset: u32, kind: Option<haven_domain::enums::MarkerType>,
+    ) -> Result<Vec<Marker>, AppError> {
+        let kind = kind.as_ref().map(enum_to_db_str).transpose()?;
         let conn = self.db.lock();
         let mut stmt = conn
             .prepare(&format!(
                 "SELECT {SELECT_COLUMNS} FROM markers
-                 WHERE deleted_at IS NULL
-                 ORDER BY created_at DESC
-                 LIMIT ?1"
+                 WHERE deleted_at IS NULL AND (?3 IS NULL OR marker_type = ?3)
+                 ORDER BY created_at DESC, id DESC
+                 LIMIT ?1 OFFSET ?2"
             ))
             .map_err(map_db_error("查询标记失败"))?;
         let rows = stmt
             .query_map(
-                rusqlite::params![i64::from(limit.min(MAX_MARKER_LIST_LIMIT))],
+                rusqlite::params![i64::from(limit.min(MAX_MARKER_LIST_LIMIT)), offset, kind],
                 row_to_marker,
             )
             .map_err(map_db_error("查询标记失败"))?;
@@ -254,6 +261,27 @@ mod tests {
             updated_at: haven_common::UtcMillis::now(),
             deleted_at: None,
         }
+    }
+
+    #[tokio::test]
+    async fn old_bookmark_is_not_ejected_by_newer_highlights() {
+        let db = Arc::new(Db::open_in_memory().unwrap());
+        let (w, e, m) = seed_content(&db);
+        let repo = SqliteMarkerRepository::new(db);
+        let mut bookmark = sample_marker(w, e, m);
+        bookmark.marker_type = MarkerType::Bookmark;
+        bookmark.created_at = haven_common::UtcMillis(1);
+        repo.save(&bookmark).await.unwrap();
+        for counter in 0..200 {
+            let mut highlight = sample_marker(w, e, m);
+            highlight.marker_type = MarkerType::Highlight;
+            highlight.created_at = haven_common::UtcMillis(2 + counter);
+            repo.save(&highlight).await.unwrap();
+        }
+        let only_bookmarks = repo.list_all_page(200, 0, Some(MarkerType::Bookmark)).await.unwrap();
+        assert_eq!(only_bookmarks[0].id, bookmark.id);
+        assert!(repo.soft_delete(bookmark.id).await.unwrap());
+        assert_eq!(repo.list_all_page(200, 0, Some(MarkerType::Highlight)).await.unwrap().len(), 200);
     }
 
     #[tokio::test]

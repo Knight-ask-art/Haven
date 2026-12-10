@@ -3,12 +3,13 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { MemoryRouter, Route, Routes, useLocation } from "react-router"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import type { LibraryPageStream } from "../ipc/gateway"
 import type { LibraryMediaItemData } from "../components/MediaItem"
 import { LibraryPage } from "./LibraryPage"
 
 const { getLibraryBrowseItems, markLibraryItemCompleted, removeLibraryItem, libraryEvents } = vi.hoisted(() => ({
   libraryEvents: { changed: null as null | (() => void) },
-  getLibraryBrowseItems: vi.fn<() => Promise<LibraryMediaItemData[]>>(),
+  getLibraryBrowseItems: vi.fn<(stream?: LibraryPageStream) => Promise<LibraryMediaItemData[]>>(),
   markLibraryItemCompleted: vi.fn<(item: LibraryMediaItemData) => Promise<void>>(),
   removeLibraryItem: vi.fn<(workId: string) => Promise<void>>(),
 }))
@@ -179,4 +180,24 @@ describe("LibraryPage batch selection lifecycle", () => {
     expect(screen.getByText("已选 1 项")).toBeTruthy()
     expect(screen.getByRole("button", { name: "标记已看" })).toBeTruthy()
   })
+})
+
+it("retains already received works on second-page failure and retries that cursor", async () => {
+  const first = item("首批作品", "movie")
+  const second = item("次批作品", "book")
+  getLibraryBrowseItems.mockImplementation(async stream => {
+    if (!stream?.cursor) {
+      stream?.onPage?.([first], "next-cursor")
+      throw { code:"DATABASE_ERROR", userMessage:"下一页暂不可用", retryable:true }
+    }
+    expect(stream.cursor).toBe("next-cursor")
+    stream.onPage?.([second], null)
+    return [second]
+  })
+  renderPage()
+  expect((await screen.findAllByText("首批作品")).length).toBeGreaterThan(0)
+  await screen.findByText(/部分内容未加载/)
+  fireEvent.click(screen.getByRole("button",{name:"重试剩余内容"}))
+  expect((await screen.findAllByText("次批作品")).length).toBeGreaterThan(0)
+  expect(screen.getAllByText("首批作品").length).toBeGreaterThan(0)
 })

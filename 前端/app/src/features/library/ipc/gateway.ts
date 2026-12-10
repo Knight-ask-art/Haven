@@ -154,15 +154,23 @@ export async function getLibraryBrowsePage(
   }
 }
 
-/** 消费完整 cursor 链；循环 cursor 是协议错误，不能静默重复请求。 */
-export async function loadAllLibraryPages(client: HavenClient = getHavenClient()): Promise<LibraryMediaItemData[]> {
+export interface LibraryPageStream {
+  cursor?: string | null
+  seen?: Set<string>
+  onPage?: (items: LibraryMediaItemData[], nextCursor: string | null) => void
+}
+
+/** Consume a cursor chain, exposing each validated page before the next request. */
+export async function loadAllLibraryPages(client: HavenClient = getHavenClient(), stream: LibraryPageStream = {}): Promise<LibraryMediaItemData[]> {
   const items: LibraryMediaItemData[] = []
-  const seen = new Set<string>()
-  let cursor: string | null = null
+  const seen = new Set(stream.seen)
+  let cursor: string | null = stream.cursor ?? null
   for (;;) {
     const page = await client.libraryList(listRequest(cursor))
-    items.push(...page.items.map(toMediaItemData))
+    const received = page.items.map(toMediaItemData)
     cursor = acceptLibraryCursor(seen, page.nextCursor)
+    items.push(...received)
+    stream.onPage?.(received, cursor)
     if (cursor === null) return items
   }
 }
@@ -175,10 +183,10 @@ export async function findLibraryItemById(
 }
 
 /** 拉取媒体库卡片投影：浏览器演示目录 or 真实 library_list（完整 cursor 序列）。 */
-export async function getLibraryBrowseItems(): Promise<LibraryMediaItemData[]> {
+export async function getLibraryBrowseItems(stream?: LibraryPageStream): Promise<LibraryMediaItemData[]> {
   const runtimeState = resolveLibraryRuntimeState(getHavenClientMode())
   if (runtimeState === "demo") return REPRESENTATIVE_ITEMS
-  return loadAllLibraryPages(getHavenClient())
+  return loadAllLibraryPages(getHavenClient(), stream)
 }
 
 /** 详情页收藏初始化使用同一服务端 WorkCard 投影，避免 localStorage 伪造权威状态。 */

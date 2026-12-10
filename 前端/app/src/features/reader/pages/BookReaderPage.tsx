@@ -1,3 +1,4 @@
+import { useContentBack } from "@/features/session/lib/useContentBack"
 import { reportFirstContentRendered } from "@/features/onboarding/content-opened"
 import { useMarkerNavigation } from "@/features/markers/lib/use-marker-navigation"
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react"
@@ -291,12 +292,12 @@ export function BookReaderPage() {
 }
 
 function BookReaderUnavailable() {
-  const navigate = useNavigate()
+  const backFromContent = useContentBack()
 
   return (
     <div className="flex min-h-[100dvh] flex-col bg-[#f5efe3] text-[#3c332b]">
       <header className="flex h-[68px] items-center gap-3 border-b border-black/[0.07] px-5 sm:px-8">
-        <button type="button" onClick={() => navigate(-1)} aria-label="返回" className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full transition-colors hover:bg-black/[0.06]">
+        <button type="button" onClick={() => backFromContent()} aria-label="返回" className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full transition-colors hover:bg-black/[0.06]">
           <ArrowLeft className="h-4 w-4" />
         </button>
         <p className="text-sm font-semibold">图书阅读</p>
@@ -313,6 +314,7 @@ function BookReaderUnavailable() {
 
 function BookReaderExperience({ clientMode }: { clientMode: ActiveBookReaderMode }) {
   const navigate = useNavigate()
+  const backFromContent = useContentBack()
   const { mediaItemId } = useParams<{ mediaItemId?: string }>()
   const initialPosition = useMarkerNavigation(mediaItemId)
   const runtimeState = resolveBookReaderRuntimeState(clientMode)
@@ -1226,7 +1228,7 @@ function BookReaderExperience({ clientMode }: { clientMode: ActiveBookReaderMode
         showTools || drawerOpen || settingsOpen ? "translate-y-0 opacity-100" : "-translate-y-[8px] opacity-30 hover:opacity-100",
       )}>
         <div className="flex min-w-0 items-center gap-3">
-          <button type="button" onClick={() => navigate(-1)} aria-label="返回" className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full transition-colors hover:bg-black/[0.06] dark:hover:bg-white/[0.08]"><ArrowLeft className="h-[16px] w-[16px]" /></button>
+          <button type="button" onClick={() => backFromContent()} aria-label="返回" className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full transition-colors hover:bg-black/[0.06] dark:hover:bg-white/[0.08]"><ArrowLeft className="h-[16px] w-[16px]" /></button>
           <div className="min-w-0">
             <p className="truncate text-sm font-semibold">{bookTitle}</p>
             <p className="truncate text-[11px] opacity-55" aria-live="polite">{headerContext} · {mediaItemId || "d3"}{isTextPagination && ` · 第 ${paginationPageIndex + 1}/${paginationPageCount} 页`}</p>
@@ -1287,7 +1289,7 @@ function BookReaderExperience({ clientMode }: { clientMode: ActiveBookReaderMode
                   重试
                 </button>
               )}
-              <button type="button" onClick={() => navigate(-1)} className="rounded-full border border-current/20 px-4 py-2 text-sm font-semibold transition-colors hover:bg-current/5">
+              <button type="button" onClick={() => backFromContent()} className="rounded-full border border-current/20 px-4 py-2 text-sm font-semibold transition-colors hover:bg-current/5">
                 返回详情
               </button>
             </div>

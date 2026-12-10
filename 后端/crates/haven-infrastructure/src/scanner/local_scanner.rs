@@ -12,9 +12,9 @@
 //!      User/Unknown 显式非可用状态、OfflineAvailable（下载归属）一律不动。
 //! - D1 保守改名复用：**整次扫描结束后**（已知全部新条目）才尝试匹配：
 //!   同存储、位于根内、类型+MIME+size 一致、首末指纹相等、且新全量哈希与旧哈希相等
-//!   （旧行无哈希或大文件无全量哈希 → 不复用）；旧路径正向 NotFound（仅 NotFound 视为缺失，
+//!   （旧行没有全量哈希 → 不猜测）；旧路径正向 NotFound（仅 NotFound 视为缺失，
 //!   其它 IO 错误抑制匹配）、目标未被占用、唯一旧候选且唯一新候选。
-//!   当前图片目录没有完整内容哈希，与大文件一样不自动复用改名身份。
+//!   目前图片目录没有完整内容哈希，因此不自动复用改名身份。
 //!
 //! R-MAIN-09B：生产唯一入口 `scan_target(&ScanTarget)`，关闭 get_scan_target 返回后到
 //! 消费/写入之间的 DB 状态 TOCTOU：
@@ -54,7 +54,7 @@ use crate::scanner::detect::{
     detect_by_extension, detect_image_sequence, is_supported_image_file_name,
 };
 use crate::scanner::fingerprint::{
-    FULL_HASH_THRESHOLD, FileFingerprint, fast_fingerprint, full_hash_sha256,
+    FileFingerprint, fast_fingerprint, full_hash_sha256_cancellable,
 };
 
 /// 单次扫描的统计结果。
@@ -359,7 +359,7 @@ impl LocalLibraryScanner {
 
             report.recognized += 1;
             // D1：metadata / 指纹 / 全量哈希（只读）+ 现有精确路径匹配；写入推迟。
-            match self.prepare_entry(token, storage_id, path, &detected).await {
+            match self.prepare_entry(token, storage_id, path, &detected, observer).await {
                 Ok(Some(prepared)) => deferred.push((path.to_path_buf(), prepared)),
                 Ok(None) => report.skipped += 1,
                 // R-MAIN-09B 返工（阻塞 2）错误分类：
@@ -376,10 +376,16 @@ impl LocalLibraryScanner {
                         // IO/解析错误的原文（含路径），且会被前端保留最近一条，
                         // 因此不上报原始错误详情。
                         o.on_warning(
-                            format!("文件索引失败（{}）: {}", e.code().as_str(), file_name(path)),
+                            if e.code().as_str() == "SCAN_REBOUND_CONTENT_UNVERIFIED" {
+                                format!("无法确认同名文件是原文件，已保留旧记录：{}", file_name(path))
+                            } else { format!("文件索引失败（{}）: {}", e.code().as_str(), file_name(path)) },
                             to_progress(&report, Some(path)),
                         );
                     }
+                }
+                Err(e) if e.code().as_str() == "SCAN_HASH_CANCELLED" => {
+                    scan_complete = false;
+                    break;
                 }
                 Err(e) => return Err(e),
             }
@@ -413,18 +419,21 @@ impl LocalLibraryScanner {
                 .flatten()
                 .and_then(|old| root_candidates.iter().find(|r| r.id == old));
             match self
-                .write_entry(token, storage_id, path, prepared, reuse)
+                .write_entry(token, storage_id, path, prepared, reuse, observer)
                 .await
             {
                 Ok(IndexOutcome::New) => report.new += 1,
                 Ok(IndexOutcome::Updated) => report.updated += 1,
                 Ok(IndexOutcome::Skipped) => report.skipped += 1,
+                Err(e) if e.code().as_str() == "SCAN_HASH_CANCELLED" => { scan_complete = false; break; }
                 Err(e) if is_file_level_error(&e) => {
                     report.errors += 1;
                     scan_complete = false;
                     if let Some(o) = observer {
                         o.on_warning(
-                            format!("文件索引失败（{}）: {}", e.code().as_str(), file_name(path)),
+                            if e.code().as_str() == "SCAN_REBOUND_CONTENT_UNVERIFIED" {
+                                format!("无法确认同名文件是原文件，已保留旧记录：{}", file_name(path))
+                            } else { format!("文件索引失败（{}）: {}", e.code().as_str(), file_name(path)) },
                             to_progress(&report, Some(path)),
                         );
                     }
@@ -494,6 +503,7 @@ impl LocalLibraryScanner {
         storage_id: StorageLocationId,
         path: &Path,
         detected: &crate::scanner::detect::DetectResult,
+        observer: Option<&dyn ScanObserver>,
     ) -> Result<Option<PreparedEntry>, AppError> {
         let _ = token;
         let meta = std::fs::metadata(path).map_err(|e| {
@@ -598,7 +608,8 @@ impl LocalLibraryScanner {
                 && resource.size == Some(size)
                 && resource.modified_ms == Some(modified_ms)
                 && resource.fingerprint_first.as_deref()
-                    == Some(fingerprint.first_chunk_sha256.as_str());
+                    == Some(fingerprint.first_chunk_sha256.as_str())
+                && resource.fingerprint_last.as_deref() == Some(fingerprint.last_chunk_sha256.as_str());
             // R-MAIN-08A 恢复/规范化判定（Scanner 逐项验证是唯一恢复路径）：
             // - **storage overlay**（availability_source == Storage）且非 Available → 恢复 Available/User
             //   （即使 fingerprint 未变，文件已存在必须撤销 overlay）。
@@ -623,14 +634,17 @@ impl LocalLibraryScanner {
                 && !needs_source_normalize
                 && !needs_mime_normalize
                 && !needs_type_normalize
+                && (is_image_sequence || resource.hash.is_some() || resource.availability == Availability::OfflineAvailable)
             {
                 return Ok(None);
             }
         }
 
-        // 全量哈希（大文件不做 §42）：只为小文件计算，同时作为改名复用的强证据。
-        let full_hash = if !is_image_sequence && size <= FULL_HASH_THRESHOLD {
-            Some(full_hash_off_thread(path).await?)
+        // Full content identity is seeded once for local files, including videos.
+        // Ordinary unchanged rescans above still sample the edges; a missing
+        // legacy identity must be seeded before moving, not inferred after.
+        let full_hash = if !is_image_sequence {
+            Some(full_hash_off_thread(path, observer).await?)
         } else {
             None
         };
@@ -652,6 +666,7 @@ impl LocalLibraryScanner {
         path: &Path,
         prepared: &PreparedEntry,
         reuse: Option<&Resource>,
+        observer: Option<&dyn ScanObserver>,
     ) -> Result<IndexOutcome, AppError> {
         let detected = &prepared.detected;
         let fingerprint = &prepared.fingerprint;
@@ -696,7 +711,7 @@ impl LocalLibraryScanner {
         }
         if reuse.is_some() {
             if let Some(expected) = &prepared.full_hash {
-                if full_hash_off_thread(path).await? != *expected {
+                if full_hash_off_thread(path, observer).await? != *expected {
                     return Err(AppError::new(
                         "SCAN_STAT_FAILED",
                         haven_common::ErrorKind::Io,
@@ -712,6 +727,14 @@ impl LocalLibraryScanner {
         if let Some(resource) = existing {
             let needs_overlay_restore = resource.availability_source == AvailabilitySource::Storage
                 && resource.availability != Availability::Available;
+            if needs_overlay_restore && !storage_identity_matches(&resource, prepared) {
+                return Err(AppError::new(
+                    "SCAN_REBOUND_CONTENT_UNVERIFIED",
+                    haven_common::ErrorKind::Conflict,
+                    "同名位置无法确认是原文件；旧记录已保留，请检查目录或文件",
+                    true,
+                ));
+            }
             let needs_source_normalize = resource.availability == Availability::Available
                 && matches!(
                     resource.availability_source,
@@ -1225,23 +1248,30 @@ fn emit_progress(observer: Option<&dyn ScanObserver>, report: &ScanReport, path:
     }
 }
 
-/// 全量哈希移入 blocking 池（审查 P1-1）：单文件上限 FULL_HASH_THRESHOLD
-/// （512MiB 量级）的顺序读盘直接调用会阻塞 tokio worker 数秒，扫描并发下
-/// 可能饿死同 runtime 的其他 async 任务。
-async fn full_hash_off_thread(path: &Path) -> Result<String, AppError> {
+/// Keep large sequential reads off the async reactor and stop them at chunk
+/// boundaries when the user cancels the scan.
+async fn full_hash_off_thread(path: &Path, observer: Option<&dyn ScanObserver>) -> Result<String, AppError> {
+    use std::sync::atomic::{AtomicBool, Ordering};
     let owned = path.to_path_buf();
-    tokio::task::spawn_blocking(move || full_hash_sha256(&owned))
-        .await
-        .map_err(|e| {
-            AppError::new(
-                "INTERNAL_ERROR",
-                haven_common::ErrorKind::Internal,
-                "文件哈希任务失败",
-                false,
-            )
-            .with_source(e)
-        })
-        .and_then(|inner| inner)
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let worker_flag = Arc::clone(&cancelled);
+    let mut worker = tokio::task::spawn_blocking(move || {
+        full_hash_sha256_cancellable(&owned, || worker_flag.load(Ordering::Relaxed))
+    });
+    let result = loop {
+        tokio::select! {
+            result = &mut worker => break result,
+            _ = tokio::time::sleep(std::time::Duration::from_millis(40)), if observer.is_some() => {
+                if observer.is_some_and(|handle| handle.is_cancelled()) {
+                    cancelled.store(true, Ordering::Relaxed);
+                    break (&mut worker).await;
+                }
+            }
+        }
+    };
+    result.map_err(|e| AppError::new(
+        "INTERNAL_ERROR", haven_common::ErrorKind::Internal, "文件哈希任务失败", false,
+    ).with_source(e))?
 }
 
 /// 仅把包含至少一个直接图片子项的可见目录登记为 `ImageSequence`。
@@ -1446,6 +1476,7 @@ fn is_file_level_error(e: &AppError) -> bool {
             | "FINGERPRINT_READ_FAILED"
             | "FINGERPRINT_IO_FAILED"
             | "FORMAT_FILE_TOO_LARGE"
+            | "SCAN_REBOUND_CONTENT_UNVERIFIED"
     )
 }
 
@@ -1647,6 +1678,16 @@ fn rename_evidence_matches(
 /// 只有在"唯一旧候选 ↔ 唯一新条目"时复用；任一旧候选对应 ≥2 个新条目、或任一新条目
 /// 对应 ≥2 个旧候选 → 全部不复用（不任意配对）。调用方保证只有完整成功的扫描才调用，
 /// 因此 `deferred` 就是本次扫描的全部新条目清单。
+fn storage_identity_matches(old: &Resource, prepared: &PreparedEntry) -> bool {
+    if let (Some(old_hash), Some(new_hash)) = (&old.hash, &prepared.full_hash) {
+        return old_hash.algorithm == haven_domain::enums::HashAlgorithm::Sha256
+            && &old_hash.digest == new_hash;
+    }
+    // Pre-upgrade files and image sequences cannot establish full identity
+    // after relocation. Refuse to hand their personal state to different bytes.
+    false
+}
+
 fn plan_rename_reuse(
     root: &Path,
     root_candidates: &[Resource],
@@ -3164,11 +3205,11 @@ mod tests {
     }
 
     #[test]
-    fn large_files_without_full_hash_are_not_reused() {
+    fn large_file_identity_requires_matching_recorded_full_hash() {
         let dir = TempDir::new().unwrap();
         let root = dir.path().to_path_buf();
         let fp = FileFingerprint {
-            size: 10,
+            size: 600 * 1024 * 1024,
             modified_ms: 2,
             first_chunk_sha256: "aa".into(),
             last_chunk_sha256: "bb".into(),
@@ -3183,7 +3224,7 @@ mod tests {
                 path: normalize_path(&root.join("old.mkv")),
             },
             mime_type: Some("video/x-matroska".into()),
-            size: Some(10),
+            size: Some(600 * 1024 * 1024),
             hash: None,
             availability: Availability::Available,
             availability_source: AvailabilitySource::User,
@@ -3200,7 +3241,7 @@ mod tests {
             }),
             ..old.clone()
         };
-        let prepared = PreparedEntry {
+        let mut prepared = PreparedEntry {
             detected: detect_by_extension("new.mkv").unwrap(),
             fingerprint: fp,
             modified_ms: 2,
@@ -3222,6 +3263,10 @@ mod tests {
             &prepared,
             &observed
         ));
+        prepared.full_hash = Some("cc".into());
+        assert!(rename_evidence_matches(&root, &with_hash, &root.join("new.mkv"), &prepared, &observed));
+        prepared.full_hash = Some("different".into());
+        assert!(!rename_evidence_matches(&root, &with_hash, &root.join("new.mkv"), &prepared, &observed));
     }
 
     #[tokio::test]
@@ -3292,6 +3337,24 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(availability_of(&db, &normalize_path(&path)).0, "available");
+    }
+
+    #[tokio::test]
+    async fn changed_middle_of_a_rebound_file_does_not_claim_old_records() {
+        let dir = TempDir::new().unwrap();
+        let (storage_id, root) = sample_storage(&dir);
+        let mut bytes = vec![b'a'; 192 * 1024];
+        let path = write(&root, "same-name.txt", &bytes);
+        let db = Arc::new(Db::open_in_memory().unwrap());
+        let scanner = LocalLibraryScanner::new(db.clone());
+        scanner.scan_storage_location(storage_id, &root).await.unwrap();
+        db.lock().execute("UPDATE resources SET availability='missing', availability_source='storage'", []).unwrap();
+        bytes[96 * 1024] = b'b';
+        std::fs::write(&path, bytes).unwrap();
+        let result = scanner.scan_storage_location(storage_id, &root).await.unwrap();
+        assert_eq!(result.errors, 1);
+        assert_eq!(result.updated, 0);
+        assert_eq!(availability_of(&db, &normalize_path(path)).0, "missing");
     }
 
     #[tokio::test]

@@ -1,20 +1,22 @@
 // @vitest-environment jsdom
 
-import { cleanup, fireEvent, render, screen } from "@testing-library/react"
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { MemoryRouter, useLocation } from "react-router"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import type { HistoryCardProps } from "../ipc/footprints-gateway"
 import { HistoryPage } from "./HistoryPage"
 
-const { getRecentActivityFootprintItems, getMediaItemDownloadInfo } = vi.hoisted(() => ({
-  getRecentActivityFootprintItems: vi.fn<() => Promise<HistoryCardProps[]>>(),
+const { getRecentActivityFootprintItems, getMediaItemDownloadInfo, deleteFootprintHistoryEntry } = vi.hoisted(() => ({
+  getRecentActivityFootprintItems: vi.fn<(offset?: number) => Promise<HistoryCardProps[]>>(),
+  deleteFootprintHistoryEntry: vi.fn(),
   getMediaItemDownloadInfo: vi.fn(),
 }))
 
 vi.mock("../ipc/footprints-gateway", async (importOriginal) => ({
   ...await importOriginal<typeof import("../ipc/footprints-gateway")>(),
   getRecentActivityFootprintItems,
+  deleteFootprintHistoryEntry,
 }))
 vi.mock("@/features/downloads/ipc/download-gateway", () => ({ getMediaItemDownloadInfo }))
 vi.mock("@/lib/ipc/runtime", () => ({ getHavenClientMode: () => "tauri" }))
@@ -45,10 +47,28 @@ describe("HistoryPage production opening", () => {
     getMediaItemDownloadInfo.mockResolvedValue({ canOnlineRead: false, hasOfflineResource: false, canDownload: true })
 
     render(<MemoryRouter initialEntries={["/footprints/history"]}><HistoryPage /><Location /></MemoryRouter>)
-    fireEvent.click(await screen.findByRole("button", { name: /只能下载的图书/ }))
+    fireEvent.click(await screen.findByRole("button", { name: /^(?!删除历史记录).*只能下载的图书/ }))
 
     expect(await screen.findByText("只能下载的图书该内容需要下载后阅读")).toBeTruthy()
     expect(screen.getByTestId("location").textContent).toBe("/footprints/history")
     expect(getMediaItemDownloadInfo).toHaveBeenCalledWith("media-1")
   })
+})
+
+it("reaches a 201st entry with missing metadata and deletes only that ID", async () => {
+  const cards = Array.from({ length: 200 }, (_, i) => ({ ...historyItem(), id: `other-${i}`, title: `记录 ${i}` }))
+  const oldest = { ...historyItem(), id:"oldest", title:"未知标题的条目", primaryAction:null, imageUrl:"" }
+  let exists = true
+  getRecentActivityFootprintItems.mockImplementation(async offset => offset ? (exists ? [oldest] : []) : cards)
+  deleteFootprintHistoryEntry.mockImplementation(async id => { if (id === oldest.id) exists = false })
+  const ui = render(<MemoryRouter initialEntries={["/footprints/history"]}><HistoryPage /></MemoryRouter>)
+  fireEvent.click(await screen.findByRole("button", { name:"下一页" }))
+  fireEvent.click(await screen.findByRole("button", { name:"删除历史记录 未知标题的条目" }))
+  await waitFor(() => expect(deleteFootprintHistoryEntry).toHaveBeenCalledExactlyOnceWith("oldest"))
+  await screen.findByText("记录 0")
+  ui.unmount()
+  render(<MemoryRouter initialEntries={["/footprints/history"]}><HistoryPage /></MemoryRouter>)
+  fireEvent.click(await screen.findByRole("button", { name:"下一页" }))
+  await screen.findByText("第 2 页")
+  expect(screen.queryByText("未知标题的条目")).toBeNull()
 })

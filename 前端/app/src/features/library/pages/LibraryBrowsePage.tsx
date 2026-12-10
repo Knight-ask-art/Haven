@@ -33,10 +33,10 @@ const CATEGORY_FILTERS: Record<BrowseCategory, FilterGroupConfig[]> = {
     { key: "region", label: "地区", options: ["全部", "中国大陆", "港澳台", "日本", "韩国", "欧美"] },
     { key: "format", label: "形态", options: ["全部", "电影", "剧集", "动画", "纪录片", "综艺"] },
     { key: "genre", label: "类型", options: ["全部", "剧情", "喜剧", "动作", "科幻", "悬疑", "推理", "惊悚", "动画", "冒险", "历史", "纪录"] },
-    { key: "year", label: "年份", options: ["全部", "2026", "2025", "2024", "2023", "2022", "2021", "2020", "2019", "2018", "2015以前"] },
+    { key: "year", label: "年份", options: ["全部", "2026", "2025", "2024", "2023", "2022", "2021", "2020", "2019", "2018", "2017", "2016", "2015以前"] },
     { key: "season", label: "季度", options: ["全部", "1月", "4月", "7月", "10月"] },
     { key: "status", label: "观看状态", options: ["全部", "未看", "观看中", "已看完"] },
-    { key: "letter", label: "拉丁首字母", options: ["全部", "A", "B", "C", "D", "E", "F", "G", "H", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S", "T", "W", "X", "Y", "Z"] },
+    { key: "letter", label: "拉丁首字母", options: ["全部", ..."ABCDEFGHIJKLMNOPQRSTUVWXYZ"] },
     { key: "source", label: "内容位置", options: ["全部", "本地媒体库", "个人云盘", "合法网络"] },
   ],
   comic: [
@@ -45,7 +45,7 @@ const CATEGORY_FILTERS: Record<BrowseCategory, FilterGroupConfig[]> = {
     { key: "genre", label: "题材", options: ["全部", "热血", "冒险", "奇幻", "校园", "日常", "科幻", "悬疑", "搞笑", "恋爱", "竞技"] },
     { key: "status", label: "阅读进度", options: ["全部", "未读", "阅读中", "已完结", "收藏中"] },
     { key: "fileType", label: "格式", options: ["全部", "CBZ", "CBR", "PDF", "EPUB"] },
-    { key: "letter", label: "拉丁首字母", options: ["全部", "A", "B", "C", "D", "E", "F", "G", "H", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S", "T", "W", "X", "Y", "Z"] },
+    { key: "letter", label: "拉丁首字母", options: ["全部", ..."ABCDEFGHIJKLMNOPQRSTUVWXYZ"] },
     { key: "source", label: "内容位置", options: ["全部", "本地媒体库", "个人云盘"] },
   ],
   book: [
@@ -53,16 +53,16 @@ const CATEGORY_FILTERS: Record<BrowseCategory, FilterGroupConfig[]> = {
     { key: "format", label: "形态", options: ["全部", "小说", "非虚构", "教材", "工具书"] },
     { key: "language", label: "语言", options: ["全部", "中文", "英文", "日文", "其他"] },
     { key: "status", label: "阅读状态", options: ["全部", "未读", "阅读中", "已读完", "已标记"] },
-    { key: "year", label: "出版年份", options: ["全部", "2026", "2025", "2024", "2023", "2022", "2020以前"] },
+    { key: "year", label: "出版年份", options: ["全部", "2026", "2025", "2024", "2023", "2022", "2021", "2020以前"] },
     { key: "fileType", label: "格式", options: ["全部", "EPUB", "PDF", "MOBI", "AZW3", "TXT"] },
-    { key: "letter", label: "拉丁首字母", options: ["全部", "A", "B", "C", "D", "E", "F", "G", "H", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S", "T", "W", "X", "Y", "Z"] },
+    { key: "letter", label: "拉丁首字母", options: ["全部", ..."ABCDEFGHIJKLMNOPQRSTUVWXYZ"] },
     { key: "source", label: "内容位置", options: ["全部", "本地书库", "个人云盘"] },
   ],
   periodical: [
     { key: "genre", label: "刊物分类", options: ["全部", "商业财经", "科技前沿", "摄影人文", "新闻周刊", "学术论文", "官方规范"] },
     { key: "format", label: "发行周期", options: ["全部", "日刊", "周刊", "半月刊", "月刊", "季刊", "特刊/合订本"] },
     { key: "language", label: "语言", options: ["全部", "中文", "英文", "双语"] },
-    { key: "year", label: "出版年份", options: ["全部", "2026", "2025", "2024", "2023", "2022", "2020以前"] },
+    { key: "year", label: "出版年份", options: ["全部", "2026", "2025", "2024", "2023", "2022", "2021", "2020以前"] },
     { key: "status", label: "状态", options: ["全部", "最新期", "已阅读", "已归档"] },
     { key: "fileType", label: "格式", options: ["全部", "PDF", "HTML", "EPUB"] },
     { key: "source", label: "内容位置", options: ["全部", "本地智库", "网络接入"] },
@@ -71,7 +71,7 @@ const CATEGORY_FILTERS: Record<BrowseCategory, FilterGroupConfig[]> = {
     { key: "genre", label: "资料分类", options: ["全部", "官方规范", "学术论文", "科技前沿", "白皮书", "技术手册"] },
     { key: "format", label: "形态", options: ["全部", "PDF", "HTML", "EPUB", "Markdown"] },
     { key: "language", label: "语言", options: ["全部", "中文", "英文", "双语"] },
-    { key: "year", label: "发布年份", options: ["全部", "2026", "2025", "2024", "2023", "2022", "2020以前"] },
+    { key: "year", label: "发布年份", options: ["全部", "2026", "2025", "2024", "2023", "2022", "2021", "2020以前"] },
     { key: "status", label: "状态", options: ["全部", "最新", "已阅读", "已归档"] },
     { key: "fileType", label: "格式", options: ["全部", "PDF", "HTML", "EPUB"] },
     { key: "source", label: "内容位置", options: ["全部", "本地智库", "网络接入"] },
@@ -505,6 +505,12 @@ export function LibraryBrowsePage() {
   const supportedFilterGroups = isTauriRuntime()
     ? filterGroups.filter((group) => productionSupported.has(group.key))
     : filterGroups
+  const yearOptions = (options: string[]) => {
+    const yearChoices = new Set([...options.filter(v => /^\d{4}$/.test(v)).map(Number),
+      ...browseItems.map(item => item.year).filter(year => year >= 1000 && year <= 9999)])
+    return ["全部", ...Array.from(yearChoices).sort((a,b) => b-a).map(String), ...options.filter(v => v.endsWith("以前"))]
+  }
+  const searchingLaterPages = activeFilterCount > 0 && nextCursor !== null && !partialError
   const visibleFilterGroups = isFilterExpanded
     ? supportedFilterGroups
     : supportedFilterGroups.slice(0, 4)
@@ -613,13 +619,19 @@ export function LibraryBrowsePage() {
 
           <div className="flex flex-col divide-y divide-black/5 dark:divide-white/5 pt-[8px]">
             {visibleFilterGroups.map((group) => (
-              <FilterRow
-                key={group.key}
-                label={group.label}
-                options={group.options}
-                value={filters[group.key]}
-                onChange={(value) => updateFilter(group.key, value)}
-              />
+              <div key={group.key}>
+                <FilterRow label={group.label}
+                  options={group.key === "year" ? yearOptions(group.options) : group.options}
+                  value={filters[group.key]} onChange={(value) => updateFilter(group.key, value)} />
+                {group.key === "year" && <form className="mt-2 flex items-center gap-2" onSubmit={(event) => {
+                  event.preventDefault()
+                  const year = String(new FormData(event.currentTarget).get("browse-year") ?? "")
+                  if (/^[1-9]\d{3}$/.test(year)) updateFilter("year", year)
+                }}>
+                  <input aria-label="自定义年份" name="browse-year" inputMode="numeric" pattern="[1-9][0-9]{3}" placeholder="输入年份" required maxLength={4} className="w-24 rounded-lg border border-border px-2 py-1 text-xs" />
+                  <button type="submit" className="rounded-lg border border-border px-2 py-1 text-xs">筛选年份</button>
+                </form>}
+              </div>
             ))}
           </div>
         </section>
@@ -629,7 +641,7 @@ export function LibraryBrowsePage() {
           <div className="flex flex-col gap-[16px] border-b border-black/5 dark:border-white/10 pb-[16px] sm:flex-row sm:items-center sm:justify-between">
             <div>
               <h2 className="text-xl sm:text-2xl font-bold tracking-tight">{categoryConfig.title.replace("库", "")}结果</h2>
-              <p className="mt-1 text-xs font-medium text-muted-foreground">找到 {filteredItems.length} 项符合条件的作品</p>
+              <p className="mt-1 text-xs font-medium text-muted-foreground">{isLoading ? "正在读取作品…" : loadError && !filteredItems.length ? "无法确认查找结果" : partialError ? `结果未查完 · 已找到 ${filteredItems.length} 项` : searchingLaterPages ? `仍在查找 · 已找到 ${filteredItems.length} 项` : `找到 ${filteredItems.length} 项符合条件的作品`}</p>
             </div>
 
             <div className="flex items-center gap-1.5 bg-black/5 dark:bg-white/5 p-1 rounded-full border border-black/5 dark:border-white/5 self-start sm:self-auto">
@@ -673,6 +685,8 @@ export function LibraryBrowsePage() {
                 </button>
               )}
             </div>
+          ) : searchingLaterPages && filteredItems.length === 0 ? (
+            <p className="mt-8 text-sm text-muted-foreground" role="status">正在查找剩余作品…</p>
           ) : sliceState.kind === "empty" ? (
             <div className="mt-[48px] flex min-h-[300px] flex-col items-center justify-center rounded-[2rem] border border-dashed border-border bg-black/5 dark:bg-white/5 text-center p-[32px]">
               <p className="text-base font-bold">没有找到匹配的{categoryConfig.title.replace("库", "")}内容</p>
@@ -699,7 +713,7 @@ export function LibraryBrowsePage() {
             <>
               {partialError && (
                 <div className="mt-6 flex items-center justify-between gap-4 rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs">
-                  <span>{partialError.message || "部分内容加载失败"}</span>
+                  <span>部分内容未加载。{partialError.message}</span>
                   <button type="button" onClick={nextCursor ? () => void loadMore(true) : reloadFirstPage} className="shrink-0 font-bold text-primary">
                     {nextCursor ? "重试继续" : "重新加载"}
                     </button>

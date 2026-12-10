@@ -5,6 +5,7 @@ import { afterEach, expect, it, vi } from "vitest"
 import type { LibraryScanEvent, WorkCardDto } from "@/lib/ipc/generated/wire"
 import { HomePage } from "@/features/home/pages/HomePage"
 import { LibraryPage } from "@/features/library/pages/LibraryPage"
+import { publishStorageLocationRemoved } from "@/features/settings/lib/storage-location-removal"
 import { firstOpenSnapshot, reportFirstContentRendered } from "./content-opened"
 
 const api = vi.hoisted(() => ({
@@ -128,13 +129,26 @@ it("goes from verified-empty Home through native picker, scan and real result; r
   send("completed", { filesSeen:1, skipped:1 })
   await screen.findByText(/没有识别出可入库的格式/)
   await rescan(4)
+  // A concurrent source wins the unfiltered recently-added list; it must not
+  // be presented as belonging to the directory this guide just scanned.
+  cards.push({ workId:"other", title:"其他来源最新", availableMediaTypes:["document"], primaryAction:null })
   cards.push({ workId:"work-22", title:"回归样本", availableMediaTypes:["document"],
     primaryAction:{kind:"reader",labelHint:"open",editionId:"edition-4",mediaItemId:"item-17",locator:null} })
   send("completed", {filesSeen:2, recognized:1, new:1, errors:1})
   await screen.findByText(/有 1 项处理失败/)
-  fireEvent.click(await screen.findByRole("button", {name:"打开《回归样本》"}))
-  await screen.findByText("真实路由目标"); expect(firstOpenSnapshot()).toBe(false)
-  act(() => reportFirstContentRendered("wrong-item")); expect(firstOpenSnapshot()).toBe(false)
+  expect(within(guide).queryByText(/其他来源最新|回归样本/)).toBeNull()
+  act(() => publishStorageLocationRemoved("unrelated"))
+  expect(within(guide).getByRole("button", {name:"重新扫描"})).toBeTruthy()
+  fireEvent.click(within(guide).getByRole("button", {name:"查看媒体库"}))
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull())
+  expect(firstOpenSnapshot()).toBe(false)
+  fireEvent.click(await screen.findByRole("button", { name:"打开入门指引" }))
+  act(() => publishStorageLocationRemoved("location-9"))
+  expect(await screen.findByRole("button", {name:"添加本地文件夹"})).toBeTruthy()
+  expect(screen.queryByRole("button", {name:"重新扫描"})).toBeNull()
+  api.picker.mockResolvedValueOnce("location-B")
+  fireEvent.click(screen.getByRole("button", {name:"添加本地文件夹"}))
+  await waitFor(() => expect(api.start).toHaveBeenLastCalledWith("location-B", expect.any(Function)))
   act(() => reportFirstContentRendered("item-17"))
   fireEvent.click(screen.getByText("测试首页"))
   expect(screen.queryByRole("dialog")).toBeNull()

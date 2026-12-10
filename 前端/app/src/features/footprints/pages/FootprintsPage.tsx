@@ -1,3 +1,4 @@
+import { getEdition } from "@/features/media/ipc/edition-gateway"
 import type { LocatorDto } from "@/lib/ipc/generated/wire"
 import type { MarkerNavigationState } from "@/features/markers/lib/use-marker-navigation"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
@@ -17,7 +18,7 @@ import { getHavenClientMode } from "@/lib/ipc/runtime"
 import { onFavoriteChanged } from "@/lib/ipc/events"
 import { HavenError, toHavenError, type HavenError as HavenErrorType } from "@/lib/ipc/errors"
 import { deriveLibrarySliceState } from "@/lib/slice-state"
-import { getFavoriteFootprintItems, getContinueFootprintItems, getRecentActivityFootprintItems, getMarkerFootprintCards, deleteFootprintMarker, resetFootprintProgress, type FootprintActionCard, type HistoryCardProps } from "../ipc/footprints-gateway"
+import { getFavoriteFootprintItems, getContinueFootprintItems, getRecentActivityFootprintItems, getMarkerFootprintCards, MARKER_PAGE_SIZE, deleteFootprintMarker, resetFootprintProgress, type FootprintActionCard, type HistoryCardProps } from "../ipc/footprints-gateway"
 import {
   canLoadFootprintsData,
   loadDemoFootprintMarkers,
@@ -117,6 +118,7 @@ const mockRecentActivity: MediaCardProps[] = [
 ]
 
 interface MarkerItem {
+  editionId?: string
   id: string
   mode: string
   mediaItemId: string
@@ -311,16 +313,28 @@ export function FootprintsPage() {
   const [markerItems, setMarkerItems] = useState<MarkerItem[]>(() => loadDemoFootprintMarkers(clientMode, buildMarkerItems))
   const [markersLoading, setMarkersLoading] = useState(productionMode)
   const [markersError, setMarkersError] = useState<HavenErrorType | null>(null)
+  const [markersHaveMore, setMarkersHaveMore] = useState(false)
   const markersRequestRef = useRef(0)
-  const loadMarkers = useCallback(async () => {
+  const failedMarkerOffset = useRef(0)
+  const markerOpenRequest = useRef(0)
+  const markerDeleteLock = useRef(new Set<string>())
+  const deletedMarkerIds = useRef(new Set<string>())
+  const [markerPending, setMarkerPending] = useState(new Set<string>())
+  const [markerDeleteErrors, setMarkerDeleteErrors] = useState<Record<string, string>>({})
+
+  const loadMarkers = useCallback(async (offset = 0) => {
     if (!productionMode) return
     const requestId = ++markersRequestRef.current
+    failedMarkerOffset.current = offset
     setMarkersLoading(true)
     setMarkersError(null)
     try {
-      const cards = await getMarkerFootprintCards()
+      const cards = await getMarkerFootprintCards(offset)
       if (markersRequestRef.current === requestId) {
-        setMarkerItems(cards)
+        setMarkersHaveMore(cards.length === MARKER_PAGE_SIZE)
+        setMarkerItems(current => Array.from(new Map([
+          ...(offset ? current : []), ...cards.filter(card => !deletedMarkerIds.current.has(card.id)),
+        ].map(card => [card.id, card])).values()))
       }
     } catch (error) {
       if (markersRequestRef.current === requestId) setMarkersError(toHavenError(error))
@@ -336,6 +350,7 @@ export function FootprintsPage() {
     void loadMarkers()
     return () => {
       markersRequestRef.current += 1
+      markerOpenRequest.current += 1
     }
   }, [loadMarkers, productionMode])
 
@@ -678,22 +693,50 @@ export function FootprintsPage() {
     }
   }
 
-  const deleteMarker = (id: string) => {
-    setMarkerItems((current) => current.filter((marker) => marker.id !== id))
-    // Tauri 环境软删除走真实 IPC；浏览器演示环境只改本地 state。
-    if (productionMode) {
-      void deleteFootprintMarker(id).catch(() => {
-        // 删除失败：重拉书签恢复真实状态（与 favorite 乐观回滚一致）。
-        void loadMarkers()
-      })
-    } else if (demoMode) {
-      // 浏览器演示兜底：localStorage 兼容旧 real-/mock- 标记 id。
-      const target = markerItems.find((marker) => marker.id === id)
-      if (target?.id.startsWith("real-")) {
-        removeStoredMarker(target.mode, target.mediaItemId)
-      } else {
-        localStorage.setItem(HIDDEN_MARKERS_KEY, JSON.stringify([...readHiddenMarkerIds(), id]))
+  const openMarker = async (marker: MarkerItem) => {
+    const request = ++markerOpenRequest.current
+    let mode = marker.mode
+    if (productionMode && marker.locator?.kind === "pdf") {
+      try {
+        if (!marker.editionId) throw new Error("书签未关联版本")
+        const edition = await getEdition(marker.editionId)
+        if (request !== markerOpenRequest.current) return
+        const item = edition.items.find(candidate => candidate.mediaItemId === marker.mediaItemId)
+        if (item?.mediaType === "article") mode = "article"
+        else if (item?.mediaType === "document") mode = "book"
+        else throw new Error("书签关联的 PDF 已不可用")
+      } catch {
+        if (request === markerOpenRequest.current) showMessage("无法确认书签对应的 PDF，可以点击原书签重试。")
+        return
       }
+    }
+    const state: MarkerNavigationState | undefined = marker.locator
+      ? { markerNavigation: { markerId: marker.id, mediaItemId: marker.mediaItemId, locator: marker.locator } }
+      : undefined
+    navigate(getMarkerRoute(mode, marker.mediaItemId), { state })
+  }
+
+  const deleteMarker = async (id: string) => {
+    if (productionMode) {
+      if (markerDeleteLock.current.has(id)) return
+      markerDeleteLock.current.add(id)
+      setMarkerPending(new Set(markerDeleteLock.current))
+      setMarkerDeleteErrors(current => ({ ...current, [id]: "" }))
+      try {
+        await deleteFootprintMarker(id)
+        deletedMarkerIds.current.add(id)
+        setMarkerItems(current => current.filter(marker => marker.id !== id))
+      } catch (error) {
+        setMarkerDeleteErrors(current => ({ ...current, [id]: toHavenError(error).message }))
+      } finally {
+        markerDeleteLock.current.delete(id)
+        setMarkerPending(new Set(markerDeleteLock.current))
+      }
+    } else if (demoMode) {
+      setMarkerItems((current) => current.filter((marker) => marker.id !== id))
+      const target = markerItems.find((marker) => marker.id === id)
+      if (target?.id.startsWith("real-")) removeStoredMarker(target.mode, target.mediaItemId)
+      else localStorage.setItem(HIDDEN_MARKERS_KEY, JSON.stringify([...readHiddenMarkerIds(), id]))
     }
   }
   const markersSliceState = deriveLibrarySliceState({
@@ -839,15 +882,19 @@ export function FootprintsPage() {
                   ) : (
                     <MarkerList
                       markers={isEmptyState ? [] : markerItems}
-                      onOpen={(marker) => {
-                        const state: MarkerNavigationState | undefined = marker.locator
-                          ? { markerNavigation: { markerId: marker.id, mediaItemId: marker.mediaItemId, locator: marker.locator } }
-                          : undefined
-                        navigate(getMarkerRoute(marker.mode, marker.mediaItemId), { state })
-                      }}
-                      onDelete={deleteMarker}
+                      onOpen={(marker) => void openMarker(marker)}
+                      onDelete={(id) => void deleteMarker(id)}
+                      pending={markerPending}
+                      errors={markerDeleteErrors}
                     />
                   )}
+                  {markersSliceState.kind === "offline_partial" && markersError && (
+                    <p role="alert" className="mx-[48px] mt-3 text-sm text-muted-foreground">
+                      其余书签未加载：{markersError.message} <button type="button" className="underline" onClick={() => void loadMarkers(failedMarkerOffset.current)}>重试</button>
+                    </p>
+                  )}
+                  {markersHaveMore && !markersError && <button type="button" className="mx-[48px] mt-3 text-sm underline"
+                    disabled={markersLoading || markerPending.size > 0} onClick={() => void loadMarkers(markerItems.length)}>加载更早的书签</button>}
                 </div>
               )}
             </section>
@@ -875,10 +922,14 @@ function MarkerList({
   markers,
   onOpen,
   onDelete,
+  pending,
+  errors,
 }: {
   markers: MarkerItem[]
   onOpen: (marker: MarkerItem) => void
   onDelete: (id: string) => void
+  pending: ReadonlySet<string>
+  errors: Record<string, string>
 }) {
   if (markers.length === 0) {
     return (
@@ -912,12 +963,14 @@ function MarkerList({
             <span className="min-w-0 flex-1">
               <span className="flex items-center gap-[8px]"><span className="truncate text-sm font-semibold transition-colors group-hover/marker:text-primary">{marker.title}</span><span className="shrink-0 rounded-full bg-muted px-[8px] py-0.5 text-[10px] font-semibold text-muted-foreground">{marker.type}</span></span>
               <span className="mt-1 block truncate text-xs text-muted-foreground">{marker.subtitle}</span>
+              {errors[marker.id] && <span role="alert" className="mt-1 block text-xs text-destructive">书签未删除：{errors[marker.id]}</span>}
             </span>
           </button>
           <div className="flex shrink-0 items-center gap-1">
             <button
               type="button"
-              aria-label={`删除书签 ${marker.title}`}
+              aria-label={`${errors[marker.id] ? "重试删除书签" : "删除书签"} ${marker.title}`}
+              disabled={pending.has(marker.id)}
               onClick={() => onDelete(marker.id)}
               className="flex h-9 w-9 items-center justify-center rounded-full text-muted-foreground/60 transition-colors hover:bg-destructive/10 hover:text-destructive focus-visible:ring-2 focus-visible:ring-primary"
             >

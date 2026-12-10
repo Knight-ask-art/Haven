@@ -216,10 +216,11 @@ export function SearchPage() {
       },
       { replace: true }
     )
-    // 同关键词的显式提交不会改变 query，来源搜索需要一次显式重查信号；
+    // 同词显式重搜也要重新读本地库；来源重试信号仍由来源自己的忙碌状态裁决。
     // 关键词变化时由 query 变化驱动，不能再叠加信号（防抖提交时 URL 尚未更新，
     // 也不能发信号）。进行中的来源搜索会忽略该信号（见 SourceCandidates 的忙碌判定）。
     if (trimmed === submittedQuery) {
+      setRetryRevision((current) => current + 1)
       setSourceRetryRevision((current) => current + 1)
     }
   }

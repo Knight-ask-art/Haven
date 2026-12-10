@@ -72,7 +72,11 @@ impl MarkerService {
 
         // Locator 兼容校验。
         let locator = wire_locator_to_domain(request.locator, media_item_id)?;
-        if !locator_kind_compatible(item.media_type, &locator) {
+        if !locator_kind_compatible(item.media_type, &locator)
+            || (item.media_type == haven_domain::enums::MediaType::Article
+                && matches!(&locator, haven_domain::locator::Locator::Pdf(_))
+                && !self.ports.as_media_item().has_pdf_resource(item.id).await?)
+        {
             return Err(AppError::new(
                 "LOCATOR_KIND_INCOMPATIBLE",
                 haven_common::ErrorKind::Validation,
@@ -116,6 +120,13 @@ impl MarkerService {
     /// limit 由 Repository 钳制到 MAX_MARKER_LIST_LIMIT；任何投影失败显式报错，不伪造。
     pub async fn list_all(&self, limit: u32) -> Result<Vec<MarkerDto>, AppError> {
         let markers = self.ports.as_marker().list_all(limit).await?;
+        markers.iter().map(to_dto).collect()
+    }
+
+    pub async fn list_all_page(
+        &self, limit: u32, offset: u32, kind: Option<haven_domain::enums::MarkerType>,
+    ) -> Result<Vec<MarkerDto>, AppError> {
+        let markers = self.ports.as_marker().list_all_page(limit, offset, kind).await?;
         markers.iter().map(to_dto).collect()
     }
 

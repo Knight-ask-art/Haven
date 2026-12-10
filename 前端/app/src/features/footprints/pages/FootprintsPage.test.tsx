@@ -9,16 +9,17 @@ import { FootprintsPage } from "./FootprintsPage"
 
 const {
   getContinueFootprintItems, getRecentActivityFootprintItems, getFavoriteFootprintItems, getMarkerFootprintCards,
-  getMediaItemDownloadInfo, subscribeDownloadEvents, startDownloadFromProjection, deleteOfflineDownload,
+  getMediaItemDownloadInfo, subscribeDownloadEvents, startDownloadFromProjection, deleteOfflineDownload, deleteFootprintMarker, getEdition,
 } = vi.hoisted(() => ({
   getContinueFootprintItems: vi.fn<() => Promise<FootprintActionCard[]>>(),
   getRecentActivityFootprintItems: vi.fn(), getFavoriteFootprintItems: vi.fn(), getMarkerFootprintCards: vi.fn(),
+  deleteFootprintMarker:vi.fn(), getEdition:vi.fn(),
   getMediaItemDownloadInfo: vi.fn(), subscribeDownloadEvents: vi.fn(), startDownloadFromProjection: vi.fn(), deleteOfflineDownload: vi.fn(),
 }))
 
 vi.mock("../ipc/footprints-gateway", async (importOriginal) => ({
   ...await importOriginal<typeof import("../ipc/footprints-gateway")>(),
-  getContinueFootprintItems, getRecentActivityFootprintItems, getFavoriteFootprintItems, getMarkerFootprintCards,
+  getContinueFootprintItems, getRecentActivityFootprintItems, getFavoriteFootprintItems, getMarkerFootprintCards, deleteFootprintMarker,
 }))
 vi.mock("@/features/downloads/ipc/download-gateway", () => ({
   getMediaItemDownloadInfo, subscribeDownloadEvents,
@@ -26,6 +27,7 @@ vi.mock("@/features/downloads/ipc/download-gateway", () => ({
 }))
 vi.mock("@/lib/ipc/runtime", () => ({ getHavenClientMode: () => "tauri" }))
 vi.mock("@/lib/ipc/events", () => ({ onFavoriteChanged: vi.fn(async () => () => undefined) }))
+vi.mock("@/features/media/ipc/edition-gateway", () => ({getEdition}))
 vi.mock("@/features/media/ipc/favorite-gateway", () => ({ setFavorite: vi.fn() }))
 vi.mock("@/features/home/components/HavenStage", () => ({
   HavenStage: ({
@@ -353,4 +355,28 @@ describe("FootprintsPage opening races", () => {
 
     await waitFor(() => expect(screen.getByTestId("hero-offline").textContent).toBe("true"))
   })
+})
+
+it("keeps a failed book mark visible for retry and opens the exact article PDF target", async () => {
+  getContinueFootprintItems.mockResolvedValue([])
+  const marker = {id:"marker-1", editionId:"edition-exact", mode:"book", mediaItemId:"media-exact",
+    locator:{version:1, kind:"pdf", data:{pageIndex:2,x:null,y:null,zoom:null,textAnchor:null}},
+    title:"文章 PDF 书签", subtitle:"第 3 页", type:"阅读", imageUrl:"", artworkCategory:"book"}
+  getMarkerFootprintCards.mockResolvedValue([marker])
+  getEdition.mockResolvedValue({items:[{mediaItemId:"other",mediaType:"document"},{mediaItemId:"media-exact",mediaType:"article"}]})
+  deleteFootprintMarker.mockRejectedValueOnce(new Error("删除失败")).mockResolvedValueOnce(true)
+  const ui = render(<MemoryRouter initialEntries={["/footprints"]}><FootprintsPage /><Location /></MemoryRouter>)
+  fireEvent.click(await screen.findByRole("tab",{name:"书签"}))
+  fireEvent.click(await screen.findByRole("button",{name:"删除书签 文章 PDF 书签"}))
+  await screen.findByText(/书签未删除/)
+  expect(screen.getByText("文章 PDF 书签")).toBeTruthy()
+  fireEvent.click(screen.getByRole("button",{name:"重试删除书签 文章 PDF 书签"}))
+  await waitFor(() => expect(screen.queryByText("文章 PDF 书签")).toBeNull())
+  expect(deleteFootprintMarker.mock.calls).toEqual([["marker-1"],["marker-1"]])
+  ui.unmount()
+  render(<MemoryRouter initialEntries={["/footprints"]}><FootprintsPage /><Location /></MemoryRouter>)
+  fireEvent.click(await screen.findByRole("tab",{name:"书签"}))
+  fireEvent.click(await screen.findByRole("button",{name:/^文章 PDF 书签/}))
+  expect(getEdition).toHaveBeenCalledWith("edition-exact")
+  await waitFor(() => expect(screen.getByTestId("location").textContent).toBe("/article/media-exact"))
 })

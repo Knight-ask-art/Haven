@@ -30,7 +30,7 @@ export function LocalStorageLocations({ storage }: { storage: ReturnType<typeof 
               <button type="button" className="storage-action storage-action-danger" disabled={storage.busy || Boolean(running)} onClick={() => setConfirmId(location.locationId)}>移除绑定</button>
             </div></details>
           </div>{confirmId === location.locationId && <div className="storage-actions" role="group" aria-label="确认移除本地目录">
-            <span className="storage-detail">移除应用内索引，保留原始文件。</span>
+            <span className="storage-detail">仅从此目录入库的条目会与收藏、书签、进度及历史一起移除；仍由其他位置引用的共享条目和磁盘原文件保留。如果只是搬迁同一批文件，请取消并选择「重新绑定」，然后扫描。</span>
             <button type="button" className="storage-action" disabled={storage.busy} onClick={() => setConfirmId(null)}>取消</button>
             <button type="button" className="storage-action storage-action-danger" disabled={storage.busy || Boolean(running)} onClick={() => { setConfirmId(null); void storage.removeDirectory(location) }}>确认移除</button>
           </div>}</td></tr>

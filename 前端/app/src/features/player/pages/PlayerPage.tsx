@@ -1,3 +1,4 @@
+import { useContentBack } from "@/features/session/lib/useContentBack"
 import { reportFirstContentRendered } from "@/features/onboarding/content-opened"
 import { useMarkerNavigation } from "@/features/markers/lib/use-marker-navigation"
 import { initialPositionForSession } from "@/features/progress/lib/restore-position"
@@ -76,6 +77,7 @@ export function PlayerPage() {
   const switchedPosition = useMemo(() => sourceSwitchInitialPosition(location.state, location.key, mediaItemId), [location.state, location.key, mediaItemId])
   const initialPosition = markerPosition ?? switchedPosition
   const navigate = useNavigate()
+  const backFromContent = useContentBack()
   const clientMode = getHavenClientMode()
   const runtimeState = resolvePlayerRuntimeState(clientMode)
   const demoMode = runtimeState === "demo"
@@ -1201,7 +1203,7 @@ export function PlayerPage() {
           onToggleFullscreen={toggleFullscreen}
           onBack={() => {
             cancelPendingAutoAdvance()
-            navigate(-1)
+            backFromContent()
           }}
           onOpenEpisodes={drawerEpisodes ? () => setIsSidePanelOpen(!isSidePanelOpen) : undefined}
           onToggleBookmark={toggleVideoBookmark}

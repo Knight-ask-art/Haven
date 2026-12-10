@@ -64,7 +64,7 @@ export function StorageSettings({ showNotice }: { showNotice: (message: string) 
             return <div key={folder.locationId} className="storage-actions"><span className="storage-detail">{location?.displayName ?? "媒体目录"}</span>
               <button type="button" className="storage-action" disabled={!account.connected || !available || removing} onClick={() => setView({ kind: "browse", account, locationId: folder.locationId })}>浏览</button>
               <button type="button" className="storage-action storage-action-danger" disabled={removing} onClick={() => setConfirmFolder(folder.locationId)}>移除</button>
-              {confirmFolder === folder.locationId && <><span className="storage-detail">只移除该目录的应用内索引。</span><button type="button" className="storage-action" onClick={() => setConfirmFolder(null)}>取消</button><button type="button" className="storage-action storage-action-danger" disabled={removing} onClick={() => void removeFolder(folder.locationId)}>确认移除</button></>}
+              {confirmFolder === folder.locationId && <><span className="storage-detail">仅从此目录入库的条目会与收藏、书签、进度及历史一起移除。共享条目、Google Drive 原文件和账户授权保留。</span><button type="button" className="storage-action" onClick={() => setConfirmFolder(null)}>取消</button><button type="button" className="storage-action storage-action-danger" disabled={removing} onClick={() => void removeFolder(folder.locationId)}>确认移除</button></>}
             </div>
           })}</td><td>Google Drive</td><td>{account.connected ? available ? "已授权 · 只读" : "已授权 · 配置未就绪" : "已断开"}</td><td><div className="storage-actions">
             {account.connected ? <button type="button" className="storage-action" disabled={!available || cloud.busy} onClick={() => setView({ kind: "browse", account })}>添加目录</button>

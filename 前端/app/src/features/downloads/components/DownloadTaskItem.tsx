@@ -63,9 +63,11 @@ export function DownloadTaskItem({
   const canResume = task.state === "paused" || task.state === "interrupted"
   const canRetry = task.state === "failed" || task.state === "cancelled"
   const canCancel = task.state !== "completed" && task.state !== "cancelled" && task.state !== "verifying"
-  const isError = task.state === "failed" || task.state === "interrupted"
-  const canRemoveRecord = task.state === "completed" || task.state === "failed" || task.state === "cancelled"
-  const canManageOffline = task.state === "completed" && task.offlineResourceId !== null
+  const missingOffline = task.state === "completed" && task.offlineFileState === "missing"
+  const inaccessibleOffline = task.state === "completed" && task.offlineFileState === "unavailable"
+  const isError = task.state === "failed" || task.state === "interrupted" || missingOffline || inaccessibleOffline
+  const canRemoveRecord = !inaccessibleOffline && (task.state === "completed" || task.state === "failed" || task.state === "cancelled")
+  const canManageOffline = task.state === "completed" && task.offlineResourceId !== null && !missingOffline && !inaccessibleOffline
 
   return (
     <article className="group flex min-h-[128px] items-center gap-[16px] rounded-lg border border-border/60 bg-background p-[16px] shadow-sm transition-shadow hover:shadow-md md:gap-[24px] md:p-[20px]">
@@ -201,12 +203,20 @@ export function DownloadTaskItem({
             <span className={cn(
               isError ? "text-destructive" : task.state === "completed" ? "text-emerald-600 dark:text-emerald-400" : "text-primary",
             )}>
-              {pending ? "正在处理..." : task.state === "completed" && !task.offlineResourceId ? "离线内容已删除" : STATE_LABELS[task.state]}
+              {pending ? "正在处理..." : missingOffline ? "曾下载完成 · 当前离线文件缺失"
+                : inaccessibleOffline ? "曾下载完成 · 暂无法确认离线文件"
+                : task.state === "completed" && !task.offlineResourceId ? "离线内容已删除" : STATE_LABELS[task.state]}
             </span>
             <span className="truncate font-mono text-[11px] text-muted-foreground">
               {formatBytes(task.bytesDownloaded)} / {formatBytes(task.bytesTotal)} · {progress}%
             </span>
           </div>
+          {missingOffline && <p className="mb-2 text-xs text-muted-foreground">
+            可移除旧记录。{(task.editionId || task.workId) ?
+              <button type="button" className="font-semibold text-primary underline" onClick={() => onOpen?.(task)}>查看来源并重新下载</button>
+              : "来源作品已不可用，无法从原任务重新下载。"}
+          </p>}
+          {inaccessibleOffline && <p className="mb-2 text-xs text-muted-foreground">确认磁盘已连接且可访问，再刷新检查；不会把暂时离线当成已删除。</p>}
           {task.state === "downloading" && (task.speedBps !== null || task.etaSeconds !== null) && (
             <div className="mb-[7px] flex items-center gap-[14px] text-[11px] text-muted-foreground">
               {task.speedBps !== null && <span>当前速度 {formatBytes(task.speedBps)}/秒</span>}

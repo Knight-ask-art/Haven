@@ -1135,6 +1135,8 @@ pub struct HistoryEntryDto {
 #[ts(export, rename_all = "camelCase")]
 pub struct HistoryListRequest {
     pub limit: Option<u32>,
+    #[ts(optional)]
+    pub offset: Option<u32>,
 }
 
 /// 搜索历史条目（V02-SETTINGS-PRIVACY-DATA-007）。
@@ -1201,6 +1203,10 @@ pub struct MarkerListRequest {
 #[ts(export, rename_all = "camelCase")]
 pub struct MarkerListAllRequest {
     pub limit: Option<u32>,
+    #[ts(optional)]
+    pub offset: Option<u32>,
+    #[ts(optional)]
+    pub marker_type: Option<MarkerTypeDto>,
 }
 
 /// `marker_delete` 请求（契约 §23.2）：软删除（墓碑语义）。
@@ -2664,6 +2670,9 @@ pub struct DownloadTaskDto {
     pub source_resource_id: String,
     pub target_storage_id: String,
     pub offline_resource_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = r#""available" | "missing" | "unavailable""#)]
+    pub offline_file_state: Option<String>,
     pub title: String,
     pub media_type: MediaTypeDto,
     pub category: ContentCategory,

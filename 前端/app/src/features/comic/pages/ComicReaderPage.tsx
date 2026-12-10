@@ -1,3 +1,4 @@
+import { useContentBack } from "@/features/session/lib/useContentBack"
 import { reportFirstContentRendered } from "@/features/onboarding/content-opened"
 import { useMarkerNavigation } from "@/features/markers/lib/use-marker-navigation"
 import { useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo } from "react"
@@ -83,7 +84,7 @@ export function ComicReaderPage() {
 }
 
 function ComicReaderUnavailable({ variant }: { variant: "production" | "browser" }) {
-  const navigate = useNavigate()
+  const backFromContent = useContentBack()
   const productionBlocked = variant === "production"
 
   return (
@@ -91,7 +92,7 @@ function ComicReaderUnavailable({ variant }: { variant: "production" | "browser"
       <header className="flex h-[68px] items-center gap-3 border-b border-white/10 px-5 sm:px-8">
         <button
           type="button"
-          onClick={() => navigate(-1)}
+          onClick={() => backFromContent()}
           aria-label="返回"
           className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full transition-colors hover:bg-white/10"
         >
@@ -377,6 +378,7 @@ export function ComicWorkChapterCard({
 
 function ComicReaderExperience({ demoMode }: { demoMode: boolean }) {
   const navigate = useNavigate()
+  const backFromContent = useContentBack()
   const { mediaItemId } = useParams<{ mediaItemId?: string }>()
   const initialPosition = useMarkerNavigation(mediaItemId)
 
@@ -1305,13 +1307,13 @@ function ComicReaderExperience({ demoMode }: { demoMode: boolean }) {
           if (sessionView.status === "retryable_error") retry()
           else setManifestRetry((value) => value + 1)
         }}
-        onBack={() => navigate(-1)}
+        onBack={() => backFromContent()}
       />
     )
   }
 
   if (!demoMode && sequence && totalPages === 0) {
-    return <ComicManifestStatus state={{ status: "error", message: "这部漫画没有可阅读页面", retryable: false }} onRetry={() => undefined} onBack={() => navigate(-1)} />
+    return <ComicManifestStatus state={{ status: "error", message: "这部漫画没有可阅读页面", retryable: false }} onRetry={() => undefined} onBack={() => backFromContent()} />
   }
 
   const renderResourcePoolGeneration = resourcePoolGenerationRef.current
@@ -1332,7 +1334,7 @@ function ComicReaderExperience({ demoMode }: { demoMode: boolean }) {
         <div className="flex items-center gap-[16px]">
           <button
             type="button"
-            onClick={() => navigate(-1)}
+            onClick={() => backFromContent()}
             className="flex h-9 w-9 items-center justify-center rounded-full bg-white/10 hover:bg-white/20 transition-colors text-white cursor-pointer"
             title="返回作品页"
           >

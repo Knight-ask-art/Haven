@@ -40,13 +40,29 @@ export function LibraryPage() {
     hoverTimerRef.current = null
   }, [])
 
-  const loadLibrary = useCallback(async () => {
+  const pageStream = useRef({ cursor: null as string | null, seen: new Set<string>(), items: [] as LibraryMediaItemData[] })
+  const loadLibrary = useCallback(async (resume = false) => {
     const requestId = ++loadRequestRef.current
     setIsLoading(true)
     setLoadError(null)
+    const stream = resume ? pageStream.current : { cursor: null, seen: new Set<string>(), items: [] as LibraryMediaItemData[] }
+    if (!resume) pageStream.current = stream
     try {
-      const items = await getLibraryBrowseItems()
-      if (loadRequestRef.current === requestId) setLibraryItems(items)
+      let streamed = false
+      const items = await getLibraryBrowseItems({
+        cursor: stream.cursor, seen: stream.seen,
+        onPage: (received, nextCursor) => {
+          if (loadRequestRef.current !== requestId) return
+          streamed = true
+          const merged = new Map(stream.items.map(item => [item.id, item]))
+          for (const item of received) merged.set(item.id, item)
+          stream.items = Array.from(merged.values())
+          stream.cursor = nextCursor
+          if (nextCursor) stream.seen.add(nextCursor)
+          setLibraryItems(stream.items)
+        },
+      })
+      if (loadRequestRef.current === requestId && !streamed) setLibraryItems(items)
     } catch (error) {
       if (loadRequestRef.current === requestId) setLoadError(toHavenError(error))
     } finally {
@@ -304,7 +320,7 @@ export function LibraryPage() {
               <button type="button" disabled={batchSaving || selectedIds.size === 0} onClick={() => confirmRemoval ? void handleBatchRemove() : setConfirmRemoval(true)} className="rounded-full bg-red-600 px-3 py-1.5 text-xs font-bold text-white disabled:opacity-40">
                 {confirmRemoval ? `确认移出 ${selectedIds.size} 项` : "移出媒体库"}
               </button>
-              {confirmRemoval && <p role="alert" className="text-xs text-white/90">将移除作品、进度、书签和历史记录，保留磁盘文件。</p>}
+              {confirmRemoval && <p role="alert" className="text-xs text-white/90">将移除作品、进度、书签和历史记录，保留磁盘文件（不会删除原文件）；有 Haven 管理的离线副本时，会保留作品与管理入口，请先单独处理副本。</p>}
               {libraryItems.some((item) => selectedIds.has(item.id) && (!item.progressMediaItemId || !item.progressLocator)) && <p className="max-w-[240px] text-xs text-white/80">部分作品尚无可用进度，将仅标记可以处理的项目，其余保留选择。</p>}
             </div>
           </div>
@@ -332,10 +348,10 @@ export function LibraryPage() {
         )}
         {sliceState.kind === "offline_partial" && loadError && (
           <div className="px-[32px] pt-[32px] text-sm text-white/80">
-            <p>{sliceState.message || "媒体库刷新失败，当前显示的内容可能已过期"}</p>
+            <p>部分内容未加载，已读取的条目仍可浏览。{sliceState.message}</p>
             {sliceState.canRetry && (
-              <button type="button" onClick={() => void loadLibrary()} className="mt-3 font-semibold underline">
-                重试刷新
+              <button type="button" onClick={() => void loadLibrary(pageStream.current.cursor !== null)} className="mt-3 font-semibold underline">
+                {pageStream.current.cursor ? "重试剩余内容" : "重试刷新"}
               </button>
             )}
           </div>
