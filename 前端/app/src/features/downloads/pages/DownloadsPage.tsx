@@ -139,7 +139,7 @@ export function DownloadsPage() {
       const updated = await action(taskId)
       listRequestRef.current += 1
       setTasks((current) => {
-        const next = mergeDownloadTask(current, updated)
+        const next = mergeDownloadTask(current, updated, eventStateRef.current)
         tasksRef.current = next
         return next
       })

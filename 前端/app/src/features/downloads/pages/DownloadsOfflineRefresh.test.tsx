@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import { MemoryRouter } from "react-router"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
@@ -164,7 +164,7 @@ describe("DownloadsPage offline-file refresh", () => {
     expect(screen.queryByText(/离线文件缺失/)).toBeNull()
   })
 
-  it("never lets an older in-flight list replace the more recent file probe", async () => {
+  it("never applies an older in-flight detachment over the more recent file probe", async () => {
     const older = holdList()
     const latest = holdList()
     ipc.list.mockResolvedValueOnce([baseTask]).mockImplementationOnce(() => older.promise)
@@ -184,10 +184,59 @@ describe("DownloadsPage offline-file refresh", () => {
     })
     expect(await screen.findByText(/暂无法确认离线文件/)).toBeTruthy()
     await act(async () => {
-      older.resolve([{ ...baseTask, offlineFileState: "missing" }])
+      older.resolve([{ ...baseTask, offlineResourceId: null, offlineFileState: undefined }])
     })
     expect(screen.getByText(/暂无法确认离线文件/)).toBeTruthy()
     expect(screen.queryByText(/离线文件缺失/)).toBeNull()
     expect((screen.getByTitle("刷新下载任务") as HTMLButtonElement).disabled).toBe(false)
+  })
+
+  it("clears detached file actions despite the same timestamp and delayed completion events", async () => {
+    const pending = holdList()
+    const detached = { ...baseTask, offlineResourceId: null, offlineFileState: undefined }
+    const redownloaded = { ...baseTask, taskId: "redownload", title: "重新下载的文档", offlineResourceId: "new-copy" }
+    ipc.list.mockResolvedValueOnce([baseTask]).mockImplementationOnce(() => pending.promise)
+      .mockResolvedValueOnce([detached, redownloaded])
+    showDownloads()
+    await screen.findByRole("button", { name: baseTask.title })
+    fireEvent.click(screen.getByRole("button", { name: "更多操作" }))
+    expect(screen.getByRole("button", { name: "在文件夹中显示" })).toBeTruthy()
+
+    refresh()
+    await act(async () => {
+      receiveEvent?.(event())
+      pending.resolve([detached])
+    })
+    expect(ipc.list).toHaveBeenCalledTimes(2)
+    expect(screen.getByRole("button", { name: "更多操作" })).toBeTruthy()
+    expect(screen.queryByRole("button", { name: "在文件夹中显示" })).toBeNull()
+    expect(screen.queryByRole("button", { name: "删除离线内容" })).toBeNull()
+    expect(screen.queryByText(/当前离线文件缺失|暂无法确认离线文件/)).toBeNull()
+
+    await act(async () => {
+      receiveEvent?.({ ...event(), sequence: 2, at: "2026-12-10T10:00:00.008Z" })
+    })
+    expect(screen.queryByRole("button", { name: "在文件夹中显示" })).toBeNull()
+
+    refresh()
+    const newTitle = await screen.findByRole("button", { name: redownloaded.title })
+    const newRow = newTitle.closest("article")!
+    fireEvent.click(within(newRow).getByRole("button", { name: "更多操作" }))
+    expect(within(newRow).getByRole("button", { name: "在文件夹中显示" })).toBeTruthy()
+  })
+
+  it("keeps file controls after a failed list read instead of treating the error as detachment", async () => {
+    ipc.list.mockResolvedValueOnce([baseTask]).mockRejectedValueOnce(new Error("synthetic read failure"))
+      .mockResolvedValueOnce([{ ...baseTask, offlineFileState: "missing" }])
+    showDownloads()
+    await screen.findByRole("button", { name: baseTask.title })
+    fireEvent.click(screen.getByRole("button", { name: "更多操作" }))
+
+    refresh()
+    expect(await screen.findByText("无法加载下载任务")).toBeTruthy()
+    expect(screen.getByRole("button", { name: "在文件夹中显示" })).toBeTruthy()
+    refresh()
+    expect(await screen.findByText(/当前离线文件缺失/)).toBeTruthy()
+    expect(screen.queryByText("无法加载下载任务")).toBeNull()
   })
 })

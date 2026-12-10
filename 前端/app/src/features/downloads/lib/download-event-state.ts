@@ -34,9 +34,13 @@ export function applyDownloadEvent(
     : task)
 }
 
-export function mergeDownloadTask(tasks: DownloadTaskDto[], updated: DownloadTaskDto): DownloadTaskDto[] {
+export function mergeDownloadTask(
+  tasks: DownloadTaskDto[],
+  updated: DownloadTaskDto,
+  state: DownloadEventState,
+): DownloadTaskDto[] {
   return tasks.map((task) => task.taskId === updated.taskId
-    ? updated.updatedAt >= task.updatedAt ? updated : task
+    ? clearRemovedOfflineResource(updated.updatedAt >= task.updatedAt ? updated : task, state)
     : task)
 }
 
@@ -78,6 +82,13 @@ export function mergeDownloadList(
     const currentTask = currentByTaskId.get(listedTask.taskId)
     const latestTask = currentTask && currentTask.updatedAt >= listedTask.updatedAt ? currentTask : listedTask
     const task = applyLatestDownloadEvent(latestTask, state)
+    // Completion already has an association; FK deletion can clear it without
+    // changing updatedAt. A fresh full read of this terminal row is authoritative
+    // even over a cached completion event. A new download has a new task ID.
+    if (listedTask.state === "completed" && listedTask.offlineResourceId === null && task.state === "completed") {
+      state.offlineResourceRemovedTaskIds.add(task.taskId)
+      return clearRemovedOfflineResource(task, state)
+    }
     return sameCompletedOfflineResource(task, listedTask.state, listedTask.offlineResourceId)
       ? { ...task, offlineFileState: listedTask.offlineFileState }
       : task

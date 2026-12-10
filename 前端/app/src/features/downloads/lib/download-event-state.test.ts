@@ -8,6 +8,7 @@ import {
   forgetDownloadEventsForTask,
   markOfflineResourceDeleted,
   mergeDownloadList,
+  mergeDownloadTask,
   mergeLatestDownloadEvents,
 } from "./download-event-state"
 
@@ -145,6 +146,38 @@ describe("download event state", () => {
     const [task] = mergeDownloadList([completed], [completed], state)
     expect(task.offlineResourceId).toBeNull()
     expect(task.offlineFileState).toBeUndefined()
+  })
+
+  it("applies a terminal detachment without discarding newer task fields or restoring the removed ID", () => {
+    const state = createDownloadEventState()
+    const attached: DownloadTaskDto = {
+      ...BASE_TASK, state: "completed", offlineResourceId: "resource-offline", offlineFileState: "available",
+    }
+    const detach = { ...attached, offlineResourceId: null, offlineFileState: undefined }
+    const latest = event(2, { state: "completed", offlineResourceId: "resource-offline", bytesDownloaded: 100 })
+    expect(acceptDownloadEvent(state, latest)).toBe(true)
+    const [task] = mergeDownloadList([attached], [detach], state)
+    expect(task.updatedAt).toBe(latest.at)
+    expect(task.bytesDownloaded).toBe(100)
+    expect(task.offlineResourceId).toBeNull()
+    expect(task.offlineFileState).toBeUndefined()
+    const [afterAction] = mergeDownloadTask([task], { ...attached, updatedAt: latest.at }, state)
+    expect(afterAction.offlineResourceId).toBeNull()
+    expect(afterAction.offlineFileState).toBeUndefined()
+  })
+
+  it("does not tombstone a newer active task on the basis of an old completed list row", () => {
+    const state = createDownloadEventState()
+    const active = event(2, { bytesDownloaded: 70 })
+    expect(acceptDownloadEvent(state, active)).toBe(true)
+    const [task] = mergeDownloadList([BASE_TASK], [{ ...BASE_TASK, state: "completed" }], state)
+    expect(task.state).toBe("downloading")
+    expect(task.bytesDownloaded).toBe(70)
+
+    const completed = event(3, { state: "completed", offlineResourceId: "actual-copy", bytesDownloaded: 100 })
+    expect(acceptDownloadEvent(state, completed)).toBe(true)
+    const [afterCompleted] = applyDownloadEvent([task], completed, state)
+    expect(afterCompleted.offlineResourceId).toBe("actual-copy")
   })
 
   it("does not restore a forgotten offline resource from a cached terminal event", () => {
