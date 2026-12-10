@@ -80,8 +80,7 @@ export function applyArticleFallbackHighlight(
     const parent = selected.parentNode
     const mark = document.createElement("mark")
     mark.dataset.havenMarkerId = markerId
-    mark.className = "cursor-pointer rounded-sm bg-amber-300/30 px-0.5 text-inherit underline decoration-amber-700/45 decoration-dotted underline-offset-4 transition-colors hover:bg-amber-300/50"
-    mark.title = "点击取消划线"
+    mark.className = "rounded-sm bg-amber-300/30 px-0.5 text-inherit underline decoration-amber-700/45 decoration-dotted underline-offset-4"
     parent?.insertBefore(mark, selected)
     mark.appendChild(selected)
     marks.push(mark)

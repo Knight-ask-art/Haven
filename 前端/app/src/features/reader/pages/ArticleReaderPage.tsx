@@ -2,7 +2,7 @@ import { useContentBack } from "@/features/session/lib/useContentBack"
 import { reportFirstContentRendered } from "@/features/onboarding/content-opened"
 import { useMarkerNavigation } from "@/features/markers/lib/use-marker-navigation"
 import { createElement, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
-import type { CSSProperties, KeyboardEvent, MouseEvent as ReactMouseEvent, ReactNode } from "react"
+import type { CSSProperties, KeyboardEvent, ReactNode } from "react"
 import { useNavigate, useParams } from "react-router"
 import {
   ArrowLeft,
@@ -268,6 +268,8 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
   const [contentState, setContentState] = useState<ArticleContentState>({ status: "idle" })
   const [contentRetryNonce, setContentRetryNonce] = useState(0)
   const [outlineOpen, setOutlineOpen] = useState(false)
+  const [highlightListOpen, setHighlightListOpen] = useState(false)
+  const [confirmHighlightId, setConfirmHighlightId] = useState<string | null>(null)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [aiOpen, setAiOpen] = useState(false)
   const [activeHeading, setActiveHeading] = useState(() => demoRuntime ? DEMO_OUTLINE[0].id : "")
@@ -299,7 +301,6 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
   const aiScrollRef = useRef<HTMLDivElement>(null)
   const aiTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const progressControllerRef = useRef<ArticleProgressController | null>(null)
-  const projectedHighlightRangesRef = useRef<Array<{ highlight: ArticleHighlight; range: Range }>>([])
   const pdfProgressControllerRef = useRef<PdfProgressController | null>(null)
   const restoredProgressRef = useRef<string | null>(null)
   const restoredPdfProgressRef = useRef<string | null>(null)
@@ -412,6 +413,8 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
     setSelectedText("")
     setSelectedBlockId(null)
     setSelectionPosition(null)
+    setHighlightListOpen(false)
+    setConfirmHighlightId(null)
     setShowTranslations(false)
     const initialHeading = demoRuntime ? DEMO_OUTLINE[0].id : ""
     setActiveHeading(initialHeading)
@@ -787,6 +790,13 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
   }
 
   useEffect(() => {
+    if (!outlineOpen) {
+      setHighlightListOpen(false)
+      setConfirmHighlightId(null)
+    }
+  }, [outlineOpen])
+
+  useEffect(() => {
     if (aiScrollRef.current) aiScrollRef.current.scrollTop = aiScrollRef.current.scrollHeight  }, [aiMessages, aiTyping])
 
   useEffect(() => () => {
@@ -1025,7 +1035,6 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
     const registry = getCssHighlightRegistry()
     const HighlightConstructor = getHighlightConstructor()
     const article = articleRef.current
-    projectedHighlightRangesRef.current = []
     if (!articleDocument || !article) {
       registry?.delete("haven-article-highlight")
       return
@@ -1047,7 +1056,6 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
       const range = createArticleTextRange(block, location.start, location.end)
       if (range) resolved.push({ highlight, range })
     }
-    projectedHighlightRangesRef.current = resolved
     if (registry && HighlightConstructor) {
       if (resolved.length > 0) registry.set("haven-article-highlight", new HighlightConstructor(...resolved.map(({ range }) => range)))
       else registry.delete("haven-article-highlight")
@@ -1063,7 +1071,6 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
     return () => {
       registry?.delete("haven-article-highlight")
       clearArticleFallbackHighlights(article)
-      projectedHighlightRangesRef.current = []
     }
   }, [articleDocument, effectiveHighlights])
 
@@ -1086,21 +1093,19 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
       : null)
   }, [articleDocument, effectiveHighlights])
 
-  const handleArticleHighlightClick = (event: ReactMouseEvent<HTMLElement>) => {
-    if (!window.getSelection()?.isCollapsed) return
-    const fallbackMarker = (event.target as HTMLElement).closest<HTMLElement>("mark[data-haven-marker-id]")
-    if (fallbackMarker?.dataset.havenMarkerId) {
-      const target = effectiveHighlights.find((highlight) => highlight.markerId === fallbackMarker.dataset.havenMarkerId)
-      if (target) removeHighlight(target)
+  const locateArticleHighlight = (highlight: ArticleHighlight) => {
+    const block = Array.from(articleRef.current?.querySelectorAll<HTMLElement>("[data-article-block-id]") ?? [])
+      .find((element) => element.dataset.articleBlockId === highlight.blockId)
+    const text = block?.textContent ?? ""
+    const location = block && resolveArticleTextAnchor(text, highlight.textAnchor ?? buildArticleTextAnchor(text, highlight.text))
+    const range = block && location && createArticleTextRange(block, location.start, location.end)
+    if (!range) {
+      setAnchorError("划线无法在当前正文中定位，标记仍然保留")
       return
     }
-    const target = projectedHighlightRangesRef.current.find(({ range }) => (
-      Array.from(range.getClientRects()).some((rect) => (
-        event.clientX >= rect.left && event.clientX <= rect.right
-        && event.clientY >= rect.top && event.clientY <= rect.bottom
-      ))
-    ))
-    if (target) removeHighlight(target.highlight)
+    const top = range.getBoundingClientRect?.().top ?? block.getBoundingClientRect().top
+    window.scrollTo({ top: Math.max(0, window.scrollY + top - 96), behavior: "smooth" })
+    setOutlineOpen(false)
   }
 
   return (
@@ -1197,7 +1202,7 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
           pdfProgressControllerRef.current?.locatorChange(locator)
         }} />}
         {contentReady && articleDocument && (
-          <article ref={articleRef} onClick={handleArticleHighlightClick} onMouseUp={handleSelection} onTouchEnd={handleSelection} className={cn("mx-auto w-full select-text", bodyFont)} style={bodyStyle}>
+          <article ref={articleRef} onMouseUp={handleSelection} onTouchEnd={handleSelection} className={cn("mx-auto w-full select-text", bodyFont)} style={bodyStyle}>
             <header className="border-b border-current/15 pb-[48px]">
               <p className="text-xs font-semibold uppercase tracking-[0.22em] text-primary">
                 {tauriRuntime ? "LOCAL ARTICLE" : "《Torto 架构专栏》 · 2026.08"}
@@ -1260,11 +1265,48 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
 
       {outlineOpen && contentReady && !pdfSource && (
         <div className="fixed inset-0 z-[60]" onClick={() => setOutlineOpen(false)}>
-          <aside onClick={(event) => event.stopPropagation()} className={cn("absolute left-[16px] top-[80px] w-[min(340px,calc(100vw-2rem))] rounded-2xl border p-5 shadow-2xl backdrop-blur-2xl", isDark ? "border-white/10 bg-[#17181b]/95" : "border-black/[0.08] bg-white/95")}>
+          <aside onClick={(event) => event.stopPropagation()} className={cn("absolute left-[16px] top-[80px] w-[min(340px,calc(100vw-2rem))] max-h-[calc(100dvh-96px)] overflow-y-auto rounded-2xl border p-5 shadow-2xl backdrop-blur-2xl", isDark ? "border-white/10 bg-[#17181b]/95" : "border-black/[0.08] bg-white/95")}>
             <div className="flex items-start justify-between gap-[16px] border-b border-current/10 pb-[16px]">
               <div><p className="text-[10px] font-semibold uppercase tracking-[0.2em] text-primary">Article Outline</p><h2 className="mt-1 text-base font-semibold">文章目录</h2></div>
               <button type="button" onClick={() => setOutlineOpen(false)} aria-label="关闭目录" className="rounded-full p-1.5 opacity-55 hover:bg-black/[0.06] hover:opacity-100 dark:hover:bg-white/[0.08]"><X className="h-[16px] w-[16px]" /></button>
             </div>
+            {effectiveHighlights.length > 0 && (
+              <section className="mt-[16px] text-xs">
+                <button type="button" aria-expanded={highlightListOpen} onClick={() => {
+                  setHighlightListOpen(!highlightListOpen)
+                  setConfirmHighlightId(null)
+                }} className="w-full rounded-lg border border-current/10 px-3 py-2 text-left font-semibold">
+                  已有划线（{effectiveHighlights.length}）
+                </button>
+                {highlightListOpen && (
+                  <ul className="mt-2 space-y-2">
+                    {effectiveHighlights.map((highlight, index) => {
+                      const id = highlight.markerId ?? `${highlight.blockId}:${index}`
+                      const confirming = confirmHighlightId === id
+                      return <li key={id} className="rounded-lg border border-current/10 p-2">
+                        <button type="button" onClick={() => locateArticleHighlight(highlight)}
+                          aria-label={`定位划线：${highlight.text}`} className="block w-full truncate text-left underline">
+                          {highlight.text}
+                        </button>
+                        <div className="mt-2 flex flex-wrap gap-x-3 gap-y-1">
+                          <button type="button" aria-label={`${confirming ? "确认删除划线" : "删除划线"}：${highlight.text}`}
+                            onClick={() => {
+                              if (!confirming) { setConfirmHighlightId(id); return }
+                              setConfirmHighlightId(null)
+                              removeHighlight(highlight)
+                            }} className="text-destructive underline">
+                            {confirming ? "确认删除" : "删除划线"}
+                          </button>
+                          {confirming && <button type="button" onClick={() => setConfirmHighlightId(null)} className="underline">
+                            保留划线
+                          </button>}
+                        </div>
+                      </li>
+                    })}
+                  </ul>
+                )}
+              </section>
+            )}
             <nav className="mt-[16px] space-y-[8px]">
               {outline.map((item) => (
                 <button key={item.id} type="button" onClick={() => scrollToHeading(item.id)} className={cn("flex min-h-[44px] w-full items-center justify-between rounded-xl px-[16px] py-[10px] text-left text-[13px] leading-5 transition-colors hover:bg-black/[0.05] dark:hover:bg-white/[0.08]", item.level === 2 && "pl-[32px] text-[0.9em] opacity-65", activeHeading === item.id && "bg-primary/10 text-primary font-semibold")}>
