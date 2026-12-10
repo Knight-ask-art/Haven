@@ -1,4 +1,5 @@
 import { HavenError } from "@/lib/ipc/errors"
+import { trackMarkdownFences } from "./markdown-fence"
 
 export const MAX_BOOK_TEXT_BYTES = 8 * 1024 * 1024
 
@@ -69,6 +70,7 @@ export function parseBookText(text: string, format: BookContentFormat = "text"):
   let title = "全文"
   let paragraphs: string[] = []
   let paragraphLines: string[] = []
+  const markdownFence = format === "markdown" ? trackMarkdownFences() : undefined
 
   const flushParagraph = () => {
     if (paragraphLines.length === 0) return
@@ -82,6 +84,13 @@ export function parseBookText(text: string, format: BookContentFormat = "text"):
   }
 
   for (const rawLine of text.replace(/\r\n?/g, "\n").split("\n")) {
+    const fenced = markdownFence?.(rawLine)
+    if (fenced) {
+      if (fenced === "open") flushParagraph()
+      paragraphLines.push(rawLine)
+      if (fenced === "close") flushParagraph()
+      continue
+    }
     const line = rawLine.trim()
     if (!line) {
       flushParagraph()
