@@ -77,17 +77,34 @@ function readBookViewport(container: HTMLDivElement): BookPaginationViewport {
   }
 }
 
-function hasMeasuredBookAxis(viewport: BookPaginationViewport, mode: BookPaginationMode): boolean {
+interface MeasuredBookAxis {
+  page: number
+  extent: number
+  offset: number
+}
+
+function measuredBookAxis(viewport: BookPaginationViewport, mode: BookPaginationMode): MeasuredBookAxis | null {
   const [page, extent, offset] = mode === "scroll"
     ? [viewport.clientHeight, viewport.scrollHeight, viewport.scrollTop]
     : [viewport.clientWidth, viewport.scrollWidth, viewport.scrollLeft]
   return Number.isFinite(page) && page > 0 && Number.isFinite(extent) && extent >= page && Number.isFinite(offset)
+    ? { page, extent, offset }
+    : null
+}
+
+function sameBookAxisLayout(first: MeasuredBookAxis, second: MeasuredBookAxis): boolean {
+  return first.page === second.page && first.extent === second.extent
 }
 
 interface BookProgressLayoutTransition {
   controller: BookProgressController
   mode: BookPaginationMode
   progression: number
+}
+
+interface BookProgressLayoutAlignment extends BookProgressLayoutTransition {
+  container: HTMLDivElement
+  axis: MeasuredBookAxis
 }
 
 interface BookmarkType {
@@ -421,21 +438,30 @@ function BookReaderExperience({ clientMode }: { clientMode: ActiveBookReaderMode
   // User-visible demo layout does not have a progress controller.
   const pendingDemoPaginationProgressionRef = useRef<number | null>(null)
   const bookProgressLayoutRef = useRef<BookProgressLayoutTransition | null>(null)
+  const bookProgressAlignmentRef = useRef<BookProgressLayoutAlignment | null>(null)
 
   const prepareBookProgressLayout = useCallback((mode: BookPaginationMode) => {
     const controller = progressControllerRef.current
     const container = readerScrollRef.current
     if (mode === paginationMode || !controller || !container || !progressRestoreSettledRef.current) return
     const pending = bookProgressLayoutRef.current
+    const alignment = bookProgressAlignmentRef.current
+    const aligned = alignment?.controller === controller && alignment.mode === paginationMode
+      && alignment.container === container ? alignment : null
     const viewport = readBookViewport(container)
+    const axis = measuredBookAxis(viewport, paginationMode)
+    const movedAfterAlignment = aligned && axis && sameBookAxisLayout(aligned.axis, axis)
+      && aligned.axis.offset !== axis.offset
     let progression = latestBookProgressionRef.current
     if (pending?.controller === controller) {
       // A second choice may arrive while the intermediate axis is still at
       // its default offset. Preserve the last real position, not that offset.
       progression = pending.progression
-    } else if (hasMeasuredBookAxis(viewport, paginationMode)) {
+    } else if (aligned && !movedAfterAlignment) {
+      progression = aligned.progression
+    } else if (axis) {
       const metrics = getBookPaginationMetrics(viewport, paginationMode)
-      if (metrics.maxOffset > 0 && metrics.progression !== progression) {
+      if (metrics.maxOffset > 0 && (movedAfterAlignment || metrics.progression !== progression)) {
         // The reader may have scrolled before its scheduled scroll callback.
         // Keep that genuine old-axis position even if the user now exits.
         progression = metrics.progression
@@ -443,6 +469,7 @@ function BookReaderExperience({ clientMode }: { clientMode: ActiveBookReaderMode
         controller.scroll(progression)
       }
     }
+    bookProgressAlignmentRef.current = null
     bookProgressLayoutRef.current = { controller, mode, progression }
   }, [paginationMode])
 
@@ -598,6 +625,7 @@ function BookReaderExperience({ clientMode }: { clientMode: ActiveBookReaderMode
     previousDemoPaginationModeRef.current = null
     pendingDemoPaginationProgressionRef.current = null
     bookProgressLayoutRef.current = null
+    bookProgressAlignmentRef.current = null
     setSessionMarkers([])
     setIsBookmarkPending(false)
     setMarkersLoaded(false)
@@ -895,7 +923,6 @@ function BookReaderExperience({ clientMode }: { clientMode: ActiveBookReaderMode
 
     const controller = progressControllerRef.current
     let active = true
-    let remappedOffset: number | undefined
     const isCurrentLayout = () => active && readerScrollRef.current === scrollContainer
       && (!tauriRuntime || progressControllerRef.current === controller)
     const currentTransition = () => {
@@ -903,11 +930,12 @@ function BookReaderExperience({ clientMode }: { clientMode: ActiveBookReaderMode
       return transition && transition.controller === controller ? transition : null
     }
 
-    const updateReadingState = (canRemap: boolean) => {
+    const updateReadingState = (measurement: "attach" | "resize" | "frame") => {
       if (!isCurrentLayout()) return
       let viewport = readBookViewport(scrollContainer)
+      let axis = measuredBookAxis(viewport, paginationMode)
       const transition = currentTransition()
-      if (canRemap && transition?.mode === paginationMode && hasMeasuredBookAxis(viewport, paginationMode)) {
+      if (measurement === "frame" && transition?.mode === paginationMode && axis) {
         const layout = getBookPaginationMetrics(viewport, paginationMode)
         // A nonzero position cannot be remapped to columns that still report
         // only the viewport extent. Recheck on this layout's ResizeObserver.
@@ -915,10 +943,10 @@ function BookReaderExperience({ clientMode }: { clientMode: ActiveBookReaderMode
           const target = bookOffsetForProgression(viewport, transition.progression, paginationMode)
           setBookPaginationOffsetInstant(scrollContainer, target, paginationMode)
           viewport = readBookViewport(scrollContainer)
-          const offset = paginationMode === "scroll" ? viewport.scrollTop : viewport.scrollLeft
-          if (hasMeasuredBookAxis(viewport, paginationMode) && Math.abs(offset - target) <= 2) {
+          axis = measuredBookAxis(viewport, paginationMode)
+          if (axis && Math.abs(axis.offset - target) <= 2) {
             bookProgressLayoutRef.current = null
-            remappedOffset = offset
+            bookProgressAlignmentRef.current = { ...transition, container: scrollContainer, axis }
           }
         }
       }
@@ -935,14 +963,20 @@ function BookReaderExperience({ clientMode }: { clientMode: ActiveBookReaderMode
       }
 
       // Tauri 环境向进度控制器报告 progression（0..1）。
-      if (tauriRuntime && progressIsMeasured && metrics.maxOffset > 0) {
-        const offset = paginationMode === "scroll" ? viewport.scrollTop : viewport.scrollLeft
-        // A reposition (and the scroll event it can emit) represents the same
-        // reading position, not a second update rounded to the new columns.
-        // Preserve an in-flight flush, but admit genuinely subsequent movement.
-        if (remappedOffset === undefined || offset !== remappedOffset) {
-          remappedOffset = undefined
-          controller?.scroll(metrics.progression)
+      if (tauriRuntime && progressIsMeasured && controller) {
+        const alignment = bookProgressAlignmentRef.current
+        if (alignment?.controller === controller && alignment.mode === paginationMode && alignment.container === scrollContainer) {
+          // An alignment belongs to the layout, not this effect subscription.
+          // A font/width reflow can reattach observers without a new read.
+          if (axis) {
+            if (measurement === "attach" || !sameBookAxisLayout(alignment.axis, axis)) alignment.axis = axis
+            else if (measurement === "frame" && axis.offset !== alignment.axis.offset && metrics.maxOffset > 0) {
+              bookProgressAlignmentRef.current = null
+              controller.scroll(metrics.progression)
+            }
+          }
+        } else if (metrics.maxOffset > 0) {
+          controller.scroll(metrics.progression)
         }
       }
 
@@ -963,17 +997,17 @@ function BookReaderExperience({ clientMode }: { clientMode: ActiveBookReaderMode
       if (frame !== null) cancelAnimationFrame(frame)
       frame = requestAnimationFrame(() => {
         frame = null
-        updateReadingState(true)
+        updateReadingState("frame")
       })
     }
     scrollContainer.addEventListener("scroll", onScroll, { passive: true })
     const resizeObserver = new ResizeObserver(() => {
       if (currentTransition()) onScroll()
-      else updateReadingState(false)
+      else updateReadingState("resize")
     })
     resizeObserver.observe(scrollContainer)
     resizeObserver.observe(articleRef.current || scrollContainer)
-    updateReadingState(false)
+    updateReadingState("attach")
     if (currentTransition()) onScroll()
 
     return () => {

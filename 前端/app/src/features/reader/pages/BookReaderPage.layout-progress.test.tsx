@@ -342,3 +342,82 @@ it.each([false, true])("waits for the old edition save without treating alignmen
     ...(turn ? [[old.item, .6, "ack-old-layout"]] : []),
   ])
 })
+
+
+async function increaseSize() {
+  fireEvent.click(button("打开阅读排版设置"))
+  const size = button("增大字号")
+  size.focus()
+  await act(async () => { fireEvent.click(size, { detail: 0 }) })
+  expect(document.activeElement).toBe(size)
+  return size
+}
+
+it.each([false, true])("a font change does not save a programmatically aligned first spread (pending switch: %s)", async (switching) => {
+  const viewport = await visit()
+  changeMode("双页")
+  Object.defineProperty(viewport, "scrollWidth", { configurable: true, value: 1200 })
+  let acknowledge!: (result: Awaited<ReturnType<HavenClient["progressSave"]>>) => void
+  if (switching) {
+    ipc.progressSave.mockReturnValueOnce(new Promise(resolve => { acknowledge = resolve }))
+    await chooseEdition()
+    await waitFor(() => expect(records()).toEqual([[old.item, .4, old.revision]]))
+    expect(ipc.sessionOpen).toHaveBeenCalledTimes(1)
+  }
+  await drainFrames()
+  expect(viewport.scrollLeft).toBe(0)
+  expect(screen.getByText(/第 1\/2 页/)).toBeTruthy()
+  await increaseSize()
+  expect(viewport.scrollLeft).toBe(0)
+
+  if (switching) {
+    await act(async () => acknowledge({ revision: "confirmed-old-40" }))
+    expect(await screen.findByText(next.title)).toBeTruthy()
+  } else {
+    fireEvent.click(button("关闭排版设置"))
+    await exit()
+    expect(ipc.sessionClose).toHaveBeenCalledExactlyOnceWith({ sessionId: old.sid })
+  }
+  expect(records()).toEqual([[old.item, .4, old.revision]])
+})
+
+
+it.each([false, true])("same-layout remeasurement keeps a genuine turn after changing font (back to zero: %s)", async (backToFirst) => {
+  const viewport = await visit()
+  changeMode("双页")
+  Object.defineProperty(viewport, "scrollWidth", { configurable: true, value: 1200 })
+  await drainFrames()
+  await increaseSize()
+  fireEvent.click(button("关闭排版设置"))
+  Object.defineProperty(viewport, "scrollWidth", { configurable: true, value: 2400 })
+  await act(async () => [...observers].forEach(callback => callback()))
+  expect(viewport.scrollLeft).toBe(0)
+  fireEvent.click(button("下一页"), { detail: 0 })
+  expect(viewport.scrollLeft).toBe(600)
+  await act(async () => [...observers].forEach(callback => callback()))
+  await drainFrames()
+  if (backToFirst) {
+    fireEvent.click(button("上一页"), { detail: 0 })
+    await drainFrames()
+    expect(viewport.scrollLeft).toBe(0)
+  }
+  await exit()
+  expect(records()).toEqual([[old.item, backToFirst ? 0 : 1 / 3, old.revision]])
+})
+
+it("keeps the semantic 40% if the reader remaps again without turning a page", async () => {
+  const viewport = await visit()
+  changeMode("双页")
+  Object.defineProperty(viewport, "scrollWidth", { configurable: true, value: 1200 })
+  await drainFrames()
+  expect(viewport.scrollLeft).toBe(0)
+  await increaseSize()
+  fireEvent.click(button("关闭排版设置"))
+  changeMode("分页")
+  Object.defineProperty(viewport, "scrollWidth", { configurable: true, value: 180600 })
+  await drainFrames()
+  expect(viewport.scrollLeft).toBe(72000)
+  expect(screen.getByText(/第 121\/301 页/)).toBeTruthy()
+  await exit()
+  expect(records()).toEqual([[old.item, .4, old.revision]])
+})
