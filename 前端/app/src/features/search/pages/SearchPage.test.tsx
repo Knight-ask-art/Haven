@@ -482,6 +482,8 @@ describe("SearchPage result presentation and existing actions", () => {
     expect(mocks.startSourceSearch).toHaveBeenCalledOnce()
     expect(sourceRegion().getByRole("heading", { name: "进行中的来源条目" })).toBeTruthy()
 
+    // The same submit refreshed the local library independently.
+    expect(mocks.searchLocalLibrary).toHaveBeenCalledTimes(2)
     // 终态到达后也不会补做一次迟到的重启。
     await act(async () => { finishSourceSearch() })
 

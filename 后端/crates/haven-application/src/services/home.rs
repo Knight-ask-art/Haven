@@ -67,7 +67,7 @@ impl HomeService {
     }
 
     /// Continue 分组：`progress_recent` 联查 Work/Edition/MediaItem 组装 ContinueItemDto。
-    async fn build_continue_items(&self) -> Result<Vec<ContinueItemDto>, AppError> {
+    pub async fn build_continue_items(&self) -> Result<Vec<ContinueItemDto>, AppError> {
         let raw_progress_items = ProgressRepository::recent(&*self.ports, CONTINUE_LIMIT).await?;
         let progress_items = self.resolve_continue_progress(raw_progress_items).await?;
         if progress_items.is_empty() {

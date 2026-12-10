@@ -6,6 +6,7 @@ import type {
   FavoriteSetRequest,
   FavoriteSetResult,
   HomeDto,
+  ContinueItemDto,
   LibraryListRequest,
   LibraryScanEvent,
   LibraryScanStartRequest,
@@ -274,6 +275,7 @@ export interface HavenClient extends CloudStorageClient {
   progressReset(request: ProgressResetRequest): Promise<void>;
   historyList(request: HistoryListRequest): Promise<HistoryEntryDto[]>;
   historyClear(): Promise<void>;
+  historyDelete(historyEntryId: string): Promise<boolean>;
   searchHistoryList(request: SearchHistoryListRequest): Promise<SearchHistoryEntryDto[]>;
   searchHistoryRecord(request: SearchHistoryRecordRequest): Promise<SearchHistoryEntryDto>;
   searchHistoryRemove(request: SearchHistoryRemoveRequest): Promise<boolean>;
@@ -283,6 +285,7 @@ export interface HavenClient extends CloudStorageClient {
   markerListAll(request: MarkerListAllRequest): Promise<MarkerDto[]>;
   markerDelete(request: MarkerDeleteRequest): Promise<boolean>;
   homeGet(): Promise<HomeDto>;
+  homeContinue(): Promise<ContinueItemDto[]>;
   settingsGet(section: SettingsSectionWire): Promise<SettingsSnapshot>;
   settingsUpdate(request: SettingsUpdateRequest): Promise<SettingsUpdateResult>;
   // ---- 界面自定义字体（BE-INTERFACE-FONT-001）----

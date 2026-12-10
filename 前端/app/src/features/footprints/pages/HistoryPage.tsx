@@ -8,7 +8,7 @@ import { cn } from "@/lib/utils"
 import { getHavenClientMode } from "@/lib/ipc/runtime"
 import { toHavenError } from "@/lib/ipc/errors"
 import type { HavenError } from "@/lib/ipc/errors"
-import { getRecentActivityFootprintItems } from "@/features/footprints/ipc/footprints-gateway"
+import { getRecentActivityFootprintItems, HISTORY_PAGE_SIZE, deleteFootprintHistoryEntry } from "@/features/footprints/ipc/footprints-gateway"
 import type { HistoryCardProps } from "@/features/footprints/ipc/footprints-gateway"
 import { groupHistoryByDate } from "@/features/footprints/lib/group-history-by-date"
 import {
@@ -88,7 +88,12 @@ export function HistoryPage() {
   const [historyLoading, setHistoryLoading] = useState(productionMode)
   const [historyError, setHistoryError] = useState<HavenError | null>(null)
   const [openError, setOpenError] = useState<string | null>(null)
+  const [historyPage, setHistoryPage] = useState(0)
+  const [deletingId, setDeletingId] = useState<string | null>(null)
+  const [deleteError, setDeleteError] = useState<string | null>(null)
+  const deleteLock = useRef(false)
   const historyRequestRef = useRef(0)
+  const requestedPageRef = useRef(0)
   const openActionGenerationRef = useRef(0)
 
   const productionGroups = useMemo(
@@ -96,14 +101,16 @@ export function HistoryPage() {
     [productionMode, recentHistoryItems],
   )
 
-  const loadRecentHistory = useCallback(async () => {
+  const loadRecentHistory = useCallback(async (page = 0) => {
     const requestId = ++historyRequestRef.current
+    requestedPageRef.current = page
     setHistoryLoading(true)
     setHistoryError(null)
     try {
-      const items = await getRecentActivityFootprintItems()
+      const items = await getRecentActivityFootprintItems(page * HISTORY_PAGE_SIZE)
       if (shouldApplyHistoryRequest(historyRequestRef.current, requestId)) {
         setRecentHistoryItems(items)
+        setHistoryPage(page)
       }
     } catch (error) {
       if (shouldApplyHistoryRequest(historyRequestRef.current, requestId)) {
@@ -191,6 +198,18 @@ export function HistoryPage() {
   if (unavailableMode) return <UnavailableHistoryState />
 
   if (productionMode) {
+    const removeHistory = async (id: string) => {
+      if (deleteLock.current || historyLoading) return
+      deleteLock.current = true
+      setDeletingId(id)
+      setDeleteError(null)
+      try {
+        await deleteFootprintHistoryEntry(id)
+        setRecentHistoryItems(current => current.filter(item => item.id !== id))
+        await loadRecentHistory(recentHistoryItems.length === 1 ? Math.max(0, historyPage - 1) : historyPage)
+      } catch (cause) { setDeleteError(`记录未删除：${toHavenError(cause).message}`) }
+      finally { deleteLock.current = false; setDeletingId(null) }
+    }
     const openHistoryItem = async (item: HistoryCardProps) => {
       const generation = ++openActionGenerationRef.current
       try {
@@ -211,7 +230,7 @@ export function HistoryPage() {
           {historyLoading && recentHistoryItems.length === 0 ? (
             <HistoryMessage>正在加载浏览记录…</HistoryMessage>
           ) : historyError && recentHistoryItems.length === 0 ? (
-            <HistoryErrorState error={historyError} onRetry={() => void loadRecentHistory()} />
+            <HistoryErrorState error={historyError} onRetry={() => void loadRecentHistory(requestedPageRef.current)} />
           ) : recentHistoryItems.length === 0 ? (
             <EmptyHistoryState />
           ) : (
@@ -226,13 +245,21 @@ export function HistoryPage() {
                   onToggle={() => undefined}
                   onToggleGroup={() => undefined}
                   onOpen={(item) => void openHistoryItem(item)}
+                  onDelete={(id) => void removeHistory(id)}
+                  deleteDisabled={deletingId !== null || historyLoading}
                 />
               ))}
             </>
           )}
           {historyError && recentHistoryItems.length > 0 && (
-            <HistoryErrorState error={historyError} onRetry={() => void loadRecentHistory()} compact />
+            <HistoryErrorState error={historyError} onRetry={() => void loadRecentHistory(requestedPageRef.current)} compact />
           )}
+          {deleteError && <p role="alert" className="text-sm text-destructive">{deleteError}</p>}
+          {(historyPage > 0 || recentHistoryItems.length === HISTORY_PAGE_SIZE) && <nav aria-label="浏览记录分页" className="flex items-center justify-center gap-4">
+            <button type="button" disabled={historyPage === 0 || historyLoading || deletingId !== null} onClick={() => void loadRecentHistory(historyPage - 1)}>上一页</button>
+            <span aria-live="polite">第 {historyPage + 1} 页</span>
+            <button type="button" disabled={recentHistoryItems.length < HISTORY_PAGE_SIZE || historyLoading || deletingId !== null} onClick={() => void loadRecentHistory(historyPage + 1)}>下一页</button>
+          </nav>}
           {openError && <HistoryMessage>{openError}</HistoryMessage>}
         </main>
       </div>
@@ -403,6 +430,8 @@ function HistoryGroup({
   onToggle,
   onToggleGroup,
   onOpen,
+  onDelete,
+  deleteDisabled,
 }: {
   title: string
   items: MediaCardProps[]
@@ -411,6 +440,8 @@ function HistoryGroup({
   onToggle: (id: string) => void
   onToggleGroup: () => void
   onOpen?: (item: HistoryCardProps) => void
+  onDelete?: (id: string) => void
+  deleteDisabled?: boolean
 }) {
   if (!items || items.length === 0) return null
 
@@ -437,8 +468,8 @@ function HistoryGroup({
         {items.map((item) => {
           const isSelected = selectedIds.has(item.id)
           return (
+            <div key={item.id} className="flex flex-col items-start gap-2">
             <div
-              key={item.id}
               onClick={selectionMode ? () => onToggle(item.id) : onOpen ? () => onOpen(item as HistoryCardProps) : undefined}
               onKeyDown={(event) => {
                 if (event.key !== "Enter" && event.key !== " ") return
@@ -507,6 +538,10 @@ function HistoryGroup({
                   </p>
                 )}
               </div>
+            </div>
+            {onDelete && <button type="button" disabled={deleteDisabled}
+              aria-label={`删除历史记录 ${item.title}`} className="pl-1 text-xs text-muted-foreground hover:text-destructive"
+              onClick={() => onDelete(item.id)}>删除记录</button>}
             </div>
           )
         })}

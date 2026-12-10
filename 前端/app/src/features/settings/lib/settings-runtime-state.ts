@@ -480,11 +480,12 @@ export function useSettingsRuntime(): {
   // 「重新读取」的唯一入口是设置页的那个按钮：它自增代数，下面这个 effect 跟着重跑。
   const reloadToken = useSettingsRuntimeReloadToken()
   const initialPathRef = useRef(location.pathname)
+  const initialNavigationKeyRef = useRef(location.key)
   const initialNavigationHandledRef = useRef(false)
 
   useEffect(() => {
-    if (location.pathname !== initialPathRef.current) initialNavigationHandledRef.current = true
-  }, [location.pathname])
+    if (location.key !== initialNavigationKeyRef.current || location.pathname !== initialPathRef.current) initialNavigationHandledRef.current = true
+  }, [location.key, location.pathname])
 
   useEffect(() => {
     if (mode !== "tauri" && mode !== "mock") {
@@ -527,24 +528,50 @@ export function useSettingsRuntime(): {
       }
     }
 
-    void getHavenClient().homeGet().then((home) => {
-      if (!active || initialNavigationHandledRef.current) return
-      const firstContinue = Array.isArray(home.continueItems) ? home.continueItems[0] : undefined
-      const target = resolveLaunchRoute(general, resolveContinueRoute(firstContinue))
-      if (target !== "/") {
-        initialNavigationHandledRef.current = true
-        navigate(target, { replace: true })
-      } else {
-        initialNavigationHandledRef.current = true
-      }
-    }).catch(() => {
+    const defaultTarget = resolveLaunchRoute(general)
+    const finish = (resume: string | null) => {
       if (!active || initialNavigationHandledRef.current) return
       initialNavigationHandledRef.current = true
-      const target = resolveLaunchRoute(general)
-      if (target !== "/") navigate(target, { replace: true })
-    })
+      if (resume) navigate(resume, { replace: true, state: { startupReturnPath: defaultTarget } })
+      else if (defaultTarget !== "/") navigate(defaultTarget, { replace: true })
+    }
+    // A mounted Home must not wait indefinitely on content or storage probes.
+    const eligible: (string | undefined)[] = []
+    const timeout = setTimeout(() => finish(eligible.find(Boolean) ?? null), 1800)
+    void (async () => {
+      const client = getHavenClient()
+      const candidates = (mode === "tauri" ? await client.homeContinue() : (await client.homeGet()).continueItems).slice(0, 8)
+      if (!active || initialNavigationHandledRef.current) return
+      if (mode === "mock") {
+        finish(resolveContinueRoute(candidates[0]))
+        return
+      }
+      // The candidate list is ordered by recency. Read-only resource capability
+      // checks cannot start a session or alter history/progress.
+      const checked = candidates.map(async (item, index) => {
+        if (!item.primaryAction || item.primaryAction.kind === "open_edition" || item.primaryAction.mediaItemId !== item.mediaItemId) return null
+        const route = resolveContinueRoute(item)
+        if (!route) return null
+        try {
+          const { items } = await client.resourceListByMediaItem({ mediaItemId: item.mediaItemId })
+          if (items.some(resource => (resource.canOnlineRead || resource.isOffline)
+            && (resource.availability === "available" || resource.availability === "offline_available"))) {
+            eligible[index] = route
+            return route
+          }
+          return null
+        } catch { return null }
+      })
+      for (const result of checked) {
+        const route = await result
+        if (!active || initialNavigationHandledRef.current) return
+        if (route) { finish(route); return }
+      }
+      finish(null)
+    })().catch(() => finish(null)).finally(() => clearTimeout(timeout))
     return () => {
       active = false
+      clearTimeout(timeout)
     }
   }, [mode, navigate, snapshot.general])
 

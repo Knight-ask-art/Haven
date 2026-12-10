@@ -52,6 +52,7 @@ import type {
   MarkerDto,
   CompletionWire,
   HomeDto,
+  ContinueItemDto,
   StorageLocationDto,
   DownloadCreateRequest,
   DownloadEvent,
@@ -1551,6 +1552,11 @@ export class MockHavenClient implements HavenClient {
     // no-op
   }
 
+  async historyDelete(_historyEntryId: string): Promise<boolean> {
+    // The history management page is native-only; demo history stays local.
+    return false;
+  }
+
   async searchHistoryList(request: SearchHistoryListRequest): Promise<SearchHistoryEntryDto[]> {
     return [...this.searchHistory.values()]
       .sort((a, b) => b.lastUsedAt.localeCompare(a.lastUsedAt))
@@ -1614,6 +1620,10 @@ export class MockHavenClient implements HavenClient {
   }
 
   /** `home_get`：Mock 返回空 Continue + listNormal 首页 RecentlyAdded（演示环境零进度数据）。 */
+  async homeContinue(): Promise<ContinueItemDto[]> {
+    return (await this.homeGet()).continueItems;
+  }
+
   async homeGet(): Promise<HomeDto> {
     const cards = (listNormal as PageDto<WorkCardDto>).items;
     return {

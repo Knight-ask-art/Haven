@@ -42,6 +42,7 @@ import type {
   MarkerDeleteRequest,
   MarkerDto,
   HomeDto,
+  ContinueItemDto,
   StorageLocationDto,
   DownloadCreateRequest,
   DownloadEvent,
@@ -563,6 +564,11 @@ export class TauriHavenClient implements HavenClient {
     }
   }
 
+  async historyDelete(historyEntryId: string): Promise<boolean> {
+    try { return await invoke<boolean>("history_delete", { historyEntryId }); }
+    catch (error) { throw toHavenError(error); }
+  }
+
   async searchHistoryList(request: SearchHistoryListRequest): Promise<SearchHistoryEntryDto[]> {
     try {
       return await invoke<SearchHistoryEntryDto[]>("search_history_list", { request });
@@ -625,6 +631,11 @@ export class TauriHavenClient implements HavenClient {
     } catch (error) {
       throw toHavenError(error);
     }
+  }
+
+  async homeContinue(): Promise<ContinueItemDto[]> {
+    try { return await invoke<ContinueItemDto[]>("home_continue"); }
+    catch (error) { throw toHavenError(error); }
   }
 
   async homeGet(): Promise<HomeDto> {

@@ -6,6 +6,7 @@ import { cloudStorageGateway } from "../ipc/cloud-storage-gateway"
 /** 云盘账户与位置关联只读投影，网络与持久化均在后端。 */
 export function useCloudStorageRegistry(locations: StorageLocationDto[]) {
   const [snapshot, setSnapshot] = useState<CloudStorageListDto | null>(null)
+  const [failedBindingCount, setFailedBindingCount] = useState(0)
   const [folders, setFolders] = useState<CloudFolderDto[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<HavenError | null>(null)
@@ -21,13 +22,18 @@ export function useCloudStorageRegistry(locations: StorageLocationDto[]) {
     try {
       const next = await cloudStorageGateway.list()
       const bindings: CloudFolderDto[] = []
+      let failed = 0
       // 绑定是本地投影；限制 IPC 批量并发，不探测远端目录。
       const locationIds = key ? key.split(",") : []
       for (let offset = 0; offset < locationIds.length; offset += 4) {
-        const group = await Promise.all(locationIds.slice(offset, offset + 4).map(id => cloudStorageGateway.folderBinding(id)))
-        bindings.push(...group.filter((item): item is CloudFolderDto => item !== null))
+        if (!alive.current || current !== epoch.current) return
+        const group = await Promise.allSettled(locationIds.slice(offset, offset + 4).map(id => cloudStorageGateway.folderBinding(id)))
+        for (const item of group) {
+          if (item.status === "rejected") failed++
+          else if (item.value !== null) bindings.push(item.value)
+        }
       }
-      if (alive.current && current === epoch.current) { setSnapshot(next); setFolders(bindings) }
+      if (alive.current && current === epoch.current) { setSnapshot(next); setFolders(bindings); setFailedBindingCount(failed) }
     } catch (failure) {
       if (alive.current && current === epoch.current) setError(toHavenError(failure))
     } finally {
@@ -52,5 +58,5 @@ export function useCloudStorageRegistry(locations: StorageLocationDto[]) {
       return false
     } finally { lock.current = false; if (alive.current) setBusy(false) }
   }
-  return { snapshot, folders, loading, error, busy, reload, disconnect }
+  return { snapshot, folders, failedBindingCount, loading, error, busy, reload, disconnect }
 }

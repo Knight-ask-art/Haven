@@ -183,18 +183,17 @@ export type HistoryCardProps = MediaCardProps & {
 function historyToCard(
   entry: HistoryEntryDto,
   card: WorkCardDto | undefined,
-): HistoryCardProps | null {
-  if (!card) return null
+): HistoryCardProps {
   // 浏览记录一律海报，不取关键帧（产品要求）
   const p = entry.progress
   return {
     id: entry.historyEntryId,
-    workId: card.workId,
+    workId: entry.workId,
     mediaItemId: entry.mediaItemId,
     primaryAction: entry.primaryAction,
-    title: card.title,
-    subtitle: `最近活动 · ${categoryLabel(card)}`,
-    typeBadge: categoryLabel(card),
+    title: card?.title.trim() || "未知标题的条目",
+    subtitle: card ? `最近活动 · ${categoryLabel(card)}` : "最近活动 · 元数据不可用",
+    typeBadge: card ? categoryLabel(card) : "媒体",
     layout: "landscape",
     progress:
       p?.progressRatio != null
@@ -202,8 +201,8 @@ function historyToCard(
         : p?.completion === "in_progress"
           ? 1
           : undefined,
-    imageUrl: pickCardImage(card),
-    artworkCategory: defaultCoverCategoryForMediaType(card.categories[0]),
+    imageUrl: card ? pickCardImage(card) : "",
+    artworkCategory: defaultCoverCategoryForMediaType(card?.categories[0]),
     lastActiveAt: entry.lastActiveAt,
   }
 }
@@ -232,11 +231,13 @@ export async function getContinueFootprintItems(): Promise<FootprintActionCard[]
 
 /** 拉取「最近活动」分组：history_list 联查 WorkCard 投影（浏览器演示环境返回空，由页面兜底 mock）。
  *  浏览记录一律海报，不取关键帧。 */
-export async function getRecentActivityFootprintItems(): Promise<HistoryCardProps[]> {
+export const HISTORY_PAGE_SIZE = LIST_LIMIT
+
+export async function getRecentActivityFootprintItems(offset = 0): Promise<HistoryCardProps[]> {
   if (getHavenClientMode() !== "tauri") return []
   const [historyItems, cards] = await Promise.all([
-    getHavenClient().historyList({ limit: LIST_LIMIT }),
-    loadAllWorkCards(),
+    getHavenClient().historyList({ limit: HISTORY_PAGE_SIZE, ...(offset ? { offset } : {}) }),
+    loadAllWorkCards().catch(() => [] as WorkCardDto[]),
   ])
   const index = buildMediaItemIndex(cards)
   return historyItems
@@ -244,10 +245,13 @@ export async function getRecentActivityFootprintItems(): Promise<HistoryCardProp
     // action/progress, so a current card projection for another episode cannot
     // reroute a historical click or overwrite its percentage.
     .map((entry) => historyToCard(entry, index.get(entry.workId)))
-    .filter((item): item is HistoryCardProps => item !== null)
 }
 
 /** 清空历史（契约 §23.2：只清历史，不动 Progress/Favorite/Marker）。 */
+export async function deleteFootprintHistoryEntry(historyEntryId: string): Promise<void> {
+  if (getHavenClientMode() === "tauri") await getHavenClient().historyDelete(historyEntryId)
+}
+
 export async function clearFootprintHistory(): Promise<void> {
   if (getHavenClientMode() !== "tauri") return
   await getHavenClient().historyClear()
@@ -291,6 +295,7 @@ export function markerModeFromLocator(marker: MarkerDto): "book" | "comic" | "ar
 /** 足迹页书签卡片形状（与页面 MarkerItem 对齐，避免在页面里拼 IPC 参数）。 */
 export interface FootprintMarkerCard {
   id: string
+  editionId: string
   mode: string
   mediaItemId: string
   locator: LocatorDto
@@ -309,21 +314,24 @@ const MARKER_MODE_LABEL: Record<string, string> = {
 }
 
 /** 拉取「书签」分组并联查 WorkCard 投影补全标题/封面（浏览器演示环境返回空，由页面兜底 mock）。 */
-export async function getMarkerFootprintCards(): Promise<FootprintMarkerCard[]> {
+export const MARKER_PAGE_SIZE = LIST_LIMIT
+
+export async function getMarkerFootprintCards(offset = 0): Promise<FootprintMarkerCard[]> {
   if (getHavenClientMode() !== "tauri") return []
   const [markers, cards] = await Promise.all([
-    getHavenClient().markerListAll({ limit: LIST_LIMIT }),
-    loadAllWorkCards(),
+    getHavenClient().markerListAll({ limit: MARKER_PAGE_SIZE, markerType: "bookmark", ...(offset ? { offset } : {}) }),
+    loadAllWorkCards().catch(() => [] as WorkCardDto[]),
   ])
   // marker.workId 直接匹配 WorkCard.workId（无需经 progress.mediaItemId 反查）。
   const workById = new Map<string, WorkCardDto>()
   for (const card of cards) workById.set(card.workId, card)
-  return markers.map((marker) => {
+  return markers.filter(marker => marker.markerType === "bookmark").map((marker) => {
     const mode = markerModeFromLocator(marker)
     const card = workById.get(marker.workId)
     const imageUrl = card ? pickCardImage(card) : ""
     return {
       id: marker.markerId,
+      editionId: marker.editionId,
       mode,
       mediaItemId: marker.mediaItemId,
       locator: marker.locator,

@@ -94,6 +94,7 @@ define_commands!(
     ),
     ("favorite_set", "allow-favorite-set", commands::favorite::favorite_set),
     ("home_get", "allow-home-get", commands::home::home_get),
+    ("home_continue", "allow-home-continue", commands::home::home_continue),
     (
         "storage_location_list",
         "allow-storage-location-list",
@@ -372,6 +373,7 @@ define_commands!(
         "allow-history-clear",
         commands::history::history_clear
     ),
+    ("history_delete", "allow-history-delete", commands::history::history_delete),
     (
         "search_history_list",
         "allow-search-history-list",
