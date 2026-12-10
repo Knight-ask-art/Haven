@@ -66,6 +66,30 @@ function createFakePage(renderCalls: RenderParams[], renderPromise = Promise.res
   }
 }
 
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  let reject!: (error: Error) => void
+  const promise = new Promise<T>((accept, rejectPromise) => {
+    resolve = accept
+    reject = rejectPromise
+  })
+  return { promise, resolve, reject }
+}
+
+function pdfText(text: string) {
+  return { items: [{ str: text, transform: [1, 0, 0, 1, 0, 0], width: text.length }] }
+}
+
+function twoPageDocument(secondPageText: () => Promise<ReturnType<typeof pdfText>>) {
+  const first = createFakePage([])
+  const second = { ...createFakePage([]), getTextContent: vi.fn(secondPageText) }
+  return {
+    numPages: 2,
+    getPage: vi.fn(async (pageNumber: number) => pageNumber === 2 ? second : first),
+    second,
+  }
+}
+
 function loadOnePageDocument(renderCalls: RenderParams[]) {
   const page = createFakePage(renderCalls)
   pdfDocument.loadPdfDocument.mockResolvedValue({ numPages: 1, getPage: async () => page })
@@ -223,6 +247,129 @@ describe("PdfReader canvas rendering", () => {
     fireEvent.keyDown(reopened, { key: "Enter" })
     await waitFor(() => expect(onLocatorChange).toHaveBeenLastCalledWith(expect.objectContaining({ pageIndex: 1 })))
     expect(view.getByLabelText("PDF 第 2 页")).toBeTruthy()
+  })
+
+  function searchPdf(view: ReturnType<typeof render>, query: string) {
+    if (!view.queryByRole("textbox", { name: "PDF 全文搜索" })) {
+      fireEvent.click(view.getByRole("button", { name: "打开全文搜索" }))
+    }
+    const field = view.getByRole("textbox", { name: "PDF 全文搜索" })
+    fireEvent.change(field, { target: { value: query } })
+    fireEvent.keyDown(field, { key: "Enter" })
+  }
+
+  it("does not put a previous PDF's late text into the new PDF's search or move it", async () => {
+    const oldText = deferred<ReturnType<typeof pdfText>>()
+    const first = twoPageDocument(() => oldText.promise)
+    const second = twoPageDocument(async () => pdfText("current wording"))
+    pdfDocument.loadPdfDocument.mockResolvedValueOnce(first).mockResolvedValueOnce(second)
+    const onCurrentLocator = vi.fn()
+    const view = render(<PdfReader bytes={new ArrayBuffer(8)} mediaItemId="old-pdf" />)
+    await waitFor(() => expect(view.getByLabelText("PDF 第 1 页")).toBeTruthy())
+    searchPdf(view, "former")
+    await waitFor(() => expect(first.second.getTextContent).toHaveBeenCalledTimes(1))
+
+    view.rerender(<PdfReader bytes={new ArrayBuffer(9)} mediaItemId="current-pdf"
+      onLocatorChange={onCurrentLocator} />)
+    await waitFor(() => expect(onCurrentLocator).toHaveBeenCalledTimes(1))
+    await act(async () => { oldText.resolve(pdfText("former wording")); await oldText.promise })
+    expect(view.getByLabelText("PDF 第 1 页")).toBeTruthy()
+    expect(onCurrentLocator).toHaveBeenCalledTimes(1)
+
+    searchPdf(view, "former")
+    await waitFor(() => expect(view.getByText("无匹配")).toBeTruthy())
+    expect(view.getByLabelText("PDF 第 1 页")).toBeTruthy()
+    expect(onCurrentLocator).toHaveBeenCalledTimes(1)
+    expect(second.second.getTextContent).toHaveBeenCalledTimes(1)
+
+    searchPdf(view, "current")
+    await waitFor(() => expect(view.getByText("第 1/1 处 · 第 2 页")).toBeTruthy())
+    await waitFor(() => expect(onCurrentLocator).toHaveBeenLastCalledWith(expect.objectContaining({ pageIndex: 1 })))
+  })
+
+  it("does not start extracting an old PDF page returned after the document changes", async () => {
+    const first = twoPageDocument(async () => pdfText("former wording"))
+    const second = twoPageDocument(async () => pdfText("current wording"))
+    const latePage = deferred<Awaited<ReturnType<typeof first.getPage>>>()
+    pdfDocument.loadPdfDocument.mockResolvedValueOnce(first).mockResolvedValueOnce(second)
+    const onLocator = vi.fn()
+    const onCurrentLocator = vi.fn()
+    const view = render(<PdfReader bytes={new ArrayBuffer(8)} onLocatorChange={onLocator} />)
+    await waitFor(() => expect(onLocator).toHaveBeenCalledTimes(1))
+    first.getPage.mockReturnValueOnce(latePage.promise)
+    searchPdf(view, "former")
+    await waitFor(() => expect(first.getPage).toHaveBeenLastCalledWith(2))
+
+    view.rerender(<PdfReader bytes={new ArrayBuffer(9)} onLocatorChange={onCurrentLocator} />)
+    await waitFor(() => expect(onCurrentLocator).toHaveBeenCalledTimes(1))
+    await act(async () => { latePage.resolve(first.second); await latePage.promise })
+    expect(first.second.getTextContent).not.toHaveBeenCalled()
+    expect(first.second.cleanup).toHaveBeenCalledTimes(1)
+
+    searchPdf(view, "current")
+    await waitFor(() => expect(view.getByText("第 1/1 处 · 第 2 页")).toBeTruthy())
+  })
+
+  it("keeps a new PDF's in-flight search when an older document's extraction rejects", async () => {
+    const oldText = deferred<ReturnType<typeof pdfText>>()
+    const newText = deferred<ReturnType<typeof pdfText>>()
+    const first = twoPageDocument(() => oldText.promise)
+    const second = twoPageDocument(() => newText.promise)
+    pdfDocument.loadPdfDocument.mockResolvedValueOnce(first).mockResolvedValueOnce(second)
+    const onCurrentLocator = vi.fn()
+    const view = render(<PdfReader bytes={new ArrayBuffer(8)} mediaItemId="old-pdf" />)
+    await waitFor(() => expect(view.getByLabelText("PDF 第 1 页")).toBeTruthy())
+    searchPdf(view, "former")
+    await waitFor(() => expect(first.second.getTextContent).toHaveBeenCalledTimes(1))
+
+    view.rerender(<PdfReader bytes={new ArrayBuffer(9)} mediaItemId="current-pdf"
+      onLocatorChange={onCurrentLocator} />)
+    await waitFor(() => expect(onCurrentLocator).toHaveBeenCalledTimes(1))
+    searchPdf(view, "current")
+    await waitFor(() => expect(second.second.getTextContent).toHaveBeenCalledTimes(1))
+
+    await act(async () => { oldText.reject(new Error("old PDF closed")) })
+    expect(view.queryByText("页面文本读取失败，请重新搜索。")).toBeNull()
+    expect(view.getByText("扫描中 1/2")).toBeTruthy()
+    expect(view.getByLabelText("PDF 第 1 页")).toBeTruthy()
+
+    await act(async () => { newText.resolve(pdfText("current wording")); await newText.promise })
+    await waitFor(() => expect(view.getByText("第 1/1 处 · 第 2 页")).toBeTruthy())
+    await waitFor(() => expect(onCurrentLocator).toHaveBeenLastCalledWith(expect.objectContaining({ pageIndex: 1 })))
+  })
+
+  it("reads text again for a newly opened session of the same PDF", async () => {
+    const oldText = deferred<ReturnType<typeof pdfText>>()
+    const newText = deferred<ReturnType<typeof pdfText>>()
+    const initial = twoPageDocument(() => oldText.promise)
+    const intervening = twoPageDocument(async () => pdfText("intervening"))
+    const reopened = twoPageDocument(() => newText.promise)
+    pdfDocument.loadPdfDocument
+      .mockResolvedValueOnce(initial).mockResolvedValueOnce(intervening).mockResolvedValueOnce(reopened)
+    const sameBytes = new ArrayBuffer(8)
+    const onInterveningLocator = vi.fn()
+    const onReopenedLocator = vi.fn()
+    const view = render(<PdfReader bytes={sameBytes} mediaItemId="same-pdf" />)
+    await waitFor(() => expect(view.getByLabelText("PDF 第 1 页")).toBeTruthy())
+    searchPdf(view, "same wording")
+    await waitFor(() => expect(initial.second.getTextContent).toHaveBeenCalledTimes(1))
+
+    view.rerender(<PdfReader bytes={new ArrayBuffer(9)} mediaItemId="intervening-pdf"
+      onLocatorChange={onInterveningLocator} />)
+    await waitFor(() => expect(onInterveningLocator).toHaveBeenCalledTimes(1))
+    view.rerender(<PdfReader bytes={sameBytes} mediaItemId="same-pdf" onLocatorChange={onReopenedLocator} />)
+    await waitFor(() => expect(onReopenedLocator).toHaveBeenCalledTimes(1))
+
+    await act(async () => { oldText.resolve(pdfText("same wording")); await oldText.promise })
+    searchPdf(view, "same wording")
+    await waitFor(() => expect(reopened.second.getTextContent).toHaveBeenCalledTimes(1))
+    expect(view.getByLabelText("PDF 第 1 页")).toBeTruthy()
+    expect(view.getByText("扫描中 1/2")).toBeTruthy()
+    expect(onReopenedLocator).toHaveBeenCalledTimes(1)
+
+    await act(async () => { newText.resolve(pdfText("same wording")); await newText.promise })
+    await waitFor(() => expect(view.getByText("第 1/1 处 · 第 2 页")).toBeTruthy())
+    await waitFor(() => expect(onReopenedLocator).toHaveBeenLastCalledWith(expect.objectContaining({ pageIndex: 1 })))
   })
 
   it("leaves first open incomplete until a page actually renders", async () => {

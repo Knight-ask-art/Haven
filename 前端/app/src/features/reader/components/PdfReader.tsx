@@ -170,6 +170,7 @@ export function PdfReader({ bytes, source, mediaItemId, restoreLocator, onLocato
   const pageScrollRef = useRef<HTMLDivElement>(null)
   const textLayerRef = useRef<HTMLDivElement>(null)
   const renderedTextRef = useRef<{
+    requestId: number
     page: number
     layer: PdfTextLayer
     index: PdfPageTextIndex
@@ -204,6 +205,9 @@ export function PdfReader({ bytes, source, mediaItemId, restoreLocator, onLocato
   }, [onLocatorChange, onLocatorInvalidated])
 
   useLayoutEffect(() => () => {
+    // Revoke the old search as soon as the source changes or the reader closes.
+    searchAbortRef.current?.abort()
+    searchAbortRef.current = null
     requestedViewRef.current = null
     locatorInvalidatedRef.current?.()
   }, [bytes, source, mediaItemId])
@@ -233,9 +237,8 @@ export function PdfReader({ bytes, source, mediaItemId, restoreLocator, onLocato
     setSearchQuery("")
     setSearchState({ status: "idle" })
     setPageDraft("1")
-    pageTextCacheRef.current.clear()
-    searchAbortRef.current?.abort()
-    searchAbortRef.current = null
+    // The new document must never share a cache with an in-flight text request.
+    pageTextCacheRef.current = new Map()
 
     const abortController = new AbortController()
     let active = true
@@ -270,8 +273,6 @@ export function PdfReader({ bytes, source, mediaItemId, restoreLocator, onLocato
       textLayerTaskRef.current = null
       // 文档即将销毁：这是唯一有权按"当前任务"清理共享句柄的地方；页面级清理只碰
       // 本轮自己持有的任务，不会误清下一代任务。
-      searchAbortRef.current?.abort()
-      searchAbortRef.current = null
       const document = loadedDocument
       loadedDocument = null
       documentRef.current = null
@@ -325,7 +326,7 @@ export function PdfReader({ bytes, source, mediaItemId, restoreLocator, onLocato
         // every code unit came from, so no DOM geometry is read back here.
         const items = indexablePdfItems(textContent.items)
         const index = indexPdfPageText(items)
-        renderedTextRef.current = { page: state.page, layer: textLayer, index, items }
+        renderedTextRef.current = { requestId, page: state.page, layer: textLayer, index, items }
         setTextLayerVersion((version) => version + 1)
         return boundPdfPageText(index.text)
       } catch {
@@ -430,7 +431,8 @@ export function PdfReader({ bytes, source, mediaItemId, restoreLocator, onLocato
     setSearchRects([])
     const rendered = renderedTextRef.current
     const stage = stageRef.current
-    if (state.status !== "ready" || searchState.status !== "done" || !rendered || !stage) return
+    if (state.status !== "ready" || searchState.status !== "done"
+      || !rendered || rendered.requestId !== requestRef.current || !stage) return
     const hit = searchState.flat[searchState.activeIndex]
     if (!hit || hit.pageNumber !== state.page || rendered.page !== state.page) return
     const layer = rendered.layer
@@ -518,33 +520,41 @@ export function PdfReader({ bytes, source, mediaItemId, restoreLocator, onLocato
     }
   }
 
-  const getTextForPage = async (pageNumber: number): Promise<string> => {
-    // The rendered page is indexed from the text items its text layer was
-    // built from, so the highlight can map matches straight onto textDivs.
-    const rendered = renderedTextRef.current
-    if (pageNumber === state.page && rendered?.page === pageNumber) {
-      return rendered.index.text
-    }
-    const cached = pageTextCacheRef.current.get(pageNumber)
-    if (cached !== undefined) return cached
-    const page = await state.document.getPage(pageNumber)
-    try {
-      const content = await page.getTextContent()
-      const index = indexPdfPageText(indexablePdfItems(content.items))
-      const text = boundPdfPageText(index.text)
-      pageTextCacheRef.current.set(pageNumber, text)
-      return text
-    } finally {
-      page.cleanup()
-    }
-  }
-
   const runSearch = async () => {
     const query = searchQuery.trim()
-    if (!query) return
+    const document = state.document
+    if (!query || documentRef.current !== document) return
     searchAbortRef.current?.abort()
     const controller = new AbortController()
     searchAbortRef.current = controller
+    const cache = pageTextCacheRef.current
+    const isCurrentSearch = () => !controller.signal.aborted && searchAbortRef.current === controller
+      && documentRef.current === document && pageTextCacheRef.current === cache
+
+    const getTextForPage = async (pageNumber: number): Promise<string> => {
+      if (!isCurrentSearch()) return ""
+      // The rendered page is indexed from its own text layer so highlights can
+      // map matches straight onto textDivs.
+      const rendered = renderedTextRef.current
+      if (pageNumber === state.page && rendered?.page === pageNumber && rendered.requestId === requestRef.current) {
+        return rendered.index.text
+      }
+      const cached = cache.get(pageNumber)
+      if (cached !== undefined) return cached
+      const page = await document.getPage(pageNumber)
+      try {
+        if (!isCurrentSearch()) return ""
+        const content = await page.getTextContent()
+        if (!isCurrentSearch()) return ""
+        const index = indexPdfPageText(indexablePdfItems(content.items))
+        const text = boundPdfPageText(index.text)
+        cache.set(pageNumber, text)
+        return text
+      } finally {
+        page.cleanup()
+      }
+    }
+
     setSearchState({ status: "scanning", scanned: 0 })
     try {
       const hits = await searchPdfPages({
@@ -553,16 +563,16 @@ export function PdfReader({ bytes, source, mediaItemId, restoreLocator, onLocato
         getPageText: getTextForPage,
         signal: controller.signal,
         onProgress: (scanned) => {
-          if (controller.signal.aborted || searchAbortRef.current !== controller) return
+          if (!isCurrentSearch()) return
           setSearchState((current) => current.status === "scanning" ? { ...current, scanned } : current)
         },
       })
-      if (controller.signal.aborted) return
+      if (!isCurrentSearch()) return
       const flat = flattenPdfSearchHits(hits)
       setSearchState({ status: "done", query: normalizePdfQuery(query), hits, flat, totalMatches: flat.length, activeIndex: 0 })
       if (flat[0]) setPage(flat[0].pageNumber)
     } catch {
-      if (!controller.signal.aborted) {
+      if (isCurrentSearch()) {
         setSearchState({ status: "error", message: "页面文本读取失败，请重新搜索。" })
       }
     }
