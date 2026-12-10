@@ -69,6 +69,27 @@ const PAGINATION_OPTIONS: Array<{ id: BookPaginationMode; label: string }> = [
   { id: "double", label: "双页" },
 ]
 
+function readBookViewport(container: HTMLDivElement): BookPaginationViewport {
+  return {
+    scrollLeft: container.scrollLeft, scrollTop: container.scrollTop,
+    scrollWidth: container.scrollWidth, scrollHeight: container.scrollHeight,
+    clientWidth: container.clientWidth, clientHeight: container.clientHeight,
+  }
+}
+
+function hasMeasuredBookAxis(viewport: BookPaginationViewport, mode: BookPaginationMode): boolean {
+  const [page, extent, offset] = mode === "scroll"
+    ? [viewport.clientHeight, viewport.scrollHeight, viewport.scrollTop]
+    : [viewport.clientWidth, viewport.scrollWidth, viewport.scrollLeft]
+  return Number.isFinite(page) && page > 0 && Number.isFinite(extent) && extent >= page && Number.isFinite(offset)
+}
+
+interface BookProgressLayoutTransition {
+  controller: BookProgressController
+  mode: BookPaginationMode
+  progression: number
+}
+
 interface BookmarkType {
   id: string
   progress: number
@@ -387,7 +408,7 @@ function BookReaderExperience({ clientMode }: { clientMode: ActiveBookReaderMode
   const bookmarkOperationRef = useRef(0)
   const readingSettingsAppliedRef = useRef(false)
   const readingSettingsTouchedRef = useRef(false)
-  const previousPaginationModeRef = useRef<BookPaginationMode | null>(null)
+  const previousDemoPaginationModeRef = useRef<BookPaginationMode | null>(null)
   const latestBookProgressionRef = useRef(0)
   // A newly opened Session must restore the server locator before the first
   // layout measurement is allowed to report progress.  Otherwise the initial
@@ -397,10 +418,33 @@ function BookReaderExperience({ clientMode }: { clientMode: ActiveBookReaderMode
   useEffect(() => {
     progressRestoreSettledRef.current = !tauriRuntime
   }, [initialPosition?.key, tauriRuntime])
-  // A mode change rerenders the columns before the new layout effect can read
-  // the old axis. Capture the format-independent progression in the click
-  // handler so the first measurement of the new layout cannot overwrite it.
-  const pendingPaginationProgressionRef = useRef<number | null>(null)
+  // User-visible demo layout does not have a progress controller.
+  const pendingDemoPaginationProgressionRef = useRef<number | null>(null)
+  const bookProgressLayoutRef = useRef<BookProgressLayoutTransition | null>(null)
+
+  const prepareBookProgressLayout = useCallback((mode: BookPaginationMode) => {
+    const controller = progressControllerRef.current
+    const container = readerScrollRef.current
+    if (mode === paginationMode || !controller || !container || !progressRestoreSettledRef.current) return
+    const pending = bookProgressLayoutRef.current
+    const viewport = readBookViewport(container)
+    let progression = latestBookProgressionRef.current
+    if (pending?.controller === controller) {
+      // A second choice may arrive while the intermediate axis is still at
+      // its default offset. Preserve the last real position, not that offset.
+      progression = pending.progression
+    } else if (hasMeasuredBookAxis(viewport, paginationMode)) {
+      const metrics = getBookPaginationMetrics(viewport, paginationMode)
+      if (metrics.maxOffset > 0 && metrics.progression !== progression) {
+        // The reader may have scrolled before its scheduled scroll callback.
+        // Keep that genuine old-axis position even if the user now exits.
+        progression = metrics.progression
+        latestBookProgressionRef.current = progression
+        controller.scroll(progression)
+      }
+    }
+    bookProgressLayoutRef.current = { controller, mode, progression }
+  }, [paginationMode])
 
   const markReadingSettingsTouched = () => {
     readingSettingsTouchedRef.current = true
@@ -422,27 +466,21 @@ function BookReaderExperience({ clientMode }: { clientMode: ActiveBookReaderMode
     // 程序化切换，新轴上的首个测量值（0）会覆盖当前阅读位置，所以像用户手动
     // 切换那样先捕获已恢复的 progression。尚未恢复完成时保持 null，把定位交给
     // 恢复流程，避免把初始 0 当成已恢复的位置。
-    pendingPaginationProgressionRef.current = progressRestoreSettledRef.current && presentation.pagination !== paginationMode
+    if (tauriRuntime) prepareBookProgressLayout(presentation.pagination)
+    else pendingDemoPaginationProgressionRef.current = presentation.pagination !== paginationMode
       ? latestBookProgressionRef.current
       : null
     setPaginationMode(presentation.pagination)
-  }, [readingSettings, readingSettingsScopeKey, readingSettingsStatus, paginationMode])
+  }, [readingSettings, readingSettingsScopeKey, readingSettingsStatus, paginationMode, prepareBookProgressLayout, tauriRuntime])
 
   const changePaginationMode = (next: BookPaginationMode) => {
     if (next === paginationMode) return
     const scrollContainer = readerScrollRef.current
-    if (scrollContainer) {
-      const viewport: BookPaginationViewport = {
-        scrollLeft: scrollContainer.scrollLeft,
-        scrollTop: scrollContainer.scrollTop,
-        scrollWidth: scrollContainer.scrollWidth,
-        scrollHeight: scrollContainer.scrollHeight,
-        clientWidth: scrollContainer.clientWidth,
-        clientHeight: scrollContainer.clientHeight,
-      }
-      const progression = getBookPaginationMetrics(viewport, paginationMode).progression
+    if (tauriRuntime) prepareBookProgressLayout(next)
+    else if (scrollContainer) {
+      const progression = getBookPaginationMetrics(readBookViewport(scrollContainer), paginationMode).progression
       latestBookProgressionRef.current = progression
-      pendingPaginationProgressionRef.current = progression
+      pendingDemoPaginationProgressionRef.current = progression
     }
     setPaginationMode(next)
   }
@@ -557,8 +595,9 @@ function BookReaderExperience({ clientMode }: { clientMode: ActiveBookReaderMode
     restoredProgressRef.current = null
     latestBookProgressionRef.current = 0
     progressRestoreSettledRef.current = !tauriRuntime
-    previousPaginationModeRef.current = null
-    pendingPaginationProgressionRef.current = null
+    previousDemoPaginationModeRef.current = null
+    pendingDemoPaginationProgressionRef.current = null
+    bookProgressLayoutRef.current = null
     setSessionMarkers([])
     setIsBookmarkPending(false)
     setMarkersLoaded(false)
@@ -826,7 +865,7 @@ function BookReaderExperience({ clientMode }: { clientMode: ActiveBookReaderMode
       // 本 effect，此时 Session 的初始快照已经过期：继续写回会把刚保存的
       // 当前位置（例如 60%）退回成打开时的旧值（例如 20%）。
       // 模式/布局切换的位置延续由 changePaginationMode 的
-      // pendingPaginationProgressionRef 与滚动测量的 latestBookProgressionRef 负责。
+      // 当前布局过渡与滚动测量的 latestBookProgressionRef 负责。
       if (progressRestoreSettledRef.current) return
 
       restoreBookProgress(scrollContainer, state.session, restoredProgressRef, paginationMode, initialPosition)
@@ -854,17 +893,38 @@ function BookReaderExperience({ clientMode }: { clientMode: ActiveBookReaderMode
     const scrollContainer = readerScrollRef.current
     if (!scrollContainer) return
 
-    const updateReadingState = () => {
-      const viewport: BookPaginationViewport = {
-        scrollLeft: scrollContainer.scrollLeft,
-        scrollTop: scrollContainer.scrollTop,
-        scrollWidth: scrollContainer.scrollWidth,
-        scrollHeight: scrollContainer.scrollHeight,
-        clientWidth: scrollContainer.clientWidth,
-        clientHeight: scrollContainer.clientHeight,
+    const controller = progressControllerRef.current
+    let active = true
+    let remappedOffset: number | undefined
+    const isCurrentLayout = () => active && readerScrollRef.current === scrollContainer
+      && (!tauriRuntime || progressControllerRef.current === controller)
+    const currentTransition = () => {
+      const transition = bookProgressLayoutRef.current
+      return transition && transition.controller === controller ? transition : null
+    }
+
+    const updateReadingState = (canRemap: boolean) => {
+      if (!isCurrentLayout()) return
+      let viewport = readBookViewport(scrollContainer)
+      const transition = currentTransition()
+      if (canRemap && transition?.mode === paginationMode && hasMeasuredBookAxis(viewport, paginationMode)) {
+        const layout = getBookPaginationMetrics(viewport, paginationMode)
+        // A nonzero position cannot be remapped to columns that still report
+        // only the viewport extent. Recheck on this layout's ResizeObserver.
+        if (layout.maxOffset > 0 || transition.progression === 0) {
+          const target = bookOffsetForProgression(viewport, transition.progression, paginationMode)
+          setBookPaginationOffsetInstant(scrollContainer, target, paginationMode)
+          viewport = readBookViewport(scrollContainer)
+          const offset = paginationMode === "scroll" ? viewport.scrollTop : viewport.scrollLeft
+          if (hasMeasuredBookAxis(viewport, paginationMode) && Math.abs(offset - target) <= 2) {
+            bookProgressLayoutRef.current = null
+            remappedOffset = offset
+          }
+        }
       }
       const metrics = getBookPaginationMetrics(viewport, paginationMode)
-      if (!tauriRuntime || progressRestoreSettledRef.current) {
+      const progressIsMeasured = !tauriRuntime || (progressRestoreSettledRef.current && !currentTransition())
+      if (progressIsMeasured) {
         latestBookProgressionRef.current = metrics.progression
         setReadingProgress(Math.round(metrics.progression * 100))
       }
@@ -875,8 +935,15 @@ function BookReaderExperience({ clientMode }: { clientMode: ActiveBookReaderMode
       }
 
       // Tauri 环境向进度控制器报告 progression（0..1）。
-      if (tauriRuntime && progressRestoreSettledRef.current && metrics.maxOffset > 0) {
-        progressControllerRef.current?.scroll(metrics.progression)
+      if (tauriRuntime && progressIsMeasured && metrics.maxOffset > 0) {
+        const offset = paginationMode === "scroll" ? viewport.scrollTop : viewport.scrollLeft
+        // A reposition (and the scroll event it can emit) represents the same
+        // reading position, not a second update rounded to the new columns.
+        // Preserve an in-flight flush, but admit genuinely subsequent movement.
+        if (remappedOffset === undefined || offset !== remappedOffset) {
+          remappedOffset = undefined
+          controller?.scroll(metrics.progression)
+        }
       }
 
       const bounds = scrollContainer.getBoundingClientRect()
@@ -892,32 +959,39 @@ function BookReaderExperience({ clientMode }: { clientMode: ActiveBookReaderMode
 
     let frame: number | null = null
     const onScroll = () => {
+      if (!isCurrentLayout()) return
       if (frame !== null) cancelAnimationFrame(frame)
       frame = requestAnimationFrame(() => {
         frame = null
-        updateReadingState()
+        updateReadingState(true)
       })
     }
     scrollContainer.addEventListener("scroll", onScroll, { passive: true })
-    const resizeObserver = new ResizeObserver(updateReadingState)
+    const resizeObserver = new ResizeObserver(() => {
+      if (currentTransition()) onScroll()
+      else updateReadingState(false)
+    })
     resizeObserver.observe(scrollContainer)
     resizeObserver.observe(articleRef.current || scrollContainer)
-    updateReadingState()
+    updateReadingState(false)
+    if (currentTransition()) onScroll()
 
     return () => {
+      active = false
       scrollContainer.removeEventListener("scroll", onScroll)
       resizeObserver.disconnect()
       if (frame !== null) cancelAnimationFrame(frame)
     }
-  }, [chapters, columnWidth, contentReady, fontFamily, fontSize, lineHeight, paginationMode, tauriRuntime, theme])
+  }, [chapters, columnWidth, contentReady, fontFamily, fontSize, lineHeight, paginationMode, registerReleaseBarrier,
+    retry, sessionContentUri, state, tauriRuntime, theme])
 
-  // 切换 scroll / pagination / double 时保留当前的格式无关 progression。
-  // 首次挂载不执行映射，避免覆盖后端恢复的位置。
+  // The demo retains its existing layout remapping without persistence.
   useEffect(() => {
-    const previous = previousPaginationModeRef.current
-    previousPaginationModeRef.current = paginationMode
-    const pendingProgression = pendingPaginationProgressionRef.current
-    pendingPaginationProgressionRef.current = null
+    if (tauriRuntime) return
+    const previous = previousDemoPaginationModeRef.current
+    previousDemoPaginationModeRef.current = paginationMode
+    const pendingProgression = pendingDemoPaginationProgressionRef.current
+    pendingDemoPaginationProgressionRef.current = null
     if (previous === null || previous === paginationMode) return
     const scrollContainer = readerScrollRef.current
     if (!scrollContainer) return
@@ -940,7 +1014,7 @@ function BookReaderExperience({ clientMode }: { clientMode: ActiveBookReaderMode
       setReadingProgress(Math.round(targetProgression * 100))
     })
     return () => cancelAnimationFrame(frame)
-  }, [paginationMode])
+  }, [paginationMode, tauriRuntime])
 
   const scrollToChapter = (id: string) => {
     const section = articleRef.current?.querySelector<HTMLElement>(`#${CSS.escape(id)}`)
