@@ -52,7 +52,7 @@ use haven_application::services::mcp_client_config::{
 };
 use haven_common::{AppError, ErrorKind};
 use serde_json::{Map as JsonMap, Value as JsonValue};
-use toml_edit::{Array, Document, Item};
+use toml_edit::{Array, DocumentMut, Item};
 
 /// 单份客户端配置的大小上限。
 ///
@@ -302,7 +302,7 @@ fn read_entry(target: McpClientTargetDto, text: &str) -> Result<Option<EntryProj
 }
 
 fn read_toml_entry(text: &str) -> Result<Option<EntryProjection>, String> {
-    let document: Document = text
+    let document: DocumentMut = text
         .parse()
         .map_err(|_| "客户端配置不是合法的 TOML，栖阅不会覆盖它。".to_owned())?;
     let Some(servers) = document.get("mcp_servers") else {
@@ -424,7 +424,7 @@ fn parse_json(text: &str) -> Result<JsonValue, String> {
 // ---------- 写 ----------
 
 fn apply_toml_entry(text: &str, spec: &McpServerLaunchSpecDto) -> Result<String, AppError> {
-    let mut document: Document = text
+    let mut document: DocumentMut = text
         .parse()
         .map_err(|_| malformed("客户端配置不是合法的 TOML，栖阅不会覆盖它。"))?;
 

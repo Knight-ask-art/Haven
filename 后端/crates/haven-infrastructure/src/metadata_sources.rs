@@ -1418,7 +1418,7 @@ fn atom_link_attribute(event: &BytesStart<'_>, key: &str) -> Option<String> {
     event
         .attributes()
         .flatten()
-        .find(|attribute| attribute.key.as_ref() == key.as_bytes())
+        .find(|attribute| attribute.key.as_ref() == key)
         .and_then(|attribute| {
             attribute
                 .normalized_value(quick_xml::XmlVersion::Implicit1_0)
@@ -1427,12 +1427,8 @@ fn atom_link_attribute(event: &BytesStart<'_>, key: &str) -> Option<String> {
         })
 }
 
-fn local_name(raw: &[u8]) -> String {
-    String::from_utf8_lossy(raw)
-        .rsplit(':')
-        .next()
-        .unwrap_or("")
-        .to_owned()
+fn local_name(raw: &str) -> String {
+    raw.rsplit(':').next().unwrap_or("").to_owned()
 }
 
 /// MangaDex 条目 → 卡片草稿。

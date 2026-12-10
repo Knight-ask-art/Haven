@@ -30,9 +30,8 @@ sha2 = "0.11.0"
 # 大文件全量哈希走 spawn_blocking（审查 P1-1）；与 haven-application 同版本。
 # 结构化编辑用户客户端配置里的 `[mcp_servers.haven]`（`~/.codex/config.toml`）。
 #
-# 版本刻意定在 0.20.2：它**已经**在 workspace 的 Cargo.lock 里（由其它依赖间接引入），
-# 因此提升为直接依赖只是在本 crate 的依赖列表里加一条边，不会新增任何包——`--offline`
-# 与 `--locked` 的构建流程都不需要联网或重新解析版本。
+# 使用可保留排版与注释的 DocumentMut。依赖版本与工作区锁文件保持一致，
+# 配置编辑不可退化为重写整份文件。
 toml_edit = "0.25.21"
 tokio = { version = "1.53.1", features = ["rt", "fs", "io-util", "sync", "net", "time", "macros"] }
 uuid = { version = "1.24.0", features = ["v4"] }
@@ -52,7 +51,7 @@ zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2
 keyring-core = "1.0.0"
 # `Win32_Security` / `Win32_Security_Authorization` 是**纯模块开关**（`windows` crate 里
 # 每个 feature 只是 `["Win32"]` 的一层，不牵扯任何可选依赖），因此这两条不会给
-# Cargo.lock 增加包、也不需要重新解析版本：0.62.2 本来就是这个 crate 的直接依赖。
+# Cargo.lock 增加包、也不需要重新解析版本：0.101.0 是这个 crate 的直接依赖。
 # 用途：替换用户客户端配置时**保留原文件的 DACL**（见 src/mcp_client_config.rs）。
 windows = { version = "=0.101.0", features = [
     "Win32_Foundation",

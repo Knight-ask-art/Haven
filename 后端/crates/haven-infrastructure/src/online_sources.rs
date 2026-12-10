@@ -1852,7 +1852,7 @@ fn parse_europe_pmc(xml: &str) -> EuropeDocument {
             }
             Ok(Event::CData(text)) => {
                 if capture.is_some() {
-                    buffer.push_str(&String::from_utf8_lossy(text.as_ref()));
+                    buffer.push_str(text.as_ref());
                     buffer.push(' ');
                     text_padding = true;
                 }
@@ -1942,12 +1942,8 @@ fn parse_arxiv_metadata(xml: &str) -> Option<(String, String, Option<i32>)> {
     }
 }
 
-fn local_name(raw: &[u8]) -> String {
-    String::from_utf8_lossy(raw)
-        .rsplit(':')
-        .next()
-        .unwrap_or("")
-        .to_owned()
+fn local_name(raw: &str) -> String {
+    raw.rsplit(':').next().unwrap_or("").to_owned()
 }
 
 fn clean_text(value: &str) -> String {
