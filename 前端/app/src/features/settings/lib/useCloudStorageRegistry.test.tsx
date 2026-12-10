@@ -98,6 +98,23 @@ describe("useCloudStorageRegistry 的只读投影时序", () => {
     expect(result.current.loading).toBe(false)
   })
 
+  it("one unavailable binding keeps accounts and healthy folders available, retry removes partial status", async () => {
+    gateway.list.mockResolvedValue(LIST_BOTH)
+    gateway.folderBinding.mockImplementation(async (id: string) => {
+      if (id === LOCATION_A.locationId) throw new Error("binding read failed")
+      return BINDING_B
+    })
+    const { result } = renderHook(() => useCloudStorageRegistry([LOCATION_A, LOCATION_B]))
+    await waitFor(() => expect(result.current.loading).toBe(false))
+    expect(result.current.snapshot).toEqual(LIST_BOTH)
+    expect(result.current.folders).toEqual([BINDING_B])
+    expect(result.current.failedBindingCount).toBe(1)
+    gateway.folderBinding.mockImplementation(async (id: string) => id === LOCATION_A.locationId ? BINDING_A : BINDING_B)
+    await act(async () => { await result.current.reload() })
+    expect(result.current.folders).toEqual([BINDING_A, BINDING_B])
+    expect(result.current.failedBindingCount).toBe(0)
+  })
+
   it("断开账户带上读到的代际；CAS 失败如实报错，且不得走成功路径重读", async () => {
     gateway.list.mockResolvedValue(LIST_A_ONLY)
     gateway.folderBinding.mockResolvedValue(BINDING_A)

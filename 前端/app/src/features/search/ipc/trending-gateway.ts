@@ -7,6 +7,7 @@ const BROWSER_MOCK_TRENDING: TrendingBoardsDto = {
   boards: [
     {
       boardId: "anime",
+      category: "video",
       title: "动漫热门",
       subtitle: "TOP 10",
       items: [
@@ -21,6 +22,7 @@ const BROWSER_MOCK_TRENDING: TrendingBoardsDto = {
     },
     {
       boardId: "cn_drama",
+      category: "video",
       title: "国产剧热门",
       subtitle: "TOP 10",
       items: [
@@ -35,6 +37,7 @@ const BROWSER_MOCK_TRENDING: TrendingBoardsDto = {
     },
     {
       boardId: "variety",
+      category: "video",
       title: "综艺热门",
       subtitle: "TOP 10",
       items: [
@@ -49,6 +52,7 @@ const BROWSER_MOCK_TRENDING: TrendingBoardsDto = {
     },
     {
       boardId: "us_drama",
+      category: "video",
       title: "英美剧热门",
       subtitle: "TOP 10",
       items: [
@@ -120,6 +124,7 @@ function isTrendingBoards(value: unknown): value is TrendingBoardsDto {
     if (typeof board !== "object" || board === null) return false
     const record = board as Record<string, unknown>
     return typeof record.boardId === "string" && typeof record.title === "string"
+      && (record.category === "video" || record.category === "book" || record.category === "comic" || record.category === "periodical")
       && typeof record.subtitle === "string" && Array.isArray(record.items)
       && record.items.every(isTrendingItem)
   })

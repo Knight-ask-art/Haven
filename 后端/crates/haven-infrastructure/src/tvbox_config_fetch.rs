@@ -51,6 +51,9 @@ use crate::tvbox_config::{
     MAX_CONFIG_BYTES, TvboxConfigSummary, TvboxImplementationKind, TvboxSiteKind, parse_config,
 };
 
+#[cfg(test)]
+mod runtime_tests;
+
 /// 重定向跟随上限（与仓库其它固定来源一致）。
 const MAX_REDIRECTS: usize = 3;
 /// 单次请求的整体超时。
@@ -288,7 +291,10 @@ pub struct HttpTvboxConfigImport;
 impl TvboxConfigImportPort for HttpTvboxConfigImport {
     async fn fetch_config(&self, url: &str) -> Result<TvboxConfigFetch, AppError> {
         let (body, summary) = fetch_config_bytes(url).await?;
-        Ok(TvboxConfigFetch::new(body, preview_facts(&summary)))
+        let config = parse_config(&body)?;
+        let sites =
+            crate::tvbox_sites::identify_sites(&config, &crate::cms10::Cms10Client::new()?).await?;
+        Ok(TvboxConfigFetch::new(body, preview_facts(&summary)).with_identified_sites(sites))
     }
 }
 

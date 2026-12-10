@@ -40,6 +40,7 @@ walkdir = "2.5.0"
 axum = { version = "0.8", features = ["json"] }
 mdns-sd = "0.21"
 quick-xml = { version = "0.41", features = ["serialize"] }
+scraper = "0.24"
 rfd = "0.17"
 if-addrs = "0.15"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
@@ -49,6 +50,7 @@ zeroize = "1.9.0"
 zip = { version = "8.6.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [target."cfg(windows)".dependencies]
+windows-sys = { version = "=0.59.0", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 keyring-core = "1.0.0"
 # `Win32_Security` / `Win32_Security_Authorization` 是**纯模块开关**（`windows` crate 里
 # 每个 feature 只是 `["Win32"]` 的一层，不牵扯任何可选依赖），因此这两条不会给

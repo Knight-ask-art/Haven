@@ -46,9 +46,20 @@ use crate::wire::{
 
 mod credentials;
 mod health;
+mod html_rule;
 mod lease;
 mod mutations;
 mod opds_credential;
+pub mod validation;
+mod video;
+pub use html_rule::HtmlRuleSnapshot;
+mod tvbox;
+pub use tvbox::TvboxPublication;
+pub use video::{
+    LocalM3u, M3uChannel, MAX_CUSTOM_SOURCES, MAX_M3U_BYTES, MAX_M3U_CHANNELS,
+    MAX_SOURCES_PAYLOAD_BYTES, RuntimeConfigurationSnapshot, RuntimeSourceConfiguration, parse_m3u,
+    parse_m3u_with_base,
+};
 
 pub use credentials::{
     MAX_CREDENTIAL_CLEANUP, MAX_STAGED_CREDENTIALS, SOURCE_CREDENTIAL_CLEANUP_BATCH,
@@ -94,6 +105,10 @@ pub const CUSTOM_KAVITA_SOURCE_PREFIX: &str = "custom_kavita_";
 /// TVBox 来源只能登记，不能启用（见 `set_custom_source_enabled`），因此不存在
 /// 「启用后被错误路由到 OPDS 参与者」的路径。
 pub const CUSTOM_TVBOX_SOURCE_PREFIX: &str = "custom_tvbox_";
+pub const CUSTOM_CMS10_SOURCE_PREFIX: &str = "custom_cms10_";
+pub const CUSTOM_M3U_SOURCE_PREFIX: &str = "custom_m3u_";
+pub const CUSTOM_RULE_BOOK_SOURCE_PREFIX: &str = "custom_rulebook_";
+pub const CUSTOM_RULE_COMIC_SOURCE_PREFIX: &str = "custom_rulecomic_";
 /// 自定义源凭据 provider 段的**种类部分**（`haven:<provider>:<profile>` 的第二段）。
 ///
 /// 新写入的槽位把种类与来源身份拼在一起（`opds_<sha256(sourceId) 前 24 字节>`）；这个
@@ -108,6 +123,10 @@ pub const KAVITA_CREDENTIAL_PROVIDER: &str = "kavita";
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum CustomSourceKind {
+    RuleBook,
+    RuleComic,
+    Cms10,
+    M3u,
     /// 自定义 OPDS 书库（图书；搜索 + 受控 EPUB 正文）。
     #[default]
     Opds,
@@ -128,6 +147,13 @@ pub enum CustomSourceKind {
 #[derive(Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SourcesPayload {
+    #[serde(default)]
+    html_rules: std::collections::BTreeMap<String, crate::services::html_rule::CompiledHtmlSource>,
+    #[serde(default)]
+    tvbox_groups: std::collections::BTreeMap<
+        String,
+        crate::services::tvbox_config_import::compiled::CompiledTvboxGroup,
+    >,
     enabled_sources: Vec<String>,
     /// sourceId → 用户配置端点（V2-B 增量；旧数据缺字段时按空表处理）。
     #[serde(default)]
@@ -135,14 +161,13 @@ struct SourcesPayload {
     /// 用户自定义来源（V2-H 收尾批次；旧数据缺字段时按空表处理）。
     #[serde(default)]
     custom_sources: Vec<CustomSourceRecord>,
-    /// sourceId → 配置版本 token（健康事实的新鲜度依据）。
-    ///
-    /// 任何会改变该来源出站行为的配置变更（端点写入/清除、凭据写入/清除、来源新增）
-    /// 都会生成新 token。搜索观测携带分发时读到的 token，写入健康时必须在同一事务里
-    /// 重新比对：端点 A→B、A→B→A、删除重建都会让旧观测失效，而**其它**来源的 token
-    /// 不受影响（编辑一个来源不会丢掉别人的健康历史）。
+    /// 来源状态版本：端点、凭据及启停变化都撤销旧候选、导入和阅读会话。
     #[serde(default)]
     source_revisions: std::collections::BTreeMap<String, String>,
+    /// 仅启停时保留原端点的健康版本。缺条目沿用 source_revisions（兼容旧设置），
+    /// 显式 null 表示首次启停前没有版本。实际改址、改凭据或删除时清除此覆盖。
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    health_revision_overrides: std::collections::BTreeMap<String, Option<String>>,
     /// 已落库、尚未被采纳的凭据版本槽（外部写入**之前**登记）。
     ///
     /// 它是「一次被中断的凭据写入仍然有清理所有者」的全部依据：进程在外部写入与采纳
@@ -161,6 +186,15 @@ struct SourcesPayload {
     /// 「库里已经没有身份指向的原始配置」这一事实。
     #[serde(default)]
     cache_cleanup: Vec<String>,
+}
+
+impl SourcesPayload {
+    fn health_revision(&self, source_id: &str) -> Option<&str> {
+        match self.health_revision_overrides.get(source_id) {
+            Some(revision) => revision.as_deref(),
+            None => self.source_revisions.get(source_id).map(String::as_str),
+        }
+    }
 }
 
 impl std::fmt::Debug for SourcesPayload {
@@ -182,6 +216,8 @@ impl std::fmt::Debug for SourcesPayload {
 #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CustomSourceRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_m3u: Option<LocalM3u>,
     pub source_id: String,
     pub display_name: String,
     pub endpoint: String,
@@ -248,6 +284,17 @@ struct BuiltinSource {
 
 static BUILTIN_CATALOG: OnceLock<Result<Vec<SourceDescriptorDto>, String>> = OnceLock::new();
 
+/// Exact registered provenance, shared by card projections and SQLite filters.
+pub fn builtin_book_source_ids() -> Result<Vec<String>, AppError> {
+    let mut providers: Vec<String> = builtin_catalog()?
+        .into_iter()
+        .filter(|source| source.categories == vec![SourceCategoryDto::Book])
+        .map(|source| source.source_id)
+        .collect();
+    providers.push(crate::services::source_import::HTML_BOOK_SOURCE_KEY.into());
+    Ok(providers)
+}
+
 /// 从受信任 JSON 清单生成来源描述。解析/校验失败时 fail closed，
 /// 不回退到第二份硬编码目录，避免出现两套来源事实源。
 fn builtin_catalog() -> Result<Vec<SourceDescriptorDto>, AppError> {
@@ -260,6 +307,7 @@ fn builtin_catalog() -> Result<Vec<SourceDescriptorDto>, AppError> {
                 .sources
                 .into_iter()
                 .map(|source| SourceDescriptorDto {
+                    configuration: None,
                     source_id: source.source_id,
                     display_name: source.display_name,
                     kinds: source.kinds,
@@ -381,6 +429,8 @@ pub struct EnabledSourcesSnapshot {
     pub sources: Vec<SourceDescriptorDto>,
     /// sourceId → 配置版本 token（没有条目 = 该来源从未发生过影响出站的配置变更）。
     pub revisions: std::collections::BTreeMap<String, String>,
+    /// 端点与凭据的版本，不因启停而变化。和状态版本来自同一次读取。
+    pub health_revisions: std::collections::BTreeMap<String, String>,
 }
 
 /// 一次出站请求使用的**只读**已登记来源上下文快照。
@@ -403,12 +453,16 @@ pub struct EnabledSourcesSnapshot {
 #[derive(Clone, PartialEq, Eq)]
 pub struct RegisteredSourceRequestSnapshot {
     kind: CustomSourceKind,
+    enabled: bool,
     endpoint_origin: Option<String>,
     revision: Option<String>,
     credential_configured: bool,
 }
 
 impl RegisteredSourceRequestSnapshot {
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
     /// 注册表里记录的种类（唯一权威，不由 `sourceId` 拼写推断）。
     pub fn kind(&self) -> CustomSourceKind {
         self.kind
@@ -436,6 +490,7 @@ impl RegisteredSourceRequestSnapshot {
     /// 绝不把新解析出来的 secret 发往旧上下文选定的端点。
     pub fn is_current_with(&self, other: &Self) -> bool {
         self.kind == other.kind
+            && self.enabled == other.enabled
             && self.endpoint_origin == other.endpoint_origin
             && self.revision == other.revision
             && self.credential_configured == other.credential_configured
@@ -461,18 +516,77 @@ pub fn default_opds_endpoints() -> Vec<(&'static str, &'static str)> {
     vec![("opds_gutenberg", "https://m.gutenberg.org/ebooks.opds/")]
 }
 
-/// 出厂默认启用的固定来源：需要用户先配置端点才能工作的 CMS10 不在其列。
+/// 新安装使用的公开影视采集接口。只在首次初始化时写入，已有端点、启用选择
+/// 和显式清空的配置都由持久化记录决定。
+pub const DEFAULT_CMS10_ENDPOINT: &str = "https://360zy.com/api.php/provide/vod/";
+pub const FIXED_360_ID: &str = "cms10_360";
+pub const IKUN_SOURCE_ID: &str = "cms10_ikun";
+pub const IKUN_ENDPOINT: &str = "https://ikunzyapi.com/api.php/provide/vod/";
+pub const BUILTIN_VIDEO_ENDPOINTS: [(&str, &str); 9] = [
+    (FIXED_360_ID, DEFAULT_CMS10_ENDPOINT),
+    (IKUN_SOURCE_ID, IKUN_ENDPOINT),
+    (
+        "cms10_modu",
+        "https://caiji.moduapi.cc/api.php/provide/vod/",
+    ),
+    ("cms10_uku", "https://api.ukuapi.com/api.php/provide/vod/"),
+    (
+        "cms10_xinlang",
+        "https://api.xinlangapi.com/xinlangapi.php/provide/vod/",
+    ),
+    ("cms10_haohua", "https://hhzyapi.com/api.php/provide/vod/"),
+    (
+        "cms10_hongniu",
+        "https://www.hongniuzy2.com/api.php/provide/vod/",
+    ),
+    (
+        "cms10_jinying",
+        "https://jyzyapi.com/provide/vod/from/jinyingm3u8/",
+    ),
+    (
+        "cms10_guangsu",
+        "https://api.guangsuapi.com/api.php/provide/vod/from/gsm3u8/",
+    ),
+];
+
+// Only graduate entries with release-matched, native Windows playback evidence.
+// Empty on purpose: search/manifest/segment responses are not decoder evidence.
+pub const VERIFIED_FACTORY_VIDEO_SOURCE_IDS: [&str; 0] = [];
+pub const SUGGESTED_VIDEO_SOURCE_IDS: [&str; 7] = [
+    FIXED_360_ID,
+    IKUN_SOURCE_ID,
+    "cms10_modu",
+    "cms10_haohua",
+    "cms10_hongniu",
+    "cms10_jinying",
+    "cms10_guangsu",
+];
+
+pub fn builtin_video_endpoint(source_id: &str) -> Option<&'static str> {
+    BUILTIN_VIDEO_ENDPOINTS
+        .iter()
+        .find(|(id, _)| *id == source_id)
+        .map(|(_, url)| *url)
+}
+
+pub fn is_cms10_source(source_id: &str) -> bool {
+    source_id == "cms10" || builtin_video_endpoint(source_id).is_some()
+}
+
+/// 出厂启用可直接获取正文或播放资源的来源，资料检索来源保持按需启用。
 fn factory_enabled_sources() -> impl Iterator<Item = &'static str> {
     default_opds_endpoints()
         .into_iter()
         .map(|(source_id, _)| source_id)
-        .chain(["mangadex", "arxiv", "europepmc", "wikisource"])
+        .chain(VERIFIED_FACTORY_VIDEO_SOURCE_IDS)
+        .chain(["arxiv", "europepmc", "wikisource", "guwendao", "archive"])
+        .chain(crate::services::source_import::PUBLIC_COMIC_SOURCE_KEYS)
 }
 
 /// 出厂端点播种（幂等）：只为仍然需要出厂端点的内置 OPDS 目录补上地址。
 ///
-/// CMS10 必须由用户明确填写端点，避免仓库默认指向具体的第三方采集站。出厂端点同样是
-/// 该来源的出站绑定：写入即产生新版本，旧观测随之作废。返回是否有实际变化。
+/// 已有设置只补齐历史内置 OPDS 地址。影视预设仅在首次初始化时写入，避免清空端点后
+/// 又被下一次读取重新填回。出厂端点也参与来源配置版本，返回是否有实际变化。
 fn seed_factory_endpoints(payload: &mut SourcesPayload) -> bool {
     let mut seeded = false;
     for (source_id, factory) in default_opds_endpoints() {
@@ -581,8 +695,20 @@ impl SourceRegistryService {
         let (mut sources, payload) = self.descriptors().await?;
         sources.retain(|source| source.enabled);
         self.project_health(&mut sources, &payload).await?;
+        let mut health_revisions = payload.source_revisions.clone();
+        for (id, revision) in payload.health_revision_overrides {
+            match revision {
+                Some(revision) => {
+                    health_revisions.insert(id, revision);
+                }
+                None => {
+                    health_revisions.remove(&id);
+                }
+            }
+        }
         Ok(EnabledSourcesSnapshot {
             sources,
+            health_revisions,
             revisions: payload.source_revisions,
         })
     }
@@ -597,20 +723,40 @@ impl SourceRegistryService {
             .into_iter()
             .map(|mut source| {
                 source.enabled = enabled.contains(&source.source_id);
-                source.endpoint_configured = payload.endpoints.contains_key(&source.source_id);
+                source.endpoint_configured = builtin_video_endpoint(&source.source_id).is_some()
+                    || payload.endpoints.contains_key(&source.source_id);
                 source
             })
-            .chain(payload.custom_sources.iter().map(custom_descriptor))
+            .chain(payload.custom_sources.iter().map(|record| {
+                let mut descriptor = custom_descriptor(record);
+                if let Some(configuration) = &mut descriptor.configuration {
+                    configuration.revision = payload.source_revisions.get(&record.source_id).cloned();
+                    if payload.html_rules.contains_key(&record.source_id) {
+                        configuration.input_kind = "ruleFile".into();
+                        configuration.config_ready = true;
+                    }
+                    if tvbox::managed_parent(&payload, &record.source_id).is_some() {
+                        configuration.input_kind = "tvboxSite".into();
+                        configuration.config_ready = tvbox::effective_endpoint(&payload, &record.source_id).is_some();
+                        descriptor.notes = "由 TVBox 配置管理的 CMS10 子来源；可独立启停，地址与名称通过父配置刷新。".into();
+                    }
+                }
+                descriptor
+            }))
             .collect();
         Ok((sources, payload))
     }
 
     /// 读取某来源已配置端点（仅后端内存使用；禁止出 IPC）。
     pub async fn endpoint(&self, source_id: &str) -> Result<Option<String>, AppError> {
-        if let Some(url) = self.endpoints_map().await?.get(source_id).cloned() {
+        if let Some(endpoint) = builtin_video_endpoint(source_id) {
+            return Ok(Some(endpoint.to_owned()));
+        }
+        let payload = self.payload().await?;
+        if let Some(url) = payload.endpoints.get(source_id).cloned() {
             return Ok(Some(url));
         }
-        Ok(self.custom_source(source_id).await?.map(|c| c.endpoint))
+        Ok(tvbox::effective_endpoint(&payload, source_id).map(str::to_owned))
     }
 
     /// Read enablement without health projection or configuration writes.
@@ -624,13 +770,14 @@ impl SourceRegistryService {
         if !enabled_from_payload(&payload).contains(source_id) {
             return Ok(None);
         }
-        Ok(payload.endpoints.get(source_id).cloned().or_else(|| {
-            payload
-                .custom_sources
-                .iter()
-                .find(|source| source.source_id == source_id)
-                .map(|source| source.endpoint.clone())
-        }))
+        if let Some(endpoint) = builtin_video_endpoint(source_id) {
+            return Ok(Some(endpoint.to_owned()));
+        }
+        Ok(payload
+            .endpoints
+            .get(source_id)
+            .cloned()
+            .or_else(|| tvbox::effective_endpoint(&payload, source_id).map(str::to_owned)))
     }
 
     /// 由 `sourceId` 前缀恢复的**自定义**来源种类（非 `custom_` 家族返回 `None`）。
@@ -668,7 +815,8 @@ impl SourceRegistryService {
             .is_some_and(|reference| ref_belongs_to_source(record.kind, source_id, reference));
         Ok(Some(RegisteredSourceRequestSnapshot {
             kind: record.kind,
-            endpoint_origin: origin_of(&record.endpoint),
+            enabled: record.enabled,
+            endpoint_origin: tvbox::effective_endpoint(&payload, source_id).and_then(origin_of),
             revision: payload.source_revisions.get(source_id).cloned(),
             credential_configured,
         }))
@@ -681,6 +829,14 @@ impl SourceRegistryService {
     /// 来源保存时按任意非零端口接受，出站也读同一个策略；固定来源保持原策略。保存与
     /// 消费共用同一个判定，因此不存在「能存下来却永远连不上」的端口。
     pub async fn set_endpoint(&self, source_id: &str, endpoint: &str) -> Result<bool, AppError> {
+        if builtin_video_endpoint(source_id).is_some() {
+            return Err(AppError::new(
+                "INVALID_ARGUMENT",
+                ErrorKind::Validation,
+                "该内置来源使用固定接口，可启用或停用",
+                false,
+            ));
+        }
         if !builtin_catalog()?
             .iter()
             .any(|source| source.source_id == source_id)
@@ -750,17 +906,64 @@ impl SourceRegistryService {
                 current.remove(&source_id)
             };
             if !changed {
+                if !enabling
+                    && SUGGESTED_VIDEO_SOURCE_IDS.contains(&source_id.as_str())
+                    && !payload.source_revisions.contains_key(&source_id)
+                {
+                    bump_source_toggle_revision(payload, &source_id);
+                    return Ok(SourcesMutation::Changed(()));
+                }
                 return Ok(SourcesMutation::Unchanged(()));
             }
             let mut sorted: Vec<String> = current.into_iter().collect();
             sorted.sort();
             payload.enabled_sources = sorted;
+            bump_source_toggle_revision(payload, &source_id);
             Ok(SourcesMutation::Changed(()))
         })
         .await?;
         Ok(SourceRegistrySetResult {
             source_id: request.source_id,
             enabled: request.enabled,
+        })
+    }
+
+    /// 用户明确选择内置影视源：同一事务内补齐端点并启用；绝不覆盖自定义地址。
+    /// 重复选择已启用的同一预设不写库、不刷新 revision。
+    pub async fn apply_video_preset(&self) -> Result<SourceRegistrySetResult, AppError> {
+        self.mutate_sources(|payload, _persisted| {
+            let mut changed = false;
+            for id in SUGGESTED_VIDEO_SOURCE_IDS {
+                // For these immutable presets a previous revision on a disabled
+                // item means an explicit user choice. Never undo that choice.
+                // An old configurable 360 preset is kept under its original ID:
+                // no duplicate source, content identity migration or URL write.
+                if payload.enabled_sources.iter().any(|s| s == id)
+                    || payload.source_revisions.contains_key(id)
+                    || (id == FIXED_360_ID
+                        && payload
+                            .endpoints
+                            .get("cms10")
+                            .is_some_and(|url| url == DEFAULT_CMS10_ENDPOINT))
+                {
+                    continue;
+                }
+                payload.enabled_sources.push(id.into());
+                bump_source_toggle_revision(payload, id);
+                changed = true;
+            }
+            let fixed_enabled = payload.enabled_sources.iter().any(|s| s == FIXED_360_ID);
+            if changed {
+                payload.enabled_sources.sort();
+                Ok(SourcesMutation::Changed(fixed_enabled))
+            } else {
+                Ok(SourcesMutation::Unchanged(fixed_enabled))
+            }
+        })
+        .await
+        .map(|enabled| SourceRegistrySetResult {
+            source_id: FIXED_360_ID.into(),
+            enabled,
         })
     }
 
@@ -920,6 +1123,12 @@ impl SourceRegistryService {
             return Err(invalid_argument("显示名不能为空且不超过 100 字符"));
         }
         let normalized = match kind {
+            CustomSourceKind::RuleBook | CustomSourceKind::RuleComic => {
+                return Err(invalid_argument("规则来源请通过规则文件导入"));
+            }
+            CustomSourceKind::Cms10 | CustomSourceKind::M3u => {
+                video::validate_video_endpoint(endpoint, kind)?
+            }
             CustomSourceKind::Opds => validate_opds_endpoint(endpoint)?,
             CustomSourceKind::Feed => validate_feed_endpoint(endpoint)?,
             CustomSourceKind::Komga | CustomSourceKind::Kavita => {
@@ -928,6 +1137,11 @@ impl SourceRegistryService {
             CustomSourceKind::Tvbox => validate_tvbox_endpoint(endpoint)?,
         };
         let prefix = match kind {
+            CustomSourceKind::RuleBook | CustomSourceKind::RuleComic => {
+                return Err(invalid_argument("规则来源请通过规则文件导入"));
+            }
+            CustomSourceKind::Cms10 => CUSTOM_CMS10_SOURCE_PREFIX,
+            CustomSourceKind::M3u => CUSTOM_M3U_SOURCE_PREFIX,
             CustomSourceKind::Opds => CUSTOM_SOURCE_PREFIX,
             CustomSourceKind::Feed => CUSTOM_FEED_SOURCE_PREFIX,
             CustomSourceKind::Komga => CUSTOM_KOMGA_SOURCE_PREFIX,
@@ -937,7 +1151,7 @@ impl SourceRegistryService {
         // 数量上限、端点去重与 sourceId 唯一性都必须在事务内相对**当前**负载判定：
         // 事务外的读会把两个并发新增都放进来，或让两个新增撞上同一个 id。
         self.mutate_sources(move |payload, _persisted| {
-            if payload.custom_sources.len() >= 20 {
+            if payload.custom_sources.len() >= MAX_CUSTOM_SOURCES {
                 return Err(AppError::new(
                     "INVALID_ARGUMENT",
                     ErrorKind::Validation,
@@ -971,6 +1185,7 @@ impl SourceRegistryService {
                 }
             };
             payload.custom_sources.push(CustomSourceRecord {
+                local_m3u: None,
                 source_id: source_id.clone(),
                 display_name: name.to_owned(),
                 endpoint: normalized,
@@ -1007,6 +1222,9 @@ impl SourceRegistryService {
         self.mutate_sources(|payload, _persisted| {
             // 显示名等展示字段不改变健康事实，因此不为它们作废已落库的搜索历史；
             // 端点（出站绑定）改变才作废。
+            if tvbox::managed_parent(payload, &source_id).is_some() {
+                return Err(invalid_argument("此子来源由 TVBox 配置管理，请刷新父配置"));
+            }
             let (binding_changed, changed) = {
                 let record = payload
                     .custom_sources
@@ -1026,6 +1244,15 @@ impl SourceRegistryService {
                         ));
                     }
                     let next = match record.kind {
+                        CustomSourceKind::RuleBook | CustomSourceKind::RuleComic => {
+                            return Err(invalid_argument("规则来源请通过重新导入替换配置"));
+                        }
+                        CustomSourceKind::Cms10 | CustomSourceKind::M3u => {
+                            if record.local_m3u.is_some() {
+                                return Err(invalid_argument("本地播放列表请通过重新导入文件替换"));
+                            }
+                            video::validate_video_endpoint(endpoint, record.kind)?
+                        }
                         CustomSourceKind::Opds => validate_opds_endpoint(endpoint)?,
                         CustomSourceKind::Feed => validate_feed_endpoint(endpoint)?,
                         CustomSourceKind::Komga | CustomSourceKind::Kavita => {
@@ -1036,6 +1263,11 @@ impl SourceRegistryService {
                     };
                     binding_changed = record.endpoint != next;
                     record.endpoint = next;
+                    if binding_changed
+                        && matches!(record.kind, CustomSourceKind::Cms10 | CustomSourceKind::M3u)
+                    {
+                        record.enabled = false;
+                    }
                 }
                 let mut changed = binding_changed;
                 if let Some(name) = &request.display_name {
@@ -1100,6 +1332,7 @@ impl SourceRegistryService {
     /// 缓存写入失败时只撤销来源记录：`SourceConfigCache::put` 必须是原子写入，失败
     /// 不得留下新缓存（也不得破坏已有值）。这里不再调用缓存删除，避免缓存不可用时
     /// 连带阻断来源回滚；正常删除仍走 [`Self::remove_custom_source`] 清理两者。
+    #[cfg(test)]
     pub(crate) async fn discard_fresh_registration(&self, source_id: &str) -> Result<(), AppError> {
         self.mutate_sources(|payload, _persisted| {
             let Some(record) = payload
@@ -1151,14 +1384,11 @@ impl SourceRegistryService {
                 return Ok(SourcesMutation::Unchanged(()));
             }
             record.enabled = enabled;
+            // Revocation followed by re-enable must not revive old candidates.
+            bump_source_toggle_revision(payload, source_id);
             Ok(SourcesMutation::Changed(()))
         })
         .await
-    }
-
-    /// 当前端点映射。
-    async fn endpoints_map(&self) -> Result<std::collections::BTreeMap<String, String>, AppError> {
-        Ok(self.payload().await?.endpoints)
     }
 
     /// `list` 的读取前置：确保出厂默认已经落地。
@@ -1202,7 +1432,7 @@ impl SourceRegistryService {
 pub const USER_PROVIDED_ENDPOINT_SOURCE_IDS: [&str; 2] = ["cms10", "m3u"];
 
 /// 端点校验与规范化：仅 http/https 绝对 URL，host 非空，长度 ≤ 500；
-/// 去尾部 `/`。空串表示清除配置（返回 None）。
+/// 保留资源路径和查询值；空串表示清除配置（返回 None）。
 ///
 /// 这里保持 [`HttpUrlPolicy::SourceEndpoint`]：内置固定来源的端点即使可被用户覆盖，
 /// 出站也由各 Provider 自己的主机白名单与端口策略把关，不能借保存路径放宽端口。
@@ -1221,8 +1451,7 @@ fn validate_user_provided_endpoint(raw: &str) -> Result<Option<String>, AppError
 
 /// OPDS 目录路径必须原样保留：尾斜杠既决定服务端路由，也决定相对链接的基址。
 fn validate_opds_endpoint(raw: &str) -> Result<String, AppError> {
-    validate_user_provided_endpoint(raw)?.ok_or_else(|| invalid_argument("端点地址不能为空"))?;
-    Ok(raw.trim().to_owned())
+    validate_user_provided_endpoint(raw)?.ok_or_else(|| invalid_argument("端点地址不能为空"))
 }
 
 fn validate_source_endpoint_with(
@@ -1242,7 +1471,9 @@ fn validate_source_endpoint_with(
         ));
     }
     parse_http_url(trimmed, policy).map_err(|_| invalid_endpoint())?;
-    Ok(Some(trimmed.trim_end_matches('/').to_owned()))
+    // Registered addresses may identify complete resources, not just service
+    // bases. Never rewrite their path or a trailing delimiter in a query value.
+    Ok(Some(trimmed.to_owned()))
 }
 
 /// 内置来源端点保存时使用的策略选择：用户提供端点的来源走用户端口策略，其余走固定
@@ -1328,12 +1559,14 @@ fn validate_feed_endpoint(raw: &str) -> Result<String, AppError> {
 /// Komga 的 API key 走 `X-API-Key` 请求头、Kavita 走 `x-api-key`，两者都不需要
 /// 把凭据放进 URL。因此这里可以 fail closed 地拒绝任何带 query 的端点，避免
 /// 访问令牌以地址形式留在设置、日志或来源身份里。
+/// 这是服务基址（不是 Feed/OPDS 文档），尾斜杠由本类型归一化，保持去重身份与 API 拼接一致。
 fn validate_comic_library_endpoint(raw: &str) -> Result<String, AppError> {
     validate_scoped_user_endpoint(
         raw,
         "漫画库地址必须使用 HTTPS",
         "漫画库地址不能包含查询串；API key 会通过请求头注入，不需要写进地址",
     )
+    .map(|base| base.trim_end_matches('/').to_owned())
 }
 
 /// 用户提供端点 + HTTPS + 无 query 的共用校验（订阅源与自托管漫画库同一份口径）。
@@ -1366,7 +1599,21 @@ fn validate_scoped_user_endpoint(
 /// 自定义源种类 → 能力投影（契约 §36.2 的 `kinds`）。
 fn custom_kind_kinds(kind: CustomSourceKind) -> &'static [SourceKindDto] {
     match kind {
-        CustomSourceKind::Opds => &[SourceKindDto::Search],
+        CustomSourceKind::RuleBook | CustomSourceKind::RuleComic => &[
+            SourceKindDto::Search,
+            SourceKindDto::OnlineRead,
+            SourceKindDto::OfflineDownload,
+        ],
+        CustomSourceKind::Cms10 | CustomSourceKind::M3u => &[
+            SourceKindDto::Search,
+            SourceKindDto::OnlineRead,
+            SourceKindDto::OfflineDownload,
+        ],
+        CustomSourceKind::Opds => &[
+            SourceKindDto::Search,
+            SourceKindDto::OnlineRead,
+            SourceKindDto::OfflineDownload,
+        ],
         CustomSourceKind::Feed => &[
             SourceKindDto::Search,
             SourceKindDto::OnlineRead,
@@ -1386,18 +1633,34 @@ fn custom_kind_kinds(kind: CustomSourceKind) -> &'static [SourceKindDto] {
 /// 自定义源种类 → 内容分类投影。分类只用于设置页分组与来源筛选。
 fn custom_kind_categories(kind: CustomSourceKind) -> &'static [SourceCategoryDto] {
     match kind {
+        CustomSourceKind::RuleBook => &[SourceCategoryDto::Book],
+        CustomSourceKind::RuleComic => &[SourceCategoryDto::Comic],
         CustomSourceKind::Opds => &[SourceCategoryDto::Book],
         CustomSourceKind::Feed => &[SourceCategoryDto::Periodical],
         CustomSourceKind::Komga | CustomSourceKind::Kavita => &[SourceCategoryDto::Comic],
-        CustomSourceKind::Tvbox => &[SourceCategoryDto::Video],
+        CustomSourceKind::Tvbox | CustomSourceKind::Cms10 | CustomSourceKind::M3u => {
+            &[SourceCategoryDto::Video]
+        }
     }
 }
 
 /// 自定义源种类 → 设置页固定安全文案（不得包含端点或凭据）。
 fn custom_kind_notes(kind: CustomSourceKind) -> &'static str {
     match kind {
+        CustomSourceKind::RuleBook => {
+            "有界 CSS 阅读规则；搜索、目录与连续正文快照。当前以 Article HTML 阅读，不是 EPUB 排版。仅访问登记来源，不执行脚本。"
+        }
+        CustomSourceKind::RuleComic => {
+            "有界 CSS 漫画规则；真实章节、图片页与 CBZ 下载。仅访问登记来源，不执行脚本或外部解析服务。"
+        }
+        CustomSourceKind::Cms10 => {
+            "独立 CMS10 影视来源；搜索、导入和播放经受控资源链路。修改接口后需重新启用。"
+        }
+        CustomSourceKind::M3u => {
+            "独立 M3U 播放列表；支持网址或本地文件快照。原文件移动不会影响已导入快照；重新导入后需重新启用。"
+        }
         CustomSourceKind::Opds => {
-            "这是你添加的自定义 OPDS 书库；当前仅支持搜索，正文导入与下载尚未开放。可编辑地址或配置访问凭据。"
+            "这是你添加的自定义 OPDS 书库；支持搜索、导入同源 EPUB 条目、在线阅读和下载，暂不支持 PDF。可编辑地址或配置访问凭据。"
         }
         CustomSourceKind::Feed => {
             "这是你添加的 RSS/Atom 订阅源；Haven 只读取该订阅源自身提供的条目内容，不会打开条目链接指向的网页。地址必须使用 HTTPS，且不能带查询串。"
@@ -1409,7 +1672,7 @@ fn custom_kind_notes(kind: CustomSourceKind) -> &'static str {
             "这是你添加的 Kavita 漫画库；搜索、章节列表、在线逐页阅读与 CBZ 下载都只访问该地址。API key 只保存在系统凭据管理器并作为请求头发送，不会出现在地址、日志或来源身份里。"
         }
         CustomSourceKind::Tvbox => {
-            "这是你导入的 TVBox / FongMi 配置。Haven 只保存这份配置的原文并在本机解析，不会下载或执行配置里声明的第三方脚本，也不会自动重新获取。该来源当前处于停用状态：本版本尚未提供影视搜索与播放能力。"
+            "TVBox / FongMi 父容器本身不参与搜索；识别后的 CMS10 子来源可独立启用、搜索和播放，通过刷新父配置管理。不会执行第三方脚本。"
         }
     }
 }
@@ -1438,12 +1701,32 @@ fn source_config_stale() -> AppError {
 /// 返回是否真的移除了一条记录；调用方据此决定要不要写回。删除与回滚共用它，避免
 /// 两条路径对「移除干净」的定义悄悄分叉。
 fn strip_custom_source(payload: &mut SourcesPayload, source_id: &str) -> bool {
+    payload.html_rules.remove(source_id);
     let before = payload.custom_sources.len();
-    payload.custom_sources.retain(|c| c.source_id != source_id);
-    payload.enabled_sources.retain(|id| id != source_id);
-    payload.endpoints.remove(source_id);
+    let mut removed: HashSet<String> = payload
+        .tvbox_groups
+        .remove(source_id)
+        .map(|group| {
+            group
+                .sites
+                .into_iter()
+                .map(|site| site.child_source_id)
+                .collect()
+        })
+        .unwrap_or_default();
+    removed.insert(source_id.to_owned());
+    payload
+        .custom_sources
+        .retain(|c| !removed.contains(&c.source_id));
+    payload.enabled_sources.retain(|id| !removed.contains(id));
+    payload.endpoints.retain(|id, _| !removed.contains(id));
     // 版本 token 随来源一起消失：迟到的观测既找不到来源记录，也匹配不上下一次分配。
-    payload.source_revisions.remove(source_id);
+    payload
+        .source_revisions
+        .retain(|id, _| !removed.contains(id));
+    payload
+        .health_revision_overrides
+        .retain(|id, _| !removed.contains(id));
     payload.custom_sources.len() != before
 }
 
@@ -1463,6 +1746,29 @@ fn enabled_from_payload(payload: &SourcesPayload) -> HashSet<String> {
 /// 自定义来源记录 → 注册表描述符（尚未叠加健康事实）。
 fn custom_descriptor(custom: &CustomSourceRecord) -> SourceDescriptorDto {
     SourceDescriptorDto {
+        configuration: Some(crate::wire::SourceConfigurationDto {
+            protocol: match custom.kind {
+                CustomSourceKind::Opds => "opds",
+                CustomSourceKind::Feed => "feed",
+                CustomSourceKind::Komga => "komga",
+                CustomSourceKind::Kavita => "kavita",
+                CustomSourceKind::Tvbox => "tvbox",
+                CustomSourceKind::Cms10 => "cms10",
+                CustomSourceKind::M3u => "m3u",
+                CustomSourceKind::RuleBook => "ruleBook",
+                CustomSourceKind::RuleComic => "ruleComic",
+            }
+            .into(),
+            input_kind: if custom.local_m3u.is_some() {
+                "localFile"
+            } else {
+                "url"
+            }
+            .into(),
+            config_ready: custom.local_m3u.is_some() || !custom.endpoint.is_empty(),
+            credential_supported: SourceRegistryService::credential_provider(custom.kind).is_some(),
+            revision: None,
+        }),
         source_id: custom.source_id.clone(),
         display_name: custom.display_name.clone(),
         kinds: custom_kind_kinds(custom.kind).to_vec(),
@@ -1483,11 +1789,23 @@ fn custom_descriptor(custom: &CustomSourceRecord) -> SourceDescriptorDto {
     }
 }
 
-/// 推进一个来源的配置版本。
-///
-/// 版本是**状态版本**语义：每一次影响出站的配置变更都产生一个新 token，因此
-/// A→B→A 也会与分发时的版本不同，携带旧版本的观测永远不会被采纳。
+/// 实际出站配置变化同时撤销旧操作和旧健康观测，包含 A→B→A。
 fn bump_source_revision(payload: &mut SourcesPayload, source_id: &str) {
+    advance_source_revision(payload, source_id);
+    payload.health_revision_overrides.remove(source_id);
+}
+
+/// 启停只撤销旧操作；已经发出的真实观测仍可描述未变更的端点和凭据。
+fn bump_source_toggle_revision(payload: &mut SourcesPayload, source_id: &str) {
+    let current = payload.source_revisions.get(source_id).cloned();
+    payload
+        .health_revision_overrides
+        .entry(source_id.to_owned())
+        .or_insert(current);
+    advance_source_revision(payload, source_id);
+}
+
+fn advance_source_revision(payload: &mut SourcesPayload, source_id: &str) {
     let previous = payload.source_revisions.get(source_id);
     let mut token = new_revision();
     // 同一毫秒内连续两次变更也必须产生不同版本（否则旧观测会被误判为仍然新鲜）。
@@ -1525,9 +1843,194 @@ mod tests {
             .with_credential_lease(Arc::new(InMemorySourceCredentialLease::new()))
     }
 
+    #[tokio::test]
+    async fn configured_resource_urls_and_preset_identity_are_not_rewritten() {
+        let service = service_from_memory();
+        service
+            .set_endpoint("cms10", DEFAULT_CMS10_ENDPOINT)
+            .await
+            .unwrap();
+        assert_eq!(
+            service.endpoint("cms10").await.unwrap().as_deref(),
+            Some(DEFAULT_CMS10_ENDPOINT)
+        );
+        service
+            .apply_video_preset()
+            .await
+            .expect("saving the actual preset must not turn it into a different endpoint");
+        let address = "https://catalog.example.invalid/api.php?access=fixture/";
+        service.set_endpoint("cms10", address).await.unwrap();
+        assert_eq!(
+            service.endpoint("cms10").await.unwrap().as_deref(),
+            Some(address)
+        );
+    }
+
+    #[tokio::test]
+    async fn comic_library_base_delimiter_does_not_create_duplicate_sources() {
+        let service = service_from_memory();
+        let first = service
+            .add_comic_library_source(
+                "漫画库",
+                "https://comics.example.invalid/",
+                CustomSourceKind::Komga,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            service.endpoint(&first.source_id).await.unwrap().as_deref(),
+            Some("https://comics.example.invalid")
+        );
+        let error = service
+            .add_comic_library_source(
+                "重复漫画库",
+                "https://comics.example.invalid",
+                CustomSourceKind::Komga,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code().as_str(), "INVALID_ARGUMENT");
+        assert!(error.user_message().contains("已存在"));
+    }
+
+    #[tokio::test]
+    async fn feed_document_route_survives_add_update_and_request_snapshot() {
+        let service = service_from_memory();
+        let added = service
+            .add_feed_source("目录型订阅", " https://feed.example.invalid/rss/ ")
+            .await
+            .unwrap();
+        assert_eq!(
+            service.endpoint(&added.source_id).await.unwrap().as_deref(),
+            Some("https://feed.example.invalid/rss/")
+        );
+        service
+            .update_custom_source(crate::wire::SourceUpdateRequest {
+                source_id: added.source_id.clone(),
+                display_name: None,
+                endpoint: Some("https://feed.example.invalid/other/".into()),
+            })
+            .await
+            .unwrap();
+        let snapshot = service
+            .registered_source_request_snapshot(&added.source_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            service.endpoint(&added.source_id).await.unwrap().as_deref(),
+            Some("https://feed.example.invalid/other/")
+        );
+        assert_eq!(
+            snapshot.endpoint_origin(),
+            Some("https://feed.example.invalid")
+        );
+    }
+
     /// 删除路径需要一个缓存端口；这些用例关心的是来源记录，缓存用一个空的内存实现。
     fn memory_cache() -> crate::services::source_config_cache::InMemorySourceConfigCache {
         crate::services::source_config_cache::InMemorySourceConfigCache::new()
+    }
+
+    #[tokio::test]
+    async fn video_preset_repairs_existing_profile_atomically_and_is_idempotent() {
+        let service = service_from_memory();
+        service.list().await.unwrap();
+        service.set_endpoint("cms10", "").await.unwrap();
+        service
+            .set(SourceRegistrySetRequest {
+                source_id: "cms10".into(),
+                enabled: false,
+            })
+            .await
+            .unwrap();
+        service.apply_video_preset().await.unwrap();
+        let row = SettingsRepository::get(service.settings.as_settings(), SOURCES_SETTINGS_SECTION)
+            .await
+            .unwrap()
+            .unwrap();
+        let payload = decode_payload(&row.data_json).unwrap();
+        assert!(!payload.endpoints.contains_key("cms10"));
+        assert!(!payload.enabled_sources.iter().any(|id| id == "cms10"));
+        assert!(payload.enabled_sources.iter().any(|id| id == FIXED_360_ID));
+        let source_revision = payload.source_revisions.get("cms10").cloned();
+        service.apply_video_preset().await.unwrap();
+        let repeated =
+            SettingsRepository::get(service.settings.as_settings(), SOURCES_SETTINGS_SECTION)
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(row.revision, repeated.revision);
+        assert_eq!(
+            decode_payload(&repeated.data_json)
+                .unwrap()
+                .source_revisions
+                .get("cms10"),
+            source_revision.as_ref()
+        );
+    }
+
+    #[tokio::test]
+    async fn video_preset_preserves_explicit_endpoint_and_disabled_choice() {
+        let service = service_from_memory();
+        service
+            .set_endpoint(
+                "cms10",
+                "https://video.example.invalid/api.php/provide/vod/",
+            )
+            .await
+            .unwrap();
+        service
+            .set(SourceRegistrySetRequest {
+                source_id: "cms10".into(),
+                enabled: false,
+            })
+            .await
+            .unwrap();
+        service.apply_video_preset().await.unwrap();
+        assert_eq!(
+            service.endpoint("cms10").await.unwrap().as_deref(),
+            Some("https://video.example.invalid/api.php/provide/vod/")
+        );
+        assert!(!service.is_enabled("cms10").await.unwrap());
+        assert!(service.is_enabled(FIXED_360_ID).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn applying_presets_never_revives_a_disabled_fixed_source_or_overwrites_custom_endpoint()
+    {
+        let svc = service_from_memory();
+        svc.set_endpoint("cms10", "https://example.invalid/custom/")
+            .await
+            .unwrap();
+        svc.set(SourceRegistrySetRequest {
+            source_id: "cms10_modu".into(),
+            enabled: false,
+        })
+        .await
+        .unwrap();
+        svc.apply_video_preset().await.unwrap();
+        let registry = svc.list().await.unwrap();
+        assert!(
+            !registry
+                .sources
+                .iter()
+                .find(|s| s.source_id == "cms10_modu")
+                .unwrap()
+                .enabled
+        );
+        assert!(
+            registry
+                .sources
+                .iter()
+                .find(|s| s.source_id == FIXED_360_ID)
+                .unwrap()
+                .enabled
+        );
+        assert_eq!(
+            svc.endpoint("cms10").await.unwrap().as_deref(),
+            Some("https://example.invalid/custom/")
+        );
     }
 
     #[test]
@@ -1655,21 +2158,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn list_defaults_to_disabled_and_unknown_health() {
+    async fn list_defaults_to_content_sources_with_unknown_health() {
         let service = service_from_memory();
         let registry = service.list().await.unwrap();
         assert_eq!(registry.schema_version, 2);
         assert!(registry.sources.len() >= 8, "内置目录必须完整");
-        // 首次安装出厂默认：固定来源继续启用，CMS10 必须由用户配置端点后
-        // 再主动启用；它不应被仓库指向任何具体采集站。
+        // 首次安装预置地址但不默认启用尚未验收的片源。
         let cms10 = registry
+            .sources
+            .iter()
+            .find(|s| s.source_id == FIXED_360_ID)
+            .unwrap();
+        assert!(!cms10.enabled, "未实播验收的固定来源不能出厂启用");
+        assert!(cms10.endpoint_configured, "cms10 出厂应配置可用端点");
+        assert_eq!(
+            service.endpoint(FIXED_360_ID).await.unwrap().as_deref(),
+            Some(DEFAULT_CMS10_ENDPOINT)
+        );
+        assert_eq!(cms10.health, SourceHealthDto::Unknown);
+        let custom = registry
             .sources
             .iter()
             .find(|s| s.source_id == "cms10")
             .unwrap();
-        assert!(!cms10.enabled, "cms10 出厂应停用");
-        assert!(!cms10.endpoint_configured, "cms10 出厂不应配置默认端点");
-        assert_eq!(cms10.health, SourceHealthDto::Unknown);
+        assert!(!custom.enabled && !custom.endpoint_configured);
         let gutenberg = registry
             .sources
             .iter()
@@ -1685,20 +2197,36 @@ mod tests {
                 .sources
                 .iter()
                 .filter(|s| {
-                    !matches!(
-                        s.source_id.as_str(),
-                        "cms10"
-                            | "opds_gutenberg"
-                            | "mangadex"
-                            | "arxiv"
-                            | "europepmc"
-                            | "wikisource"
-                    )
+                    !is_cms10_source(&s.source_id)
+                        && !matches!(
+                            s.source_id.as_str(),
+                            "cms10"
+                                | "guwendao"
+                                | "archive"
+                                | "kuaikan"
+                                | "webtoon"
+                                | "xkcd"
+                                | "opds_gutenberg"
+                                | "mangadex"
+                                | "arxiv"
+                                | "europepmc"
+                                | "wikisource"
+                        )
                 })
                 .all(|s| !s.enabled),
             "除固定来源外其余来源出厂停用"
         );
-        for source_id in ["mangadex", "arxiv", "europepmc", "wikisource"] {
+        for source_id in [
+            "guwendao",
+            "archive",
+            "webtoon",
+            "xkcd",
+            "kuaikan",
+            "mangadex",
+            "arxiv",
+            "europepmc",
+            "wikisource",
+        ] {
             let source = registry
                 .sources
                 .iter()
@@ -1733,7 +2261,17 @@ mod tests {
             "首次 list 之前的停用选择不得被出厂播种覆盖"
         );
         // 其余出厂启用来源不受影响。
-        for source_id in ["mangadex", "arxiv", "europepmc", "wikisource"] {
+        for source_id in [
+            "guwendao",
+            "archive",
+            "webtoon",
+            "xkcd",
+            "kuaikan",
+            "mangadex",
+            "arxiv",
+            "europepmc",
+            "wikisource",
+        ] {
             assert!(
                 registry
                     .sources
@@ -1764,6 +2302,7 @@ mod tests {
         let registry = service.list().await.unwrap();
         for source_id in [
             "opds_gutenberg",
+            "kuaikan",
             "mangadex",
             "arxiv",
             "europepmc",
@@ -1784,7 +2323,7 @@ mod tests {
             .iter()
             .find(|source| source.source_id == "cms10")
             .unwrap();
-        assert!(!cms10.enabled, "仅写入端点不得自动启用 CMS10");
+        assert!(!cms10.enabled, "写入个人端点不等于启用");
         assert!(cms10.endpoint_configured);
     }
 
@@ -1793,7 +2332,7 @@ mod tests {
         let service = service_from_memory();
         let _ = service.list().await.unwrap();
 
-        for source_id in ["cms10", "opds_gutenberg"] {
+        for source_id in ["cms10", "opds_gutenberg", "guwendao", "archive"] {
             service
                 .set(SourceRegistrySetRequest {
                     source_id: source_id.to_owned(),
@@ -1841,7 +2380,7 @@ mod tests {
             .find(|s| s.source_id == "cms10")
             .unwrap();
         assert!(cms10.enabled);
-        assert!(!cms10.endpoint_configured, "仅启用 CMS10 不应自动配置端点");
+        assert!(!cms10.endpoint_configured, "个人 CMS10 地址不能隐式填充");
 
         // 幂等：重复设置同值不报错且结果同值。
         let repeat = second
@@ -1887,6 +2426,32 @@ mod tests {
             second.endpoint("cms10").await.unwrap().as_deref(),
             Some("https://example.invalid/api.php/provide/vod")
         );
+    }
+
+    #[tokio::test]
+    async fn clearing_or_disabling_video_defaults_survives_relisting_and_restart() {
+        let db = Arc::new(Db::open_in_memory().unwrap());
+        let repos = Arc::new(SqliteRepositories::new(db));
+        let first = SourceRegistryService::new(repos.clone());
+        assert!(first.endpoint("cms10").await.unwrap().is_none());
+        first.set_endpoint("cms10", "").await.unwrap();
+        first
+            .set(SourceRegistrySetRequest {
+                source_id: "cms10".to_owned(),
+                enabled: false,
+            })
+            .await
+            .unwrap();
+        let second = SourceRegistryService::new(repos);
+        let registry = second.list().await.unwrap();
+        let video = registry
+            .sources
+            .iter()
+            .find(|source| source.source_id == "cms10")
+            .unwrap();
+        assert!(!video.enabled);
+        assert!(!video.endpoint_configured);
+        assert!(second.endpoint("cms10").await.unwrap().is_none());
     }
 
     #[tokio::test]
@@ -1995,6 +2560,7 @@ mod tests {
         let endpoint_token = "endpoint-token-sentinel";
         let credential_ref = "credential-reference-sentinel";
         let source = CustomSourceRecord {
+            local_m3u: None,
             source_id: "custom_opds_0123456789ab".to_owned(),
             display_name: "自托管书库".to_owned(),
             endpoint: format!("https://catalog.example.invalid/opds?token={endpoint_token}"),
@@ -2030,7 +2596,7 @@ mod tests {
         let (service, source_id) = seeded_custom_source().await;
         assert!(source_id.starts_with(CUSTOM_SOURCE_PREFIX));
 
-        // 注册表合并投影：默认停用、端点已配置；自定义 OPDS 当前仅支持搜索。
+        // 注册表合并投影：默认停用、端点已配置，能力与受控 EPUB 消费路径一致。
         let registry = service.list().await.unwrap();
         let custom = registry
             .sources
@@ -2517,7 +3083,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn custom_opds_sources_advertise_only_supported_search_capability() {
+    async fn custom_opds_sources_advertise_supported_epub_capabilities() {
         let service = service_from_memory();
         let opds = service
             .add_custom_source("书源", "http://example.invalid/opds/")
@@ -2532,8 +3098,16 @@ mod tests {
             .find(|source| source.source_id == opds.source_id)
             .unwrap();
         assert_eq!(descriptor.categories, vec![SourceCategoryDto::Book]);
-        assert_eq!(descriptor.kinds, vec![SourceKindDto::Search]);
-        assert!(descriptor.notes.contains("当前仅支持搜索"));
+        assert_eq!(
+            descriptor.kinds,
+            vec![
+                SourceKindDto::Search,
+                SourceKindDto::OnlineRead,
+                SourceKindDto::OfflineDownload
+            ]
+        );
+        assert!(descriptor.notes.contains("同源 EPUB"));
+        assert!(descriptor.notes.contains("暂不支持 PDF"));
     }
 
     /// 用户提供端点的来源（自定义 OPDS/订阅源/漫画库/TVBox 配置、CMS10）保存时接受任意
@@ -3288,6 +3862,7 @@ mod tests {
     #[test]
     fn tvbox_kind_round_trips_through_the_persisted_payload() {
         let record = CustomSourceRecord {
+            local_m3u: None,
             source_id: "custom_tvbox_0123456789ab".to_owned(),
             display_name: "电视源".to_owned(),
             endpoint: "https://config.example.invalid/tvbox.json".to_owned(),

@@ -2,7 +2,7 @@
 //!
 //! - FastFingerprint：size + 首块 SHA-256 + 末块 SHA-256（快速疑似匹配）。
 //! - FullHash：全量 SHA-256（重复确认 / 图书身份 / 同步 / 下载校验时使用）。
-//! - 大文件（≥ FULL_HASH_THRESHOLD）首次只做 FastFingerprint，不全量哈希。
+//! - 本地索引首次和可信恢复时计算全量哈希；未变化的复扫只读取快速指纹。
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -12,11 +12,12 @@ use sha2::{Digest, Sha256};
 
 use haven_common::AppError;
 
-/// 超过该大小（字节）的文件首次扫描不做全量 SHA-256。
-pub const FULL_HASH_THRESHOLD: u64 = 512 * 1024 * 1024; // 512 MiB
-
 /// 快速指纹采样块大小。
 const CHUNK_SIZE: usize = 64 * 1024; // 64 KiB
+
+pub(crate) fn edge_hashes_cover_all_bytes(size: u64) -> bool {
+    size <= 2 * CHUNK_SIZE as u64
+}
 
 /// 文件指纹（§40/§42）。
 #[derive(Debug, Clone, PartialEq)]
@@ -94,6 +95,13 @@ fn fast_fingerprint_inner(
 
 /// 全量 SHA-256（分块缓冲，内存有界）。
 pub fn full_hash_sha256(path: &Path) -> Result<String, AppError> {
+    full_hash_sha256_cancellable(path, || false)
+}
+
+pub(crate) fn full_hash_sha256_cancellable(
+    path: &Path,
+    cancelled: impl Fn() -> bool,
+) -> Result<String, AppError> {
     let mut file = File::open(path).map_err(|e| {
         AppError::new(
             "FINGERPRINT_READ_FAILED",
@@ -106,6 +114,14 @@ pub fn full_hash_sha256(path: &Path) -> Result<String, AppError> {
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 1024 * 1024];
     loop {
+        if cancelled() {
+            return Err(AppError::new(
+                "SCAN_HASH_CANCELLED",
+                haven_common::ErrorKind::Conflict,
+                "已取消文件指纹计算",
+                true,
+            ));
+        }
         let n = file.read(&mut buf).map_err(io_err("读取文件失败"))?;
         if n == 0 {
             break;
@@ -164,6 +180,22 @@ mod tests {
     use super::*;
     use std::fs;
     use tempfile::TempDir;
+
+    #[test]
+    fn full_hash_observes_cancellation_between_chunks() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("data.bin");
+        File::create(&path)
+            .unwrap()
+            .set_len(2 * 1024 * 1024)
+            .unwrap();
+        let checks = std::cell::Cell::new(0);
+        let result = full_hash_sha256_cancellable(&path, || {
+            checks.set(checks.get() + 1);
+            checks.get() == 2
+        });
+        assert_eq!(result.unwrap_err().code().as_str(), "SCAN_HASH_CANCELLED");
+    }
 
     #[test]
     fn full_hash_matches_known_value() {

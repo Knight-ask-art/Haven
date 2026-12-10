@@ -26,6 +26,7 @@
     "hls.js": "^1.7.4",
     "lucide-react": "^1.82.0",
     "motion": "^14.14.0",
+    "opencc-js": "^1.4.2",
     "pdfjs-dist": "^6.5.438",
     "pinyin-pro": "3.29.5",
     "react": "^19.3.1",

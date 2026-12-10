@@ -49,6 +49,10 @@ async fn registered_directory_slashes_survive_add_update_and_real_search() {
         .await
         .unwrap()
         .source_id;
+    registry
+        .set_custom_source_enabled(&source_id, true)
+        .await
+        .unwrap();
     let client = OpdsClient::new()
         .unwrap()
         .with_source_registry(registry.clone());

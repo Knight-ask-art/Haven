@@ -59,7 +59,7 @@ const MAX_CHAPTER_TOTAL_BYTES: usize = 512 * 1024 * 1024;
 /// 单章归档上限（服务端提供的 CBZ 流）。
 const MAX_ARCHIVE_BYTES: usize = 1024 * 1024 * 1024;
 /// 单章页数上限。
-const MAX_CHAPTER_PAGES: usize = 2_000;
+pub(crate) const MAX_CHAPTER_PAGES: usize = 2_000;
 /// 单次目录读取的章节数上限；对 Komga 的分页循环同时是「服务端原始条目」上限，
 /// 因此即使整页条目都无法解析，循环也一定有界。
 const MAX_CHAPTERS: usize = 2_000;
@@ -1138,9 +1138,12 @@ impl SearchSourceParticipant for ComicLibrarySearchParticipant {
 /// 没有漫画库地址、API key 或任何 URL。
 fn card(source_id: &str, hit: &SeriesHit) -> WorkCardDto {
     WorkCardDto {
+        authors: None,
+        source_importable: Some(true),
         work_id: comic_library_candidate_handle(source_id, &hit.series_id),
         title: hit.title.clone(),
         original_title: None,
+        alternate_titles: None,
         description: hit.summary.clone(),
         categories: vec![ContentCategory::Comic],
         available_media_types: vec![MediaTypeDto::Comic],
@@ -1152,6 +1155,7 @@ fn card(source_id: &str, hit: &SeriesHit) -> WorkCardDto {
         favorite: false,
         progress: None,
         primary_action: None,
+        source_reference: None,
         external_ids: Vec::new(),
     }
 }
@@ -1159,7 +1163,7 @@ fn card(source_id: &str, hit: &SeriesHit) -> WorkCardDto {
 // ---------- 响应解析（字段来自官方 OpenAPI 投影，全部 fail closed） ----------
 
 /// Komga `PageSeriesDto.content[]` → 搜索结果。
-fn parse_komga_series_list(value: &Value) -> Vec<SeriesHit> {
+pub(crate) fn parse_komga_series_list(value: &Value) -> Vec<SeriesHit> {
     value
         .get("content")
         .and_then(Value::as_array)
@@ -1167,7 +1171,7 @@ fn parse_komga_series_list(value: &Value) -> Vec<SeriesHit> {
         .unwrap_or_default()
 }
 
-fn parse_komga_series(value: &Value) -> Option<SeriesHit> {
+pub(crate) fn parse_komga_series(value: &Value) -> Option<SeriesHit> {
     let series_id = json_string(value, &["id"])?;
     if !haven_application::services::source_import::is_comic_library_opaque_id(&series_id) {
         return None;
@@ -1183,7 +1187,7 @@ fn parse_komga_series(value: &Value) -> Option<SeriesHit> {
 }
 
 /// Komga `PageBookDto.content[]` → 章节。
-fn parse_komga_book(value: &Value) -> Option<ChapterHit> {
+pub(crate) fn parse_komga_book(value: &Value) -> Option<ChapterHit> {
     let chapter_id = json_string(value, &["id"])?;
     if !haven_application::services::source_import::is_comic_library_opaque_id(&chapter_id) {
         return None;
@@ -1203,7 +1207,7 @@ fn parse_komga_book(value: &Value) -> Option<ChapterHit> {
 }
 
 /// Kavita `SearchResultGroupDto.series[]` → 搜索结果。
-fn parse_kavita_search(value: &Value) -> Vec<SeriesHit> {
+pub(crate) fn parse_kavita_search(value: &Value) -> Vec<SeriesHit> {
     value
         .get("series")
         .and_then(Value::as_array)
@@ -1211,7 +1215,7 @@ fn parse_kavita_search(value: &Value) -> Vec<SeriesHit> {
         .unwrap_or_default()
 }
 
-fn parse_kavita_series(value: &Value) -> Option<SeriesHit> {
+pub(crate) fn parse_kavita_series(value: &Value) -> Option<SeriesHit> {
     let series_id = json_scalar_id(value, &["seriesId", "id"])?;
     if !haven_application::services::source_import::is_comic_library_opaque_id(&series_id) {
         return None;
@@ -1227,7 +1231,7 @@ fn parse_kavita_series(value: &Value) -> Option<SeriesHit> {
 }
 
 /// Kavita `ChapterDto` → 章节。
-fn parse_kavita_chapter(value: &Value) -> Option<ChapterHit> {
+pub(crate) fn parse_kavita_chapter(value: &Value) -> Option<ChapterHit> {
     let chapter_id = json_scalar_id(value, &["id", "chapterId"])?;
     if !haven_application::services::source_import::is_comic_library_opaque_id(&chapter_id) {
         return None;
@@ -1297,7 +1301,7 @@ fn json_scalar_id(value: &Value, paths: &[&str]) -> Option<String> {
     None
 }
 
-fn json_u32(value: &Value, paths: &[&str]) -> Option<u32> {
+pub(crate) fn json_u32(value: &Value, paths: &[&str]) -> Option<u32> {
     paths.iter().find_map(|path| {
         let value = value_at(value, path)?;
         value
@@ -1750,6 +1754,7 @@ mod tests {
             canonical_file: None,
             subtitle_tracks: Vec::new(),
             source: PreparedSessionSource::Remote {
+                generation: None,
                 source_id: haven_application::services::source_import::stable_source_id(
                     KOMGA_SOURCE_KEY,
                 )

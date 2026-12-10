@@ -211,6 +211,10 @@ fn context_get_returns_redacted_snapshot_without_paths_or_secrets() {
 #[test]
 fn proposal_creation_and_approval_write_settings_exactly_once() {
     let (app, db) = app_with_context(real_acl_context());
+    db.with_tx(|tx| {
+        tx.execute("INSERT INTO ai_conversations(id,title,revision,created_at,updated_at) VALUES('0196f0d2-0000-7000-8000-0000000000f1','trace',1,0,0)", []).unwrap();
+        Ok(())
+    }).unwrap();
     let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
         .build()
         .unwrap();
@@ -268,7 +272,12 @@ fn proposal_creation_and_approval_write_settings_exactly_once() {
     let session_id = "0196f0d2-0000-7000-8000-0000000000f1"
         .parse::<AgentSessionId>()
         .unwrap();
-    let trace = app.state::<AppState>().agent_trace.snapshot(session_id);
+    let trace =
+        tauri::async_runtime::block_on(haven_application::services::AgentTraceQueryPort::read(
+            app.state::<AppState>().agent_trace.as_ref(),
+            session_id,
+        ))
+        .unwrap();
     let kinds: Vec<_> = trace.iter().map(|event| event.kind).collect();
     assert_eq!(
         kinds,

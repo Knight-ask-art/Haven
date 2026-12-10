@@ -3,6 +3,7 @@
 import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { PdfReader } from "./PdfReader"
+import { firstOpenSnapshot, reportFirstContentRendered, watchFirstOpen } from "@/features/onboarding/content-opened"
 
 /**
  * PDF.js 6 hands the raster target to the renderer as `canvasContext`, and the
@@ -45,7 +46,7 @@ function createCanvas2dContext(canvas: HTMLCanvasElement): CanvasRenderingContex
   return { canvas, clearRect: vi.fn() } as unknown as CanvasRenderingContext2D
 }
 
-function createFakePage(renderCalls: RenderParams[]) {
+function createFakePage(renderCalls: RenderParams[], renderPromise = Promise.resolve()) {
   return {
     getViewport: ({ scale }: { scale: number }) => ({ width: 600 * scale, height: 800 * scale, scale }),
     streamTextContent: () => ({ items: [] }),
@@ -56,7 +57,7 @@ function createFakePage(renderCalls: RenderParams[]) {
       if (!params.canvasContext?.canvas) {
         throw new TypeError("Cannot read properties of undefined (reading 'canvas')")
       }
-      return { promise: Promise.resolve(), cancel: vi.fn() }
+      return { promise: renderPromise, cancel: vi.fn() }
     },
   }
 }
@@ -102,6 +103,22 @@ describe("PdfReader canvas rendering", () => {
     expect(renderCalls[0].canvas).toBeNull()
     expect(renderCalls[0].canvasContext?.canvas).toBe(canvas)
     expect(renderCalls[0].viewport).toMatchObject({ width: 600, height: 800 })
+  })
+
+  it("leaves first open incomplete until a page actually renders", async () => {
+    const renderCalls: RenderParams[] = []
+    let finishRendering!: () => void
+    const page = createFakePage(renderCalls, new Promise<void>((resolve) => { finishRendering = resolve }))
+    pdfDocument.loadPdfDocument.mockResolvedValue({ numPages: 1, getPage: async () => page })
+
+    const itemId = "indexed-onboarding-pdf"
+    watchFirstOpen(itemId)
+    render(<PdfReader bytes={new ArrayBuffer(8)} onLocatorChange={() => reportFirstContentRendered(itemId)} />)
+
+    await waitFor(() => expect(renderCalls).toHaveLength(1))
+    expect(firstOpenSnapshot()).toBe(false)
+    await act(async () => { finishRendering() })
+    expect(firstOpenSnapshot()).toBe(true)
   })
 
   it("keeps the device-pixel-ratio transform and backing store size", async () => {

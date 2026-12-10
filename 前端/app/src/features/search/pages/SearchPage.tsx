@@ -7,7 +7,8 @@ import { TrendingBoard } from "../components/TrendingBoard"
 import { getHavenClientMode } from "@/lib/ipc/runtime"
 import { HavenError } from "@/lib/ipc/errors"
 import { ArtworkImage } from "@/components/ui/haven/ArtworkImage"
-import { defaultCoverCategoryForMediaType, type DefaultCoverCategory } from "@/lib/default-cover"
+import { defaultCoverCategoryForMediaType } from "@/lib/default-cover"
+import type { ContentCategory } from "@/lib/ipc/generated/wire"
 import { resolveSearchRuntimeState } from "../lib/search-runtime-state"
 import { SourceCandidates } from "../components/SourceCandidates"
 import {
@@ -42,15 +43,6 @@ type LocalSearchStatus = "idle" | "loading" | "success" | "error"
 // COMPONENT
 // ==========================================
 
-function useDebouncedValue<T>(value: T, delay: number): T {
-  const [debounced, setDebounced] = useState(value)
-  useEffect(() => {
-    const id = window.setTimeout(() => setDebounced(value), delay)
-    return () => window.clearTimeout(id)
-  }, [value, delay])
-  return debounced
-}
-
 export function SearchPage() {
   const navigate = useNavigate()
   const [searchParams, setSearchParams] = useSearchParams()
@@ -61,7 +53,6 @@ export function SearchPage() {
   const submittedQuery = queryParam.trim()
   const hasSubmittedQuery = submittedQuery.length > 0
   const [searchValue, setSearchValue] = useState(queryParam)
-  const debouncedSearchValue = useDebouncedValue(searchValue, 300)
   const searchInputTooLong = Array.from(searchValue.trim()).length > 200
   const searchRuntimeState = resolveSearchRuntimeState(clientMode, submittedQuery)
   const localMode = searchRuntimeState === "ready_empty" || searchRuntimeState === "ready_query"
@@ -71,6 +62,11 @@ export function SearchPage() {
   const [historyLoaded, setHistoryLoaded] = useState(false)
   const [historyLoadFailed, setHistoryLoadFailed] = useState(false)
   const [historyRetryRevision, setHistoryRetryRevision] = useState(0)
+  const [historyBusy, setHistoryBusy] = useState(false)
+  const historyPending = useRef(false)
+  const historyGeneration = useRef(0)
+  const historyWriteQueue = useRef<Promise<unknown>>(Promise.resolve())
+  const [historyActionError, setHistoryActionError] = useState<{ term?: string } | null>(null)
   const [filterType, setFilterType] = useState<ResultFilter>(() => parseFilter(categoryParam))
   const [sortMode, setSortMode] = useState<SortMode>(() => parseSort(sortParam))
   const [localStatus, setLocalStatus] = useState<LocalSearchStatus>("idle")
@@ -86,6 +82,7 @@ export function SearchPage() {
   // 隐私开关与历史列表分开读取：历史列表会触发遗留迁移（写 SQLite），
   // 只有在隐私状态已确认为开启之后才允许发起，避免在未知隐私时产生隐式写入。
   useEffect(() => {
+    const historyVersion = ++historyGeneration.current
     if (clientMode === "unavailable") {
       setHistory([])
       setHistoryEnabled(false)
@@ -108,10 +105,10 @@ export function SearchPage() {
         }
         try {
           const terms = await listSearchHistory()
-          if (!active) return
+          if (!active || historyGeneration.current !== historyVersion) return
           setHistory(terms)
         } catch {
-          if (!active) return
+          if (!active || historyGeneration.current !== historyVersion) return
           setHistory([])
           setHistoryLoadFailed(true)
         }
@@ -126,6 +123,7 @@ export function SearchPage() {
       })
     return () => {
       active = false
+      historyGeneration.current += 1
     }
   }, [clientMode, historyRetryRevision])
 
@@ -168,30 +166,7 @@ export function SearchPage() {
     return () => controller.abort()
   }, [filterType, localMode, retryRevision, submittedQuery])
 
-  // 防抖：输入 300ms 后自动提交（AbortController 已在 localMode effect 中处理取消）。
-  // 输入法组词期间不提交。compositionEnd 后（isComposing 变 false）只会在防抖值
-  // 已等于当前输入时提交：避免把组词前 300ms 内的旧拼音/旧中间值提交上去。
-  const debouncedCommittedRef = useRef<string>(submittedQuery)
-  const isComposingRef = useRef(isComposing)
-  isComposingRef.current = isComposing
-  const searchValueRef = useRef(searchValue)
-  searchValueRef.current = searchValue
-  useEffect(() => {
-    // 组合结束后仍等待最终输入稳定，不读取事件之前的中间值。
-    if (isComposingRef.current) return
-    if (debouncedSearchValue !== searchValueRef.current) return
-    const trimmed = debouncedSearchValue.trim()
-    if (trimmed && trimmed !== debouncedCommittedRef.current && trimmed !== submittedQuery) {
-      debouncedCommittedRef.current = trimmed
-      commitSearch(trimmed)
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [debouncedSearchValue, isComposing])
-
-  useEffect(() => {
-    debouncedCommittedRef.current = submittedQuery
-  }, [submittedQuery])
-
+  // 外部来源查询只由明确提交触发，输入过程只更新草稿与历史联想。
   // 清空输入、按 Escape、按清除按钮必须同一语义：同时移除 URL 的 q，
   // 否则输入框已空但旧提交结果与发现区会同时出现。
   const clearSubmittedQuery = () => {
@@ -211,6 +186,15 @@ export function SearchPage() {
     if (!value.trim()) clearSubmittedQuery()
   }
 
+  const enqueueHistoryMutation = (action: () => Promise<string[]>) => {
+    const result = historyWriteQueue.current.then(action, action)
+    historyWriteQueue.current = result.catch(() => undefined)
+    return result
+  }
+  const recordHistory = (term: string) => {
+    const version = ++historyGeneration.current
+    void enqueueHistoryMutation(() => recordSearchHistory(term)).then((terms) => { if (historyGeneration.current === version) setHistory(terms) }).catch(() => undefined)
+  }
   const commitSearch = (value: string) => {
     const trimmed = value.trim()
     if (!trimmed) {
@@ -221,7 +205,7 @@ export function SearchPage() {
     if (Array.from(trimmed).length > 200) return
     // 设置读取完成前不产生隐式写入，避免用户在冷启动窗口中绕过已关闭的搜索历史开关。
     if (historyLoaded && historyEnabled) {
-      void recordSearchHistory(trimmed).then(setHistory).catch(() => undefined)
+      recordHistory(trimmed)
     }
     setSearchValue(trimmed)
     setSearchParams(
@@ -232,30 +216,43 @@ export function SearchPage() {
       },
       { replace: true }
     )
-    // 同关键词的显式提交不会改变 query，来源搜索需要一次显式重查信号；
+    // 同词显式重搜也要重新读本地库；来源重试信号仍由来源自己的忙碌状态裁决。
     // 关键词变化时由 query 变化驱动，不能再叠加信号（防抖提交时 URL 尚未更新，
     // 也不能发信号）。进行中的来源搜索会忽略该信号（见 SourceCandidates 的忙碌判定）。
     if (trimmed === submittedQuery) {
+      setRetryRevision((current) => current + 1)
       setSourceRetryRevision((current) => current + 1)
     }
   }
 
-  const handleClearHistory = () => {
-    void clearSearchHistory().then(setHistory).catch(() => undefined)
+  const changeHistory = async (term?: string) => {
+    if (historyPending.current) return
+    historyPending.current = true
+    const version = ++historyGeneration.current
+    setHistoryBusy(true)
+    setHistoryActionError(null)
+    try { const terms = await enqueueHistoryMutation(() => term === undefined ? clearSearchHistory() : removeSearchHistory(term)); if (historyGeneration.current === version) setHistory(terms) }
+    catch { if (historyGeneration.current === version) setHistoryActionError({ term }) }
+    finally { historyPending.current = false; setHistoryBusy(false) }
   }
-
-  const handleRemoveItem = (itemToRemove: string) => {
-    void removeSearchHistory(itemToRemove).then(setHistory).catch(() => undefined)
-  }
+  const handleClearHistory = () => { void changeHistory() }
+  const handleRemoveItem = (term: string) => { void changeHistory(term) }
 
   const handleItemClick = (item: string) => {
     setSearchValue(item)
     commitSearch(item)
   }
 
-  const openBoardItem = (title: string) => {
-    setSearchValue(title)
-    commitSearch(title)
+  const openBoardItem = (title: string, category: ContentCategory) => {
+    const trimmed = title.trim()
+    setSearchValue(trimmed)
+    if (historyLoaded && historyEnabled) recordHistory(trimmed)
+    setSearchParams((previous) => {
+      const next = new URLSearchParams(previous)
+      next.set("category", category)
+      next.set("q", trimmed)
+      return next
+    }, { replace: true })
   }
 
   const cycleSortMode = () => {
@@ -326,6 +323,19 @@ export function SearchPage() {
         onBlurCapture={handleSearchControlsBlur}
       >
         <SearchBar
+          leadingControl={<select
+            aria-label="搜索分类"
+            value={filterType}
+            disabled={clientMode === "unavailable"}
+            onChange={(event) => changeFilterType(parseFilter(event.target.value))}
+            className="h-[56px] w-[112px] shrink-0 cursor-pointer rounded-[16px] border border-neutral-300 bg-white px-[16px] text-[15px] font-medium text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-neutral-500 disabled:opacity-50 dark:border-neutral-600 dark:bg-neutral-900 dark:text-white md:h-[64px] md:w-[128px]"
+          >
+            <option value="all">全部</option>
+            <option value="video">影视</option>
+            <option value="book">图书</option>
+            <option value="comic">漫画</option>
+            <option value="periodical">报刊</option>
+          </select>}
           value={searchValue}
           onChange={(e) => handleSearchValueChange(e.target.value)}
           onCompositionChange={(composing, value) => {
@@ -345,8 +355,9 @@ export function SearchPage() {
             setShowSuggest(true)
           }}
           disabled={clientMode === "unavailable"}
-          placeholder={clientMode === "unavailable" ? "搜索服务未启用" : "搜索本地媒体库"}
+          placeholder={clientMode === "unavailable" ? "搜索服务未启用" : "搜索媒体库和已启用的在线来源"}
         />
+        {clientMode !== "unavailable" && <p className="mt-1 px-6 text-xs text-muted-foreground">{clientMode === "mock" ? "浏览器预览只演示检索流程，不会向在线来源发送搜索词。" : "提交后，搜索词也会发送给已启用的在线来源。"}</p>}
         {searchInputTooLong && <p role="alert" className="mt-2 px-6 text-sm text-destructive">搜索词过长，请缩短到 200 个字符以内。</p>}
         {historyLoadFailed && (
           <div role="alert" className="mt-2 flex items-center gap-3 px-6 text-xs text-muted-foreground">
@@ -400,15 +411,24 @@ export function SearchPage() {
             onClear={handleClearHistory}
             onRemoveItem={handleRemoveItem}
             onItemClick={handleItemClick}
+            busy={historyBusy}
           />
         </div>
       )}
+      {historyActionError && <p role="alert" className="mx-auto flex w-full max-w-5xl items-center gap-[12px] text-sm">
+        搜索历史未能删除，原记录仍保留。
+        <button type="button" disabled={historyBusy} onClick={() => void changeHistory(historyActionError.term)} className="font-semibold underline disabled:opacity-40">重试删除</button>
+      </p>}
       {clientMode === "tauri" && searchRuntimeState === "ready_empty" && historyLoaded && history.length === 0 && (
         <LocalSearchEmpty />
       )}
-      {searchValue.trim() === "" && (
-        <TrendingBoardsFromBackend onOpenItem={openBoardItem} />
+      {searchValue.trim() === "" && filterType !== "periodical" && (
+        <TrendingBoardsFromBackend category={filterType} onOpenItem={openBoardItem} />
       )}
+      {searchValue.trim() === "" && filterType === "periodical" && <div className="mx-auto w-full max-w-5xl rounded-[16px] border border-border p-[24px]">
+        <p className="font-semibold">搜索{FILTER_OPTIONS.find((option) => option.id === filterType)?.label}</p>
+        <p className="mt-[8px] text-sm text-muted-foreground">输入作品名称，按 Enter 或点击搜索，查询媒体库与已启用来源。</p>
+      </div>}
 
       {searchRuntimeState === "ready_query" && (
         <>
@@ -443,8 +463,9 @@ export function SearchPage() {
   )
 }
 
-function TrendingBoardsFromBackend({ onOpenItem }: { onOpenItem: (title: string) => void }) {
+function TrendingBoardsFromBackend({ category, onOpenItem }: { category: SearchCategory; onOpenItem: (title: string, category: ContentCategory) => void }) {
   const { boards, status, error, retry, retryAvailableAt } = useTrendingBoards(true)
+  const visibleBoards = boards?.boards.filter((board) => category === "all" || board.category === category) ?? []
   const loading = status === "loading" && !boards?.boards.length
   const refreshing = status === "refreshing"
 
@@ -452,7 +473,7 @@ function TrendingBoardsFromBackend({ onOpenItem }: { onOpenItem: (title: string)
     return (
       <section className="w-full flex flex-col gap-6 max-w-[1600px] mx-auto">
         <h2 className="text-xl font-bold tracking-tight">热门排行</h2>
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6">
+        <div className="search-trending-grid">
           {Array.from({ length: 4 }).map((_, i) => (
             <div key={i} className="flex flex-col bg-white dark:bg-zinc-900 rounded-3xl p-6 shadow-sm border border-black/5 dark:border-white/5 animate-pulse">
               <div className="h-6 w-24 bg-muted rounded mb-6" />
@@ -467,7 +488,7 @@ function TrendingBoardsFromBackend({ onOpenItem }: { onOpenItem: (title: string)
     )
   }
 
-  if (!boards || boards.boards.length === 0) {
+  if (visibleBoards.length === 0) {
     return (
       <section className="w-full flex flex-col gap-6 max-w-[1600px] mx-auto">
         <h2 className="text-xl font-bold tracking-tight">热门排行</h2>
@@ -490,8 +511,8 @@ function TrendingBoardsFromBackend({ onOpenItem }: { onOpenItem: (title: string)
         <h2 className="text-xl font-bold tracking-tight">热门排行</h2>
         {refreshing && <span className="text-xs font-normal text-muted-foreground">正在更新</span>}
       </div>
-      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6">
-        {boards.boards.map((board) => (
+      <div className={`search-trending-grid${visibleBoards.length === 1 ? " search-trending-grid--single" : ""}`}>
+        {visibleBoards.map((board) => (
           <TrendingBoard
             key={board.boardId}
             title={board.title}
@@ -502,9 +523,9 @@ function TrendingBoardsFromBackend({ onOpenItem }: { onOpenItem: (title: string)
               description: item.description,
               imageUrl: item.posterUri,
               statusBadge: item.statusBadge ?? undefined,
-              fallbackCategory: trendingCoverCategory(board.boardId),
+              fallbackCategory: board.category === "periodical" ? "article" : board.category,
               fallbackSeed: `${board.boardId}:${index}`,
-              onClick: () => onOpenItem(item.title),
+              onClick: () => onOpenItem(item.title, board.category),
             }))}
           />
         ))}
@@ -528,8 +549,8 @@ function LocalSearchEmpty() {
   return (
     <section className="mx-auto flex min-h-[256px] w-full max-w-[1200px] flex-col items-center justify-center text-center">
       <Search className="h-8 w-8 text-muted-foreground" aria-hidden="true" />
-      <p className="mt-[16px] text-sm font-semibold text-foreground">搜索本地媒体库</p>
-      <p className="mt-[8px] text-xs text-muted-foreground">输入作品标题或原名，按 Enter 查看结果。</p>
+      <p className="mt-[16px] text-sm font-semibold text-foreground">搜索媒体库和已启用的在线来源</p>
+      <p className="mt-[8px] text-xs text-muted-foreground">提交后会将搜索词发给已启用的在线来源。</p>
     </section>
   )
 }
@@ -752,12 +773,4 @@ function LocalSearchResultCard({ item, onOpen }: { item: LocalSearchResult; onOp
       <ChevronRight className="search-result-card__chevron" size={16} aria-hidden="true" />
     </article>
   )
-}
-
-function trendingCoverCategory(boardId: string): DefaultCoverCategory {
-  const normalized = boardId.toLocaleLowerCase()
-  if (normalized.includes("comic") || normalized.includes("manga")) return "comic"
-  if (normalized.includes("book") || normalized.includes("novel")) return "book"
-  if (normalized.includes("article") || normalized.includes("periodical") || normalized.includes("magazine")) return "article"
-  return "video"
 }

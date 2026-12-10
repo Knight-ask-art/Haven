@@ -297,6 +297,8 @@ impl TvboxExt {
 /// 一条站点。结构化字段之外，整行原始 JSON 也保留在后端。
 #[derive(Clone, PartialEq)]
 pub struct TvboxSite {
+    /// One-based ordinal in the original sites array, including skipped rows.
+    row_ordinal: usize,
     /// 已过滤的展示名；命中敏感形态或 URL 形态时为 `None`（原文仍在保留行里）。
     pub name: Option<String>,
     /// 站点 api。可能是 http(s) 端点，也可能是 `csp_*` spider 名；仅后端使用。
@@ -317,6 +319,9 @@ pub struct TvboxSite {
 }
 
 impl TvboxSite {
+    pub fn row_ordinal(&self) -> usize {
+        self.row_ordinal
+    }
     /// 整行原始 JSON（含未知字段与敏感值）。仅后端使用。
     pub fn retained_row(&self) -> &Value {
         &self.raw
@@ -785,6 +790,7 @@ fn parse_site_row(row: &Map<String, Value>, index: usize) -> Result<TvboxSite, A
     let ext = row.get("ext").map(parse_ext);
     let api = text_field(row, "api");
     Ok(TvboxSite {
+        row_ordinal: index + 1,
         name: label_field(row, "name"),
         raw_type: row.get("type").map(TvboxRawType::from_value),
         kind: classify_site(api.as_deref(), ext.as_ref()),

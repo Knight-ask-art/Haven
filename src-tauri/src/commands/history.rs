@@ -7,7 +7,6 @@ use haven_application::wire::{ErrorDto, HistoryEntryDto, HistoryListRequest};
 use crate::ipc::{run_blocking, to_error_dto};
 use crate::state::AppState;
 
-#[cfg(test)]
 use haven_domain::ids::HistoryEntryId;
 
 const DEFAULT_LIMIT: u32 = 50;
@@ -19,7 +18,7 @@ pub async fn run_history_list(
     let limit = request.limit.unwrap_or(DEFAULT_LIMIT);
     state
         .history
-        .recent(limit)
+        .recent_page(limit, request.offset.unwrap_or_default())
         .await
         .map_err(|e| to_error_dto(&e))
 }
@@ -43,8 +42,20 @@ pub async fn history_clear(state: State<'_, AppState>) -> Result<(), ErrorDto> {
     run_blocking(move || async move { run_history_clear(&state).await }).await
 }
 
+#[tauri::command]
+pub async fn history_delete(
+    state: State<'_, AppState>,
+    history_entry_id: String,
+) -> Result<bool, ErrorDto> {
+    let id = parse_canonical_history_id(&history_entry_id)?;
+    let state = (*state.inner()).clone();
+    run_blocking(
+        move || async move { state.history.delete(id).await.map_err(|e| to_error_dto(&e)) },
+    )
+    .await
+}
+
 /// 解析并强制要求 canonical 文本，避免同一 ID 通过多种字符串形态进入 IPC。
-#[cfg(test)]
 fn parse_canonical_history_id(value: &str) -> Result<HistoryEntryId, ErrorDto> {
     let id: HistoryEntryId = value.parse().map_err(|_| ErrorDto {
         code: "INVALID_ID".into(),
@@ -71,9 +82,15 @@ mod tests {
         let state = AppState::new(Arc::new(
             haven_infrastructure::Db::open_in_memory().unwrap(),
         ));
-        let result = run_history_list(&state, HistoryListRequest { limit: None })
-            .await
-            .unwrap();
+        let result = run_history_list(
+            &state,
+            HistoryListRequest {
+                limit: None,
+                offset: None,
+            },
+        )
+        .await
+        .unwrap();
         assert!(result.is_empty());
     }
 

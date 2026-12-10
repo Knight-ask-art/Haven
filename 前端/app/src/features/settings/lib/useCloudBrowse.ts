@@ -45,8 +45,11 @@ export function useCloudBrowse(accountId: string, locationId: string | undefined
   }
 
   const openRoot = (seed?: string) => read(() => locationId ? cloudStorageGateway.location(locationId) : cloudStorageGateway.root(accountId), [], seed)
-  // 错误恢复从子目录返回 root 时是导航；当前就在 root 时保留用户草稿。
-  const root = () => openRoot(!locationId && trail.length > 1 ? ROOT_NAME : undefined)
+  // Error recovery is deliberate navigation: retain the editable name even if
+  // the current folder handle cannot be reused.
+  const root = (preserveDraft = false) => openRoot(!preserveDraft && !locationId && trail.length > 1 ? ROOT_NAME : undefined)
+  const expiredHandle = error?.code === "CLOUD_BROWSE_HANDLE_EXPIRED" || error?.code === "CLOUD_BROWSE_HANDLE_INVALID"
+
   useEffect(() => {
     alive.current = true
     void openRoot(locationId ? undefined : ROOT_NAME)
@@ -66,6 +69,7 @@ export function useCloudBrowse(accountId: string, locationId: string | undefined
     return read(() => cloudStorageGateway.folder(crumb.handle!), trail.slice(0, index + 1), crumb.name)
   }
   const reload = () => {
+    if (expiredHandle && !locationId && trail.length > 1) return
     if (locationId || trail.length <= 1) return root()
     const current = trail.at(-1)!
     return read(() => cloudStorageGateway.folder(current.handle!), trail)
@@ -79,7 +83,7 @@ export function useCloudBrowse(accountId: string, locationId: string | undefined
   }
 
   const register = async () => {
-    if (lock.current || locationId || !page?.folderHandle || !displayName.trim()) return
+    if (lock.current || locationId || expiredHandle || !page?.folderHandle || !displayName.trim()) return
     lock.current = true; setBusy(true); setError(null)
     try {
       const id = await cloudStorageGateway.register({ folderHandle: page.folderHandle, displayName: displayName.trim() })
@@ -96,5 +100,5 @@ export function useCloudBrowse(accountId: string, locationId: string | undefined
     } catch (failure) { if (alive.current) setError(toHavenError(failure)) }
     finally { lock.current = false; if (alive.current) setBusy(false) }
   }
-  return { page, trail, error, busy, notice, displayName, setDisplayName, root, enter, ascend, reload, next, register, importPdf }
+  return { page, trail, error, busy, notice, expiredHandle, displayName, setDisplayName, root, enter, ascend, reload, next, register, importPdf }
 }

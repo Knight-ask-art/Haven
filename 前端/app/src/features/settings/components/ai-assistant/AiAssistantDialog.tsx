@@ -3,8 +3,12 @@ import type { FormEvent, KeyboardEvent as ReactKeyboardEvent, ReactNode } from "
 import { createPortal } from "react-dom"
 import {
   Activity,
+  ArrowLeft,
   ArrowRight,
+  ArrowUp,
+  ArrowUpRight,
   Check,
+  ChevronDown,
   ChevronRight,
   Clock3,
   CircleAlert,
@@ -31,11 +35,20 @@ import type {
   PreferenceReadingPatchDto,
   AgentSettingsProposalApproveResultDto,
   AgentSettingsProposalGetResultDto,
+  AgentTraceEventDto,
 } from "@/lib/ipc/generated/wire"
 import type { SettingsSectionWire } from "@/lib/ipc/settings-wire"
 import { guardAiSettingsRecommendation } from "@/lib/ipc/ai-recommendation-wire"
 import { useAiProposalHistory } from "../../lib/useAiProposalHistory"
+import { useAiConversations } from "../../lib/useAiConversations"
+import {
+  conversationPayload,
+  conversationTitle,
+  payloadFromConversation,
+  restoredMessages,
+} from "../../lib/ai-conversation-snapshot"
 import "./ai-assistant.css"
+import { RecordedTrace } from "./RecordedTrace"
 
 /**
  * 栖伴（Haven 智能体，前端第一阶段）。
@@ -118,6 +131,20 @@ export type AiAssistantAgentClient = {
   agentSettingsProposalReject: HavenClientShape["agentSettingsProposalReject"]
   agentSettingsProposalList?: HavenClientShape["agentSettingsProposalList"]
   aiSettingsRecommendationGenerate?: HavenClientShape["aiSettingsRecommendationGenerate"]
+  /**
+   * 会话执行轨迹（可选）。读取的是**当前选中会话**的轨迹：会话 id 就是 Agent
+   * session id，因此"轨迹属于哪个会话"是结构事实，而不是页面的约定。
+   */
+  agentTraceGet?: HavenClientShape["agentTraceGet"]
+  /**
+   * 会话历史通道（UX-03）。五条命令由 `supportsConversationHistory` 一起判定：
+   * 缺任何一条都退回"仅本次打开期间保留"，绝不半持久化。
+   */
+  aiConversationList?: HavenClientShape["aiConversationList"]
+  aiConversationGet?: HavenClientShape["aiConversationGet"]
+  aiConversationSave?: HavenClientShape["aiConversationSave"]
+  aiConversationDelete?: HavenClientShape["aiConversationDelete"]
+  aiConversationClear?: HavenClientShape["aiConversationClear"]
 }
 type HavenClientShape = import("@/lib/ipc/client").HavenClient
 
@@ -145,6 +172,10 @@ export interface AiAssistantDialogProps {
   profileId?: string | null
   /** Profile initialization is owned by the settings controller. */
   providerLoading?: boolean
+  /** 只读状态摘要（例如「自建网关 · gpt-4o-mini」），由设置控制器透传，不构成第二事实源。 */
+  providerSummary?: string | null
+  /** 当前所选配置是否已启用并选定了模型，仅用于状态指示点。 */
+  providerReady?: boolean
   /**
    * 一次**成功写入**后通知外层失效：只回传受影响的分区名（来自提案 / 回执契约），
    * 不回传回执里的 before/after 值。外层必须据此回源读取 authoritative 快照。
@@ -182,6 +213,13 @@ type AiAssistantTurnStatus =
   | "proposal"
   | "rejected"
   | "applied"
+  /**
+   * 从本机快照恢复时发现这一轮只有用户消息、没有助手回复（进程在生成中途退出）。
+   *
+   * 它不是 `drafting`：界面必须如实说"已中断"，并给出显式的重试入口，而不是
+   * 永远转圈，也不会在读取快照时自动重发请求。
+   */
+  | "interrupted"
   | AiAssistantBlockedKind
 type AiAssistantProposalStatus = "pending" | "rejected" | "applied" | AiAssistantBlockedKind
 /**
@@ -232,12 +270,23 @@ interface AiAssistantMessage {
   id: string
   role: "user" | "assistant"
   text: string
+  redacted?: boolean
+  /**
+   * 这一条消息所属轮次的请求 id。
+   *
+   * 欢迎语没有它——欢迎语不是会话事实，因此不会被写入本机会话历史。持久化时轮次
+   * 按这个 id 分组，所以同一轮的用户消息与所有助手消息必须共用同一个值。
+   */
+  requestId?: string
   /** 提案作为对话消息附件，而不是独立事实源。 */
   proposalId?: string
   tone?: "default" | "warning"
 }
 
 interface AiAssistantState {
+  conversationId: string
+  /** 当前轮次的请求 id；`null` 表示还没有发出任何一轮。 */
+  requestId: string | null
   turn: number
   status: AiAssistantTurnStatus
   /** 已完成（或正在执行）的轨迹节点数量；最后一个节点由用户批准驱动，不在这里推进。 */
@@ -264,10 +313,10 @@ interface AiAssistantTraceStep {
 
 type AiAssistantAction =
   | { type: "reset" }
+  | { type: "restore-conversation"; snapshot: AiAssistantState }
   | { type: "history-loaded"; items: AgentSettingsProposalGetResultDto[]; mock: boolean; append: boolean }
-  | { type: "submit"; prompt: string }
-  | { type: "answer"; prompt: string; text: string }
-  | { type: "advance-trace" }
+  | { type: "submit"; prompt: string; requestId: string }
+  | { type: "answer"; prompt: string; text: string; requestId: string }
   | { type: "proposal-ready"; draft: AiAssistantProposalDraft; digestPreview: boolean; mock: boolean; template: boolean }
   | { type: "proposal-failed"; message: string }
   // 提案动作一律带上被点击卡片的 proposalId：连续生成多份 pending 提案时，
@@ -276,6 +325,21 @@ type AiAssistantAction =
   | { type: "reject-failed"; proposalId: string; message: string }
   | { type: "apply-applied"; proposalId: string; receipt: AiAssistantReceipt }
   | { type: "apply-blocked"; proposalId: string; kind: AiAssistantBlockedKind; message: string }
+  /**
+   * 从本机快照恢复会话。
+   *
+   * 只还原**展示状态**：消息文本、轮次归属与提案 id。它不还原任何批准能力——
+   * 提案卡片状态仍由 `history-loaded` 从权威 setting_proposals 回读。
+   * `pendingRequestId` 非空时把状态落到 `interrupted`，由用户显式选择重试。
+   */
+  | {
+      type: "restore-snapshot"
+      conversationId: string
+      messages: AiAssistantMessage[]
+      pendingRequestId: string | null
+    }
+  /** 从快照恢复后确认重试那一轮：把消息重新交给既有的 drafting 流程。 */
+  | { type: "retry-interrupted"; prompt: string; requestId: string }
 
 /**
  * 本阶段唯一接线的确定性意图：阅读排版优化。
@@ -424,7 +488,7 @@ function settingValueLabel(value: string): string {
  */
 async function buildAgentProposal(
   client: AiAssistantAgentClient,
-  input: { profileId: string | null; userIntent: string; mock: boolean },
+  input: { profileId: string | null; userIntent: string; mock: boolean; sessionId: string; requestId: string },
 ): Promise<AiAssistantProposalDraft> {
   const context = await client.agentSettingsContextGet()
   if (!context.capabilities.capabilities.settingsRead) {
@@ -452,8 +516,8 @@ async function buildAgentProposal(
     // 只提交你的原话与上下文锚点：模型、凭据、endpoint 都由后端按 profileId 解析。
     const request: AiSettingsRecommendationGenerateRequest = {
       profileId: input.profileId,
-      sessionId: cryptoRandomUuid(),
-      requestId: cryptoRandomUuid(),
+      sessionId: input.sessionId,
+      requestId: input.requestId,
       userIntent: input.userIntent,
       contextId: context.contextId,
       contextHash: context.contextHash,
@@ -503,8 +567,8 @@ async function buildAgentProposal(
   // 确定性意图模板：**不是模型输出**。真正生效的 proposal、canonical digest、Diff
   // 与回执仍由 Rust Application/Domain 生成并校验；这里只是页面侧的固定改动。
   const proposal = await client.agentSettingsProposalCreate({
-    sessionId: cryptoRandomUuid(),
-    requestId: cryptoRandomUuid(),
+    sessionId: input.sessionId,
+    requestId: input.requestId,
     contextId: context.contextId,
     contextHash: context.contextHash,
     baseRevision: context.revision,
@@ -555,24 +619,6 @@ const VIEW_TABS: Array<{ id: AiAssistantView; label: string; icon: ReactNode }> 
 ]
 
 const TRACE_STEPS: AiAssistantTraceStep[] = [
-  {
-    id: "device-capability",
-    title: "读取设备能力",
-    description: "确认本机可用的阅读与渲染能力。",
-    meta: [{ label: "范围", value: "仅本机" }, { label: "访问", value: "只读" }],
-  },
-  {
-    id: "settings-snapshot",
-    title: "读取设置快照",
-    description: "读取当前生效的设置版本，作为提案基线。",
-    meta: [{ label: "来源", value: "本机设置" }, { label: "访问", value: "只读" }],
-  },
-  {
-    id: "reading-preference",
-    title: "读取阅读偏好",
-    description: "读取全局默认与当前资源覆盖之间的传播关系。",
-    meta: [{ label: "优先级", value: "本资源 → 版本 → 全局" }, { label: "访问", value: "只读" }],
-  },
   {
     id: "proposal",
     title: "生成设置提案",
@@ -645,6 +691,36 @@ const QUICK_ACTIONS: Array<{ id: string; label: string; prompt: string }> = [
   { id: "capability", label: "当前能改什么", prompt: "当前能改什么设置" },
 ]
 
+const WELCOME_STARTERS: Array<{
+  id: string
+  ariaLabel: string
+  title: string
+  description: string
+  prompt: string
+}> = [
+  {
+    id: "optimize-reading",
+    ariaLabel: "优化阅读",
+    title: "优化阅读",
+    description: "放大正文字号与行高，收窄版心",
+    prompt: "优化阅读",
+  },
+  {
+    id: "night-reading",
+    ariaLabel: "夜间阅读更柔和",
+    title: "夜间阅读更柔和",
+    description: "调整阅读排版与护眼方案，减轻暗光疲劳",
+    prompt: "帮我调整适合夜间阅读的排版，减轻暗光疲劳",
+  },
+  {
+    id: "capability",
+    ariaLabel: "当前能改什么",
+    title: "查看当前能力边界",
+    description: "了解栖伴目前支持哪些设置提案",
+    prompt: "当前能改什么设置",
+  },
+]
+
 /** 仅用于固定模板预览；真实 Provider 接收用户原话，由后端的阅读 patch 契约限制能力。 */
 const READING_INTENT_KEYWORDS = ["阅读", "排版", "字体", "字号", "行高", "正文宽度", "优化"]
 
@@ -691,6 +767,8 @@ export function createPreviewProposal(turn: number): AiAssistantProposalDraft {
 
 function createInitialState(): AiAssistantState {
   return {
+    conversationId: cryptoRandomUuid(),
+    requestId: null,
     turn: 0,
     status: "idle",
     traceRevealed: 0,
@@ -727,6 +805,22 @@ function canRejectProposal(record: AiAssistantProposalRecord): boolean {
   return record.status === "pending" || record.status === "conflict"
 }
 
+/**
+ * 当前状态里"已中断"的那一轮（只有用户消息、没有助手回复）。
+ *
+ * 与 `ai-conversation-snapshot.interruptedTurn` 同一判定，只是输入是界面状态而不是
+ * 持久化 DTO；重试按钮用它拿到原文，读取快照本身永远不会自动重发请求。
+ */
+function interruptedTurnOf(
+  state: Pick<AiAssistantState, "requestId" | "messages">,
+): { requestId: string; text: string; redacted: boolean } | null {
+  if (state.requestId === null) return null
+  const turn = state.messages.filter((message) => message.requestId === state.requestId)
+  const last = turn.at(-1)
+  if (!last || last.role !== "user") return null
+  return { requestId: state.requestId, text: last.text, redacted: last.redacted === true }
+}
+
 function rejectableProposalOf(state: AiAssistantState, proposalId: string): AiAssistantProposalRecord | null {
   const record = state.proposals.find((proposal) => proposal.id === proposalId) ?? null
   return record && canRejectProposal(record) ? record : null
@@ -734,6 +828,16 @@ function rejectableProposalOf(state: AiAssistantState, proposalId: string): AiAs
 
 function reducer(state: AiAssistantState, action: AiAssistantAction): AiAssistantState {
   switch (action.type) {
+    case "restore-conversation": {
+      const snapshot = action.snapshot
+      const latest = state.proposals.find((proposal) => proposal.id === snapshot.latestProposalId)
+      return {
+        ...snapshot,
+        turn: Math.max(state.turn, snapshot.turn),
+        proposals: state.proposals,
+        status: latest ? latest.status === "pending" ? "proposal" : latest.status : snapshot.status,
+      }
+    }
     case "history-loaded": {
       const recovered = action.items.map(({ proposal, receipt }): AiAssistantProposalRecord => {
         const existing = state.proposals.find((item) => item.id === proposal.proposalId)
@@ -775,47 +879,76 @@ function reducer(state: AiAssistantState, action: AiAssistantAction): AiAssistan
       }
     }
     case "reset":
-      // 新会话只清空当前对话内容；提案记录和最近一条成功执行轨迹仍可从历史中查看。
+      // 新会话不继承上一会话的执行状态；提案历史独立保留。
       // turn 保持单调递增，避免新会话复用上一轮请求的归属编号。
       {
-        const keepTrace = state.status !== "idle" && state.status !== "failed" && state.traceRevealed > 0
         return {
           ...createInitialState(),
           turn: state.turn,
           proposals: state.proposals,
-          status: keepTrace ? state.status : "idle",
-          traceRevealed: keepTrace ? state.traceRevealed : 0,
-          latestProposalId: keepTrace ? state.latestProposalId : null,
         }
       }
-    case "submit": {
+    case "restore-snapshot": {
+      // 只还原展示状态：消息、轮次归属与提案关联 id。提案卡片状态不从这里来
+      // （它由 history-loaded 回读权威提案），因此恢复快照永远不会"批准"任何东西。
+      // 在途轮次落到 `interrupted`，由用户显式点击重试；读取本身不重放请求。
+      return {
+        ...state,
+        conversationId: action.conversationId,
+        requestId: action.pendingRequestId,
+        turn: Math.max(state.turn, action.messages.filter((message) => message.role === "user").length),
+        status: action.pendingRequestId === null ? "idle" : "interrupted",
+        traceRevealed: 0,
+        latestProposalId: null,
+        errorMessage: null,
+        failedStage: null,
+        messages: action.messages,
+      }
+    }
+    case "retry-interrupted": {
+      // 重试是**用户显式动作**产生的新一次提交：复用同一轮的消息与身份，但重新进入
+      // drafting，由既有的「每轮至多发一次请求」逻辑接管（turn 递增以区分新旧轮次）。
       const turn = state.turn + 1
       return {
         ...state,
+        requestId: action.requestId,
         turn,
         status: "drafting",
         traceRevealed: 0,
         latestProposalId: null,
         errorMessage: null,
         failedStage: null,
-        messages: [...state.messages, { id: `m-${turn}-user`, role: "user", text: action.prompt }],
+      }
+    }
+    case "submit": {
+      const turn = state.turn + 1
+      return {
+        ...state,
+        requestId: action.requestId,
+        turn,
+        status: "drafting",
+        traceRevealed: 0,
+        latestProposalId: null,
+        errorMessage: null,
+        failedStage: null,
+        messages: [
+          ...state.messages,
+          { id: `m-${turn}-user`, role: "user", text: action.prompt, requestId: action.requestId },
+        ],
       }
     }
     case "answer": {
       const turn = state.turn + 1
       return {
         ...state,
+        requestId: action.requestId,
         turn,
         messages: [
           ...state.messages,
-          { id: `m-${turn}-user`, role: "user", text: action.prompt },
-          { id: `m-${turn}-answer`, role: "assistant", text: action.text },
+          { id: `m-${turn}-user`, role: "user", text: action.prompt, requestId: action.requestId },
+          { id: `m-${turn}-answer`, role: "assistant", text: action.text, requestId: action.requestId },
         ],
       }
-    }
-    case "advance-trace": {
-      if (state.status !== "drafting") return state
-      return { ...state, traceRevealed: Math.min(state.traceRevealed + 1, TRACE_READY_REVEALED) }
     }
     case "proposal-ready": {
       const record: AiAssistantProposalRecord = {
@@ -837,7 +970,13 @@ function reducer(state: AiAssistantState, action: AiAssistantAction): AiAssistan
         proposals: [record, ...state.proposals],
         messages: [
           ...state.messages,
-          { id: `m-${state.turn}-proposal`, role: "assistant", text: record.summary, proposalId: record.id },
+          {
+            id: `m-${state.turn}-proposal`,
+            role: "assistant",
+            text: record.summary,
+            proposalId: record.id,
+            ...(state.requestId === null ? {} : { requestId: state.requestId }),
+          },
         ],
       }
     }
@@ -855,6 +994,7 @@ function reducer(state: AiAssistantState, action: AiAssistantAction): AiAssistan
             role: "assistant",
             text: `${action.message}本次没有写入任何设置。`,
             tone: "warning",
+            ...(state.requestId === null ? {} : { requestId: state.requestId }),
           },
         ],
       }
@@ -873,6 +1013,7 @@ function reducer(state: AiAssistantState, action: AiAssistantAction): AiAssistan
             id: `m-${state.turn}-reject-${action.proposalId}`,
             role: "assistant",
             text: "已拒绝该提案，本次没有写入任何设置。",
+            ...(state.requestId === null ? {} : { requestId: state.requestId }),
           },
         ],
       }
@@ -909,7 +1050,12 @@ function reducer(state: AiAssistantState, action: AiAssistantAction): AiAssistan
         }),
         messages: [
           ...state.messages,
-          { id: `m-${state.turn}-applied-${action.proposalId}`, role: "assistant", text: note },
+          {
+            id: `m-${state.turn}-applied-${action.proposalId}`,
+            role: "assistant",
+            text: note,
+            ...(state.requestId === null ? {} : { requestId: state.requestId }),
+          },
         ],
       }
     }
@@ -930,6 +1076,7 @@ function reducer(state: AiAssistantState, action: AiAssistantAction): AiAssistan
             role: "assistant",
             text: BLOCKED_TURN_NOTE[action.kind],
             tone: "warning",
+            ...(state.requestId === null ? {} : { requestId: state.requestId }),
           },
         ],
       }
@@ -966,6 +1113,12 @@ export function traceNodeStatuses(state: {
   }
   if (state.status === "rejected") {
     statuses[TRACE_STEPS.length - 1] = "skipped"
+    return statuses
+  }
+  if (state.status === "interrupted") {
+    // 恢复快照时发现"只有用户消息"：这不是进行中，而是**已中断**。
+    // 轨迹停在提案节点，并给出可重试的提示（见 buildIssue）。
+    statuses[TRACE_PROPOSAL_INDEX] = "expired"
     return statuses
   }
   if (state.status === "failed") {
@@ -1063,9 +1216,6 @@ function proposalNodeCopy(state: AiAssistantState): Pick<AiAssistantTraceStep, "
 
 function buildTraceSteps(state: AiAssistantState): AiAssistantTraceStep[] {
   return [
-    TRACE_STEPS[0],
-    TRACE_STEPS[1],
-    TRACE_STEPS[2],
     { ...TRACE_STEPS[TRACE_PROPOSAL_INDEX], ...proposalNodeCopy(state) },
     { ...TRACE_STEPS[TRACE_STEPS.length - 1], ...approvalNodeCopy(state) },
   ]
@@ -1124,6 +1274,39 @@ function buildIssue(state: AiAssistantState): AiAssistantIssue | null {
     message: state.errorMessage ?? blocked.fallback,
     detail: "本次没有写入任何设置。",
   }
+}
+
+/**
+ * 会话历史自身的状态提示（读取/保存失败、CAS 冲突、恢复后已中断）。
+ *
+ * 这些提示与提案阻断**正交**：提案可能是 pending 而历史保存失败，两者不能互相覆盖。
+ * 保存失败必须可见——静默吞掉会让用户以为"这次对话已经保存"。
+ */
+interface AiAssistantHistoryNotice {
+  tone: "warning" | "danger" | "info"
+  title: string
+  message: string
+}
+
+function buildHistoryNotice(input: {
+  historyError: string | null
+  saveError: string | null
+  saveConflict: boolean
+}): AiAssistantHistoryNotice | null {
+  if (input.saveConflict) {
+    return {
+      tone: "warning",
+      title: "会话未保存",
+      message: `${input.saveError ?? "会话已在别处更新。"}（本次保存没有写入任何内容，请重新读取会话后再试）`,
+    }
+  }
+  if (input.saveError) {
+    return { tone: "danger", title: "会话保存失败", message: input.saveError }
+  }
+  if (input.historyError) {
+    return { tone: "warning", title: "会话历史读取失败", message: input.historyError }
+  }
+  return null
 }
 
 /** 确定零写入的四类阻断在 Dialog 顶部的标题与兜底业务消息（业务消息缺失时才有用）。 */
@@ -1195,17 +1378,25 @@ export function AiAssistantDialog({
   client,
   profileId = null,
   providerLoading = false,
+  providerSummary = null,
+  providerReady,
   onSettingsApplied,
   previewOnly = false,
-  traceStepMs = 420,
 }: AiAssistantDialogProps) {
   const [state, dispatch] = useReducer(reducer, undefined, createInitialState)
+  // 没有持久化通道时的**降级**快照（纯预览 / 缺命令的客户端）：只活在这个工作台实例里。
+  // 有持久化通道时这里保持为空，列表改由 SQLite 提供，文案也随之为"本机保存"。
+  const [conversationHistory, setConversationHistory] = useState<AiAssistantState[]>([])
   const [view, setView] = useState<AiAssistantView>("conversation")
+  const [historyPopoverOpen, setHistoryPopoverOpen] = useState(false)
+  const historyPopoverRef = useRef<HTMLDivElement>(null)
   const [selectedProposalId, setSelectedProposalId] = useState<string | null>(null)
   const [input, setInput] = useState("")
   const inputLength = Array.from(input).length
   const inputTooLong = inputLength > MAX_USER_INTENT_CHARS
-  const [busy, setBusy] = useState(false)
+  const [actionBusy, setBusy] = useState(false)
+  const [historyBusy, setHistoryBusy] = useState(false)
+  const busy = actionBusy || historyBusy
   const titleId = useId()
   const inputId = useId()
   const panelRef = useRef<HTMLDivElement>(null)
@@ -1214,7 +1405,9 @@ export function AiAssistantDialog({
     profileId: string | null
     userIntent: string
     mock: boolean
-  }>({ client: null, profileId: null, userIntent: "", mock: false })
+    sessionId: string
+    requestId: string
+  }>({ client: null, profileId: null, userIntent: "", mock: false, sessionId: state.conversationId, requestId: "" })
   const tabButtonRefs = useRef<Partial<Record<AiAssistantView, HTMLButtonElement | null>>>({})
 
   // 客户端只解析一次：Tauri → 真实 IPC；浏览器 dev / 显式注入 → Mock。
@@ -1230,10 +1423,136 @@ export function AiAssistantDialog({
   }, [client, previewOnly])
 
   const mockMode = resolvedClient instanceof MockHavenClient
+  const historyChannelRef = useRef(0)
+  useEffect(() => {
+    historyChannelRef.current += 1
+    setHistoryBusy(false)
+  }, [open, resolvedClient])
   const restoreHistory = useCallback((items: AgentSettingsProposalGetResultDto[], append: boolean) => {
     dispatch({ type: "history-loaded", items, mock: mockMode, append })
   }, [mockMode])
   const history = useAiProposalHistory(resolvedClient, open && view === "proposals" && !busy, restoreHistory)
+  const conversations = useAiConversations(resolvedClient, open)
+  const persisted = conversations.active
+  const historyWriteBlocked = persisted && (conversations.save.status === "saving" || conversations.save.status === "error")
+  const [confirmClear, setConfirmClear] = useState(false)
+  useEffect(() => { setConfirmClear(false) }, [view, state.conversationId])
+  useEffect(() => { setHistoryPopoverOpen(false) }, [view, state.conversationId])
+  useEffect(() => {
+    if (!historyPopoverOpen) return
+    const closeOnOutside = (event: PointerEvent) => {
+      if (historyPopoverRef.current?.contains(event.target as Node)) return
+      setHistoryPopoverOpen(false)
+    }
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return
+      event.preventDefault()
+      setHistoryPopoverOpen(false)
+    }
+    document.addEventListener("pointerdown", closeOnOutside)
+    document.addEventListener("keydown", closeOnEscape)
+    return () => {
+      document.removeEventListener("pointerdown", closeOnOutside)
+      document.removeEventListener("keydown", closeOnEscape)
+    }
+  }, [historyPopoverOpen])
+
+  /**
+   * 会话历史的读取/保存编排（UX-03）。
+   *
+   * 三条必须成立的事实：
+   * - **迟到读取不能覆盖更新的编辑**：读取返回后先确认仍是同一会话、且用户还没有开始
+   *   输入；否则丢弃（用户已经往前走了一步）。
+   * - **同一份内容不重复写**：以载荷签名去重，`savedSignatureRef` 只在成功后更新，
+   *   失败时保留可重试的机会。
+   * - **失败不静默**：错误留在 `conversations.save` / `conversations.loadError` 里，
+   *   由界面显示；这里只负责不吞掉异常。
+   */
+  const stateRef = useRef(state)
+  const inputRef = useRef(input)
+  inputRef.current = input
+  useEffect(() => {
+    stateRef.current = state
+  }, [state])
+  const loadStartedRef = useRef<string | null>(null)
+  const savedSignatureRef = useRef<string | null>(null)
+  const savingSignatureRef = useRef<string | null>(null)
+  const [saveRetry, setSaveRetry] = useState(0)
+  const messagesRef = useRef<HTMLDivElement>(null)
+  const followLatestRef = useRef(true)
+  const visibleConversationRef = useRef(state.conversationId)
+  useEffect(() => {
+    if (!open || view !== "conversation") return
+    const changed = visibleConversationRef.current !== state.conversationId
+    visibleConversationRef.current = state.conversationId
+    if (changed) followLatestRef.current = true
+    const element = messagesRef.current
+    if (element && followLatestRef.current) element.scrollTop = element.scrollHeight
+  }, [open, view, state.conversationId, state.messages.length, state.proposals])
+
+  const { load: loadConversation, isCurrent: isCurrentLoad, persist: persistConversation } = conversations
+
+  // 打开工作台 / 新建会话时读取一次本机快照。读取本身**不会**重放任何请求。
+  useEffect(() => {
+    if (!open || !persisted) return
+    const conversationId = state.conversationId
+    if (loadStartedRef.current === conversationId) return
+    loadStartedRef.current = conversationId
+    void loadConversation(conversationId)
+      .then(({ token, conversation }) => {
+        if (conversation === null || !isCurrentLoad(token)) return
+        const current = stateRef.current
+        // 用户已经开始输入（或已经切到别的会话）时，迟到的读取必须被丢弃。
+        if (
+          current.conversationId !== conversationId ||
+          inputRef.current.length > 0 ||
+          current.messages.some((message) => message.role === "user")
+        ) {
+          return
+        }
+        savedSignatureRef.current = JSON.stringify(payloadFromConversation(conversation))
+        dispatch({
+          type: "restore-snapshot",
+          conversationId: conversation.conversationId,
+          messages: restoredMessages(conversation) as AiAssistantMessage[],
+          pendingRequestId: conversation.pendingRequestId,
+        })
+      })
+      .catch(() => {
+        // loadError 已由 hook 记录，界面会显示；这里不再重复上报。
+      })
+  }, [open, persisted, state.conversationId, loadConversation, isCurrentLoad])
+
+  // 每次状态推进后保存一次。生成中的轮次带 `pendingRequestId`（这样中途退出会被
+  // 识别为已中断），定稿后清空它。CAS 的 expectedRevision 由 hook 在写入那一刻取。
+  useEffect(() => {
+    if (!open || !persisted || state.status === "drafting") return
+    const payload = conversationPayload(
+      state,
+      state.status === "interrupted" ? state.requestId : null,
+    )
+    if (!payload) return
+    const signature = JSON.stringify(payload)
+    if (savedSignatureRef.current === signature || savingSignatureRef.current === signature) return
+    savingSignatureRef.current = signature
+    void persistConversation(payload)
+      .then(() => {
+        savedSignatureRef.current = signature
+      })
+      .catch(() => {
+        // 失败已记录在 conversations.save；允许下一次状态推进重试同一份内容。
+      })
+      .finally(() => {
+        if (savingSignatureRef.current === signature) savingSignatureRef.current = null
+      })
+  }, [open, persisted, state, persistConversation, saveRetry])
+
+  const interrupted = state.status === "interrupted" ? interruptedTurnOf(state) : null
+  const historyNotice = buildHistoryNotice({
+    historyError: conversations.loadError?.message ?? null,
+    saveError: conversations.save.error,
+    saveConflict: conversations.save.conflict,
+  })
 
   useEffect(() => {
     if (open) setView("conversation")
@@ -1282,15 +1601,10 @@ export function AiAssistantDialog({
     }
   }, [])
 
-  // 轨迹推进：推进到提案节点后等待用户批准。有客户端时走 Typed IPC，
+  // 只记录实际发出的提案请求，完成后等待用户批准。有客户端时走 Typed IPC，
   // 否则退回本地预览草稿（digest 会标注「本地预览」，不会进入任何写入路径）。
   useEffect(() => {
     if (state.status !== "drafting") return
-
-    if (state.traceRevealed < TRACE_READY_REVEALED) {
-      const timer = window.setTimeout(() => dispatch({ type: "advance-trace" }), traceStepMs)
-      return () => window.clearTimeout(timer)
-    }
 
     const turn = state.turn
     // 同一轮只发一次：依赖项变化（选中配置 / 客户端身份）不得再发第二份同样的请求。
@@ -1314,9 +1628,21 @@ export function AiAssistantDialog({
       return
     }
 
-    // 原话、Provider 和客户端共同属于提交时的这一轮；轨迹动画期间
+    // 原话、Provider 和客户端共同属于提交时的这一轮；请求期间
     // 切换配置不能改变已提交请求的接收方或 Mock/真实语义。
-    void buildAgentProposal(submitted.client, submitted).then(
+    // Establish durable ownership before any trace-producing backend request.
+    // History failure is visible and prevents an unrecorded model turn.
+    const prepare = async () => {
+      if (persisted) {
+        const payload = conversationPayload(state, state.requestId)
+        if (payload) {
+          await persistConversation(payload)
+          savedSignatureRef.current = JSON.stringify(payload)
+        }
+      }
+      return buildAgentProposal(submitted.client!, submitted)
+    }
+    void prepare().then(
       (draft) => {
         settle({
           type: "proposal-ready",
@@ -1333,7 +1659,7 @@ export function AiAssistantDialog({
         settle({ type: "proposal-failed", message })
       },
     )
-  }, [state.status, state.traceRevealed, state.turn, traceStepMs])
+  }, [state.status, state.turn])
 
   const isDrafting = state.status === "drafting"
   const issue = buildIssue(state)
@@ -1342,13 +1668,17 @@ export function AiAssistantDialog({
 
   const submitPrompt = useCallback((raw: string) => {
     const prompt = raw.trim()
-    if (!prompt || providerLoading || Array.from(prompt).length > MAX_USER_INTENT_CHARS || state.status === "drafting") return
+    if (!prompt || historyBusy || providerLoading || Array.from(prompt).length > MAX_USER_INTENT_CHARS || state.status === "drafting") return
+    followLatestRef.current = true
     setInput("")
+    // 每一轮都有稳定身份：它既是持久化的轮次键，也是"迟到读取不得覆盖新编辑"的判据。
+    const requestId = cryptoRandomUuid()
     const usesProvider = !mockMode && typeof resolvedClient?.aiSettingsRecommendationGenerate === "function"
     if (prompt === "当前能改什么设置" || (!usesProvider && !wantsReadingProposal(prompt))) {
       dispatch({
         type: "answer",
         prompt,
+        requestId,
         text: previewMode
           ? "当前阶段我只接入了阅读排版提案（本地预览）。可以试试输入「优化阅读」，或使用上方的快捷操作。"
           : "当前阶段我只接入了阅读排版提案。可以试试输入「优化阅读」，或使用上方的快捷操作。",
@@ -1360,13 +1690,35 @@ export function AiAssistantDialog({
       profileId,
       userIntent: prompt,
       mock: mockMode,
+      sessionId: state.conversationId,
+      requestId,
     }
-    dispatch({ type: "submit", prompt })
-  }, [state.status, previewMode, providerLoading, mockMode, resolvedClient, profileId])
+    dispatch({ type: "submit", prompt, requestId })
+  }, [state.status, state.conversationId, previewMode, historyBusy, providerLoading, mockMode, resolvedClient, profileId])
+
+  /**
+   * 重试被中断的那一轮。
+   *
+   * 这是**用户显式动作**：重新进入 drafting 并复用原轮次身份，因此不会为同一句原话
+   * 造出第二个轮次；读取快照本身从不触发它。
+   */
+  const retryInterrupted = useCallback(() => {
+    if (!interrupted || interrupted.redacted || historyBusy || providerLoading || state.status === "drafting") return
+    submittedRequestRef.current = {
+      client: resolvedClient,
+      profileId,
+      userIntent: interrupted.text,
+      mock: mockMode,
+      sessionId: state.conversationId,
+      requestId: interrupted.requestId,
+    }
+    // 新一轮请求需要新的 turn 号，否则「每轮至多发一次」会把重试当成旧轮次。
+    dispatch({ type: "retry-interrupted", prompt: interrupted.text, requestId: interrupted.requestId })
+  }, [interrupted, historyBusy, providerLoading, state.status, state.conversationId, resolvedClient, profileId, mockMode])
 
   const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
-    if (isDrafting || providerLoading || inputTooLong || !input.trim()) return
+    if (isDrafting || historyBusy || providerLoading || inputTooLong || !input.trim()) return
     submitPrompt(input)
     setInput("")
   }
@@ -1498,6 +1850,36 @@ export function AiAssistantDialog({
     tabButtonRefs.current[next.id]?.focus()
   }
 
+  // 执行轨迹属于**当前选中的会话**：会话 id 就是 Agent session id，因此换会话即换轨迹。
+  // 读取失败不伪造节点：轨迹面板仍展示本轮的推导结果，并额外说明读取失败。
+  const [traceEvents, setTraceEvents] = useState<AgentTraceEventDto[] | null>(null)
+  const [traceError, setTraceError] = useState<string | null>(null)
+  const traceSessionRef = useRef<string | null>(null)
+  const traceReader = resolvedClient?.agentTraceGet
+  useEffect(() => {
+    if (!open || view !== "trace" || typeof traceReader !== "function" || !resolvedClient) return
+    const sessionId = state.conversationId
+    traceSessionRef.current = sessionId
+    let cancelled = false
+    setTraceEvents(null)
+    setTraceError(null)
+    void resolvedClient
+      .agentTraceGet?.({ sessionId, scope: "workbench" })
+      .then((result) => {
+        if (cancelled || traceSessionRef.current !== sessionId) return
+        setTraceEvents(result.events.filter((event) => event.sessionId === sessionId))
+        setTraceError(null)
+      })
+      .catch((error: unknown) => {
+        if (cancelled || traceSessionRef.current !== sessionId) return
+        setTraceEvents(null)
+        setTraceError(describeIpcError(error, "执行轨迹读取失败。"))
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [open, view, state.conversationId, state.turn, state.status, state.proposals, busy, traceReader, resolvedClient])
+
   if (!open) return null
 
   const renderProposalAttachment = (proposalId: string) => {
@@ -1514,60 +1896,224 @@ export function AiAssistantDialog({
     )
   }
 
+  const isFreshEmbedded = embedded
+    && state.messages.length === 1
+    && state.messages[0]?.id === "seed-greeting"
+    && state.status === "idle"
+
+  const providerPillLabel = mockMode
+    ? "交互预览"
+    : previewMode
+      ? "本地预览"
+      : providerLoading
+        ? "正在读取 AI 服务…"
+        : providerSummary
+          ? providerSummary
+          : profileId
+            ? "已选择 AI 服务"
+            : "未选择 AI 服务"
+
+  const providerPillTone: "ready" | "warning" | "neutral" = mockMode || previewMode
+    ? "neutral"
+    : providerLoading || !profileId || providerReady === false
+      ? "warning"
+      : "ready"
+
   const messagesPane = (
-    <div className={cn("settings-scrollbar-hidden min-h-0 flex-1 space-y-3 overflow-y-auto px-5 py-5 sm:px-6", embedded && "haven-ai-workbench__messages")}>
-      {state.messages.map((message) => (
-        <div key={message.id} className={cn("flex", message.role === "user" ? "justify-end" : "justify-start")}>
-          <div className={cn("max-w-[86%] space-y-[8px]", message.role === "user" && "flex flex-col items-end")}>
-            <p
-              className={cn(
-                "rounded-2xl px-[16px] py-2.5 text-[13px] leading-6",
-                message.role === "user"
-                  ? "bg-[var(--haven-settings-primary)] text-[var(--haven-settings-primary-foreground)]"
-                  : message.tone === "warning"
-                    ? "border border-[#f0b429]/35 bg-[#fff8e5] text-[#7a5a1a] dark:bg-[#3a2f12] dark:text-[#f0b429]"
-                    : "border border-[var(--haven-settings-border)] bg-[var(--haven-settings-card)] text-[var(--haven-settings-foreground)] dark:border-[var(--haven-settings-border)] dark:bg-[var(--haven-settings-card)] dark:text-[var(--haven-settings-foreground)]",
-              )}
-            >
-              {message.text}
-            </p>
-            {message.proposalId ? renderProposalAttachment(message.proposalId) : null}
+    <div ref={messagesRef} onScroll={(event) => { const element = event.currentTarget; followLatestRef.current = element.scrollHeight - element.scrollTop - element.clientHeight < 80 }} className={cn("settings-scrollbar-hidden min-h-0 flex-1 overflow-y-auto px-5 py-5 sm:px-6", embedded ? "haven-ai-workbench__messages space-y-6" : "space-y-3")}>
+      {state.messages.map((message) => {
+        if (embedded) {
+          if (message.role === "user") {
+            return (
+              <div key={message.id} className="flex justify-end">
+                <p className="haven-ai-workbench__user-msg">{message.text}</p>
+              </div>
+            )
+          }
+          return (
+            <div key={message.id} className="haven-ai-workbench__assistant-block space-y-3">
+              <div className="haven-ai-workbench__assistant-byline">
+                <Sparkles className="h-[13px] w-[13px]" strokeWidth={1.9} aria-hidden="true" />
+                <span>栖伴</span>
+              </div>
+              <p className={message.tone === "warning" ? "haven-ai-workbench__assistant-warning" : "haven-ai-workbench__assistant-copy"}>
+                {message.text}
+              </p>
+              {message.proposalId ? renderProposalAttachment(message.proposalId) : null}
+            </div>
+          )
+        }
+        return (
+          <div key={message.id} className={cn("flex", message.role === "user" ? "justify-end" : "justify-start")}>
+            <div className={cn("max-w-[86%] space-y-[8px]", message.role === "user" && "flex flex-col items-end")}>
+              <p
+                className={cn(
+                  "rounded-2xl px-[16px] py-2.5 text-[13px] leading-6 whitespace-pre-wrap",
+                  message.role === "user"
+                    ? "bg-[var(--haven-settings-primary)] text-[var(--haven-settings-primary-foreground)]"
+                    : message.tone === "warning"
+                      ? "border border-[#f0b429]/35 bg-[#fff8e5] text-[#7a5a1a] dark:bg-[#3a2f12] dark:text-[#f0b429]"
+                      : "border border-[var(--haven-settings-border)] bg-[var(--haven-settings-card)] text-[var(--haven-settings-foreground)] dark:border-[var(--haven-settings-border)] dark:bg-[var(--haven-settings-card)] dark:text-[var(--haven-settings-foreground)]",
+                )}
+              >
+                {message.text}
+              </p>
+              {message.proposalId ? renderProposalAttachment(message.proposalId) : null}
+            </div>
           </div>
-        </div>
-      ))}
+        )
+      })}
       {isDrafting && (
         <p className="flex items-center gap-[8px] text-[12px] text-[var(--haven-settings-muted-strong)] dark:text-[var(--haven-settings-muted-strong)]" role="status">
           <Loader2 className="h-[14px] w-[14px] animate-spin" strokeWidth={2.2} />
           正在读取本机设置并生成提案…
         </p>
       )}
-      {embedded && state.messages.length === 1 && (
-        <div className="haven-ai-workbench__suggestions" aria-label="对话快捷操作">
-          {QUICK_ACTIONS.map((action) => <button key={action.id} type="button" onClick={() => submitPrompt(action.prompt)} disabled={isDrafting || providerLoading}>{action.label}<ArrowRight size={13} aria-hidden="true" /></button>)}
+      {interrupted && (
+        <div role="status" className="rounded-2xl border border-[#f0b429]/35 bg-[#fff8e5] px-[16px] py-3 text-[12px] leading-5 text-[#7a5a1a] dark:bg-[#3a2f12] dark:text-[#f0b429]">
+          <p>上一轮生成没有完成：只保存了你的消息，助手回复没有写回。</p>
+          {interrupted.redacted ? <p className="mt-1.5">这条消息中的敏感内容已隐藏，请在下方重新描述后发送。</p> : <button
+            type="button"
+            onClick={retryInterrupted}
+            disabled={isDrafting || historyBusy || providerLoading}
+            className="mt-1.5 font-semibold underline underline-offset-2 disabled:opacity-50"
+          >
+            重试这一轮
+          </button>}
         </div>
       )}
     </div>
   )
 
+  const renderEmbeddedComposer = (hero: boolean) => {
+    const providerStatusPill = onOpenSettings ? (
+      <button
+        type="button"
+        onClick={onOpenSettings}
+        className="haven-ai-workbench__provider-pill"
+        title="打开 AI 设置"
+      >
+        <span className="haven-ai-workbench__provider-dot" data-tone={providerPillTone} aria-hidden="true" />
+        <span>{providerPillLabel}</span>
+      </button>
+    ) : (
+      <span className="haven-ai-workbench__provider-pill">
+        <span className="haven-ai-workbench__provider-dot" data-tone={providerPillTone} aria-hidden="true" />
+        <span>{providerPillLabel}</span>
+      </span>
+    )
+
+    const saveStatusText = persisted
+      ? conversations.save.status === "saving"
+        ? mockMode ? "正在更新预览会话…" : "正在保存到本机…"
+        : conversations.save.status === "saved"
+          ? mockMode ? "已保留在当前预览中，刷新后清空" : "已保存在本机"
+          : conversations.save.status === "error"
+            ? "本次对话没有保存到本机"
+            : ""
+      : ""
+
+    const modeFootText = mockMode
+      ? "交互预览 · 使用演示数据，不调用真实模型，也不写入本机设置。"
+      : previewMode
+        ? "本地预览 · 提交只在本机推进界面状态，不发起网络请求，也不写入设置。"
+        : persisted
+          ? "Enter 发送 · Shift+Enter 换行 · 设置改动需经你逐项批准"
+          : "Enter 发送 · Shift+Enter 换行 · 写入前仍需要你逐项确认"
+
+    return (
+      <form
+        onSubmit={handleSubmit}
+        className={cn("shrink-0 haven-ai-workbench__composer", hero && "haven-ai-workbench__composer--hero")}
+      >
+        <div className="haven-ai-workbench__composer-box">
+          <label htmlFor={inputId} className="sr-only">
+            描述你想要的设置改动
+          </label>
+          <textarea
+            id={inputId}
+            value={input}
+            onChange={(event) => setInput(event.target.value)}
+            placeholder={providerLoading
+              ? "正在读取 AI 服务配置…"
+              : hero
+                ? "描述你想调整的排版，例如：长篇小说字号大一点、行距更舒展…"
+                : "继续描述你想微调的阅读体验…"}
+            disabled={isDrafting || historyBusy || providerLoading}
+            rows={hero ? 3 : 2}
+            maxLength={MAX_USER_INTENT_CHARS * 2}
+            autoComplete="off"
+            onKeyDown={(event) => {
+              if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+                event.preventDefault()
+                event.currentTarget.form?.requestSubmit()
+              }
+            }}
+          />
+          <div className="haven-ai-workbench__composer-bar">
+            <div className="haven-ai-workbench__composer-meta">
+              {providerStatusPill}
+              {saveStatusText && (
+                <span aria-live="polite" className="text-[11px] text-[var(--haven-settings-muted)]">
+                  {saveStatusText}
+                </span>
+              )}
+            </div>
+            <button
+              type="submit"
+              aria-label="发送"
+              disabled={isDrafting || historyBusy || providerLoading || input.trim().length === 0 || inputTooLong}
+              className="haven-ai-workbench__composer-send"
+            >
+              {hero ? (
+                <>
+                  生成提案
+                  <ArrowUpRight className="h-[14px] w-[14px]" strokeWidth={2.2} aria-hidden="true" />
+                </>
+              ) : (
+                <>
+                  <ArrowUp className="h-[14px] w-[14px]" strokeWidth={2.3} aria-hidden="true" />
+                  生成提案
+                </>
+              )}
+            </button>
+          </div>
+        </div>
+        <div className="haven-ai-workbench__composer-foot">
+          <span>{modeFootText}</span>
+          <span
+            aria-live="polite"
+            className={cn(
+              "haven-ai-workbench__composer-foot-right",
+              inputTooLong && "font-semibold text-[var(--haven-settings-danger)]",
+            )}
+          >
+            {inputTooLong ? `最多 ${MAX_USER_INTENT_CHARS} 个字符` : `${inputLength} / ${MAX_USER_INTENT_CHARS}`}
+          </span>
+        </div>
+      </form>
+    )
+  }
+
   const composer = (
     <form
       onSubmit={handleSubmit}
-      className={cn("shrink-0 border-t border-[var(--haven-settings-border)] bg-[var(--haven-settings-card)] px-5 py-[16px] sm:px-6", embedded && "haven-ai-workbench__composer")}
+      className="shrink-0 border-t border-[var(--haven-settings-border)] bg-[var(--haven-settings-card)] px-5 py-[16px] sm:px-6"
     >
-      {!embedded && <div className="flex flex-wrap gap-[8px] pb-3">
+      <div className="flex flex-wrap gap-[8px] pb-3">
         {QUICK_ACTIONS.map((action) => (
           <button
             key={action.id}
             type="button"
-            disabled={isDrafting || providerLoading}
+            disabled={isDrafting || historyBusy || providerLoading}
             onClick={() => submitPrompt(action.prompt)}
             className="rounded-full border border-[var(--haven-settings-border)] bg-[var(--haven-settings-card)] px-3 py-1.5 text-[12px] font-medium text-[var(--haven-settings-foreground)] transition-colors hover:border-[var(--haven-settings-primary)]/40 hover:text-[var(--haven-settings-primary)] disabled:cursor-not-allowed disabled:opacity-50 dark:border-[var(--haven-settings-border)] dark:bg-[var(--haven-settings-card)] dark:text-[var(--haven-settings-foreground)]"
           >
             {action.label}
           </button>
         ))}
-      </div>}
-      <div className={cn("flex items-center gap-[8px] rounded-2xl border border-[var(--haven-settings-border)] bg-[var(--haven-settings-card)] px-3 py-[8px] focus-within:border-[var(--haven-settings-primary)]/45 focus-within:ring-4 focus-within:ring-[var(--haven-settings-primary)]/10 dark:border-[var(--haven-settings-border)] dark:bg-[var(--haven-settings-card)]", embedded && "min-h-[58px] rounded-[16px] bg-transparent px-5 dark:bg-transparent")}>
+      </div>
+      <div className="flex items-center gap-[8px] rounded-2xl border border-[var(--haven-settings-border)] bg-[var(--haven-settings-card)] px-3 py-[8px] focus-within:border-[var(--haven-settings-primary)]/45 focus-within:ring-4 focus-within:ring-[var(--haven-settings-primary)]/10 dark:border-[var(--haven-settings-border)] dark:bg-[var(--haven-settings-card)]">
         <label htmlFor={inputId} className="sr-only">
           描述你想要的设置改动
         </label>
@@ -1576,8 +2122,8 @@ export function AiAssistantDialog({
           value={input}
           onChange={(event) => setInput(event.target.value)}
           placeholder={providerLoading ? "正在读取 AI 服务配置…" : "描述你想要的设置改动，例如：优化阅读"}
-          disabled={isDrafting || providerLoading}
-          rows={embedded ? 2 : 1}
+          disabled={isDrafting || historyBusy || providerLoading}
+          rows={1}
           maxLength={MAX_USER_INTENT_CHARS * 2}
           autoComplete="off"
           onKeyDown={(event) => {
@@ -1591,10 +2137,10 @@ export function AiAssistantDialog({
         <button
           type="submit"
           aria-label="发送"
-          disabled={isDrafting || providerLoading || input.trim().length === 0 || inputTooLong}
-          className={cn("flex h-[32px] w-[32px] shrink-0 items-center justify-center rounded-full bg-[var(--haven-settings-primary)] text-[var(--haven-settings-primary-foreground)] transition-colors hover:bg-[var(--haven-settings-primary-hover)] disabled:cursor-not-allowed disabled:opacity-40", embedded && "h-[40px] w-[128px] rounded-full bg-[var(--haven-settings-primary)] text-[12px] font-semibold hover:bg-[var(--haven-settings-primary-hover)]")}
+          disabled={isDrafting || historyBusy || providerLoading || input.trim().length === 0 || inputTooLong}
+          className="flex h-[32px] w-[32px] shrink-0 items-center justify-center rounded-full bg-[var(--haven-settings-primary)] text-[var(--haven-settings-primary-foreground)] transition-colors hover:bg-[var(--haven-settings-primary-hover)] disabled:cursor-not-allowed disabled:opacity-40"
         >
-          {embedded ? <><Send className="mr-[8px] h-[14px] w-[14px]" strokeWidth={2} />生成提案</> : <Send className="h-[15px] w-[15px]" strokeWidth={2} />}
+          <Send className="h-[15px] w-[15px]" strokeWidth={2} />
         </button>
       </div>
       <p aria-live="polite" className={cn("mt-1 text-right text-[11px]", inputTooLong ? "text-[var(--haven-settings-danger)]" : "text-[var(--haven-settings-muted-strong)]")}>
@@ -1605,26 +2151,203 @@ export function AiAssistantDialog({
           ? "交互预览 · 使用演示数据，不调用真实模型，也不写入本机设置。"
           : previewMode
           ? "本地预览 · 提交只在本机推进界面状态，不发起网络请求，也不写入设置。"
+          : persisted
+          ? "对话与提案都会保存在本机；设置改动仍需要你逐项批准。"
           : "批准后会通过设置应用层写入，写入前仍需要你逐项确认。"}
       </p>
+      {/* 保存状态必须可见：用户要能分辨"这条对话已经落在本机"与"还在写"。 */}
+      {persisted && (
+        <p aria-live="polite" className="mt-1 text-[11px] leading-5 text-[var(--haven-settings-muted-strong)] dark:text-[var(--haven-settings-muted-strong)]">
+          {conversations.save.status === "saving"
+            ? mockMode ? "正在更新预览会话…" : "正在保存到本机…"
+            : conversations.save.status === "saved"
+            ? mockMode ? "已保留在当前预览中，刷新后清空" : "已保存在本机"
+            : conversations.save.status === "error"
+            ? "本次对话没有保存到本机"
+            : ""}
+        </p>
+      )}
     </form>
   )
 
+  // 执行轨迹属于**当前选中的会话**：会话 id 就是 Agent session id，因此换会话即换轨迹。
+  // 读取失败不伪造节点：轨迹面板仍展示本轮的推导结果，并额外说明读取失败。
   const traceInspector = (
-    <TraceInspector steps={buildTraceSteps(state)} statuses={traceNodeStatuses(state)} running={isDrafting} />
+    <TraceInspector
+      steps={buildTraceSteps(state)}
+      statuses={traceNodeStatuses(state)}
+      running={isDrafting}
+      conversationId={state.conversationId}
+      recordedEvents={traceSessionRef.current === state.conversationId ? traceEvents : null}
+      backendTraceAvailable={typeof traceReader === "function"}
+      readError={traceError}
+    />
   )
 
-  const activeConversationTitle = [...state.messages]
-    .reverse()
-    .find((message) => message.role === "user")
-    ?.text.trim()
-    .slice(0, 42) || "新会话"
+  const activeConversationTitle = conversationTitle(state.messages)
   const selectedProposal = selectedProposalId === null
     ? null
     : state.proposals.find((proposal) => proposal.id === selectedProposalId) ?? null
 
+  /**
+   * 打开一条本机会话。
+   *
+   * 先确认它属于**最新一次**读取（`isCurrent`），再切换；读取失败时保留当前会话并
+   * 显示错误，而不是把界面清空成"新会话"。
+   */
+  const openConversation = async (conversationId: string) => {
+    if (isDrafting || busy) return
+    if (historyWriteBlocked && conversationId !== state.conversationId) return
+    const originId = stateRef.current.conversationId
+    const originInput = inputRef.current
+    const originMessages = stateRef.current.messages
+    try {
+      const { token, conversation } = await loadConversation(conversationId)
+      if (!isCurrentLoad(token) || stateRef.current.conversationId !== originId || inputRef.current !== originInput || stateRef.current.messages !== originMessages) return
+      if (conversation === null) {
+        // 已被删除；当前展示态不再有可重试保存的归属。
+        conversations.dismissSaveError()
+        dispatch({ type: "reset" })
+        loadStartedRef.current = null
+        return
+      }
+      loadStartedRef.current = conversationId
+      savedSignatureRef.current = JSON.stringify(payloadFromConversation(conversation))
+      conversations.dismissSaveError()
+      dispatch({
+        type: "restore-snapshot",
+        conversationId: conversation.conversationId,
+        messages: restoredMessages(conversation) as AiAssistantMessage[],
+        pendingRequestId: conversation.pendingRequestId,
+      })
+      setInput("")
+      setSelectedProposalId(null)
+      setView("conversation")
+    } catch {
+      // loadError 已由 hook 记录并显示；当前会话保持不变。
+    }
+  }
+
+  const startNewConversation = (discardUnsaved = false) => {
+    if (isDrafting || busy || (historyWriteBlocked && !discardUnsaved)) return
+    if (!persisted && state.messages.some((message) => message.role === "user")) {
+      // 没有持久化通道时，快照只在这个工作台实例里保留（文案也如实这么说）。
+      setConversationHistory((items) => [
+        state,
+        ...items.filter((item) => item.conversationId !== state.conversationId),
+      ])
+    }
+    dispatch({ type: "reset" })
+    loadStartedRef.current = null
+    conversations.dismissSaveError()
+    setInput("")
+    setSelectedProposalId(null)
+    setView("conversation")
+  }
+
+  const deleteConversation = async (conversationId: string) => {
+    if (busy || isDrafting) return
+    const generation = historyChannelRef.current
+    setHistoryBusy(true)
+    try {
+      const applied = await conversations.remove(conversationId)
+      if (!applied || generation !== historyChannelRef.current) return
+      if (conversationId === state.conversationId) {
+        conversations.dismissSaveError()
+        dispatch({ type: "reset" })
+        loadStartedRef.current = null
+        setSelectedProposalId(null)
+      }
+    } catch {
+      // 删除失败已由 hook 写入列表错误条；当前会话保持不变（它还在本机）。
+    } finally {
+      if (generation === historyChannelRef.current) setHistoryBusy(false)
+    }
+  }
+
+  const clearConversations = async () => {
+    if (busy || isDrafting) return
+    const generation = historyChannelRef.current
+    setHistoryBusy(true)
+    try {
+      const applied = await conversations.clearAll()
+      if (!applied || generation !== historyChannelRef.current) return
+      conversations.dismissSaveError()
+      setConfirmClear(false)
+      dispatch({ type: "reset" })
+      loadStartedRef.current = null
+      setSelectedProposalId(null)
+    } catch {
+      // 同上：错误由 hook 记录并展示，不清空界面以免谎报"已清除"。
+    } finally {
+      if (generation === historyChannelRef.current) setHistoryBusy(false)
+    }
+  }
+
   const historyPane = (
     <>
+      {persisted ? (
+        <section aria-label="本机会话历史" className="mb-4 space-y-2">
+          {mockMode && <p className="text-xs leading-5 text-[var(--haven-settings-muted-strong)]">预览会话仅保留在当前页面内存中，刷新后清空。桌面版通过本机数据库保存。</p>}
+          <p className="text-xs leading-5 text-[var(--haven-settings-muted-strong)]">最多保存 50 个会话，每个会话最多 200 条消息。达到上限后，可删除旧会话或开启新会话继续。</p>
+          <div className="flex items-center justify-between gap-3 text-xs">
+            <span className="text-[var(--haven-settings-muted-strong)]">{mockMode ? "当前预览的会话" : "本机保存的会话"}</span>
+            <div className="flex items-center gap-3">
+              <button type="button" disabled={busy || conversations.list.status === "loading"} onClick={() => void conversations.reloadList()} className="font-semibold text-[var(--haven-settings-primary)] disabled:opacity-50">重新读取会话</button>
+              {conversations.list.summaries.length > 0 && (
+                <button type="button" disabled={busy || isDrafting} onClick={() => setConfirmClear(true)} className="font-semibold text-[var(--haven-settings-danger)] disabled:opacity-50">清除全部会话</button>
+              )}
+            </div>
+          </div>
+          {confirmClear && <div role="alert" className="rounded-xl border border-[var(--haven-settings-border)] p-3 text-xs leading-5">
+            <p>将删除当前全部已保存会话及消息，无法恢复。独立的提案与执行审计记录会保留。</p>
+            <div className="mt-2 flex flex-wrap gap-4"><button type="button" disabled={busy || isDrafting} onClick={() => void clearConversations()} className="min-h-9 font-semibold text-[var(--haven-settings-danger)]">确认清除全部会话</button><button type="button" disabled={busy} onClick={() => setConfirmClear(false)} className="min-h-9">取消</button></div>
+          </div>}
+          {conversations.list.status === "loading" && <p role="status" className="text-xs">正在读取本机会话…</p>}
+          {conversations.list.error && <p role="alert" className="text-xs text-[var(--haven-settings-danger)]">{conversations.list.error}</p>}
+          {conversations.list.status === "ready" && conversations.list.summaries.length === 0 && (
+            <p className="text-xs text-[var(--haven-settings-muted-strong)]">还没有保存过会话。发送第一条消息后会自动保存在本机。</p>
+          )}
+          {conversations.list.summaries.map((summary) => (
+            <div key={summary.conversationId} className="flex items-center gap-2 rounded-xl border border-[var(--haven-settings-border)] px-3 py-2">
+              <button
+                type="button"
+                disabled={isDrafting || busy || historyWriteBlocked}
+                aria-current={summary.conversationId === state.conversationId ? "true" : undefined}
+                onClick={() => void openConversation(summary.conversationId)}
+                className="min-w-0 flex-1 text-left text-xs disabled:opacity-50"
+              >
+                <span className="block truncate font-medium text-[var(--haven-settings-foreground)]">{summary.title}</span>
+                <span className="mt-0.5 block truncate text-[11px] text-[var(--haven-settings-muted-strong)]">
+                  {`${summary.messageCount} 条消息${summary.lastMessagePreview ? ` · ${summary.lastMessagePreview}` : ""}`}
+                </span>
+              </button>
+              <button
+                type="button"
+                aria-label={`删除会话：${summary.title}`}
+                disabled={busy || isDrafting}
+                onClick={() => void deleteConversation(summary.conversationId)}
+                className="shrink-0 text-[11px] font-semibold text-[var(--haven-settings-danger)] disabled:opacity-50"
+              >
+                删除
+              </button>
+            </div>
+          ))}
+        </section>
+      ) : conversationHistory.length > 0 && <section aria-label="当前工作台会话历史" className="mb-4 space-y-2">
+        <p className="text-xs text-[var(--haven-settings-muted-strong)]">当前工作台会话（仅本次打开期间保留）</p>
+        {conversationHistory.filter((snapshot) => snapshot.conversationId !== state.conversationId).map((snapshot) => <button
+          key={snapshot.conversationId}
+          type="button"
+          disabled={isDrafting || busy}
+          className="block text-left text-xs text-[var(--haven-settings-primary)] disabled:opacity-50"
+          onClick={() => {
+            dispatch({ type: "restore-conversation", snapshot })
+            setInput("")
+            setView("conversation")
+          }}
+        >{snapshot.messages.find((message) => message.role === "user")?.text.slice(0, 42) ?? "新会话"}</button>)}
+      </section>}
       {history.available && <div className="mb-3 flex items-center justify-between gap-3 text-xs">
         <span>本机保存的全局阅读提案</span>
         <button type="button" disabled={history.loading || busy} onClick={() => void history.reload()} className="font-semibold text-[var(--haven-settings-primary)] disabled:opacity-50">重新读取提案</button>
@@ -1642,76 +2365,170 @@ export function AiAssistantDialog({
   )
 
   if (embedded) {
+    const popoverSessions = persisted ? conversations.list.summaries : []
+    const fallbackSessions = !persisted
+      ? conversationHistory.filter((snapshot) => snapshot.conversationId !== state.conversationId)
+      : []
+
     return (
       <section
         aria-labelledby={titleId}
         className="haven-ai-workbench"
       >
+        <h2 id={titleId} className="sr-only">AI 工作台</h2>
         <header className="haven-ai-workbench__toolbar">
-          <div className="haven-ai-workbench__title">
-            <h2 id={titleId}>AI 工作台</h2>
-            <p>{view === "trace" ? "执行记录" : view === "proposals" ? "提案历史" : activeConversationTitle}</p>
+          <div className="haven-ai-workbench__toolbar-left">
+            {view !== "conversation" ? (
+              <button
+                type="button"
+                onClick={() => setView("conversation")}
+                className="haven-ai-workbench__back-btn"
+              >
+                <ArrowLeft size={14} strokeWidth={2} aria-hidden="true" />
+                返回对话
+              </button>
+            ) : (
+              <>
+                <div className="haven-ai-workbench__session-picker-wrap" ref={historyPopoverRef}>
+                  <button
+                    type="button"
+                    aria-expanded={historyPopoverOpen}
+                    aria-haspopup="dialog"
+                    onClick={() => setHistoryPopoverOpen((current) => !current)}
+                    className="haven-ai-workbench__session-trigger"
+                  >
+                    <span>{isFreshEmbedded ? "历史会话" : activeConversationTitle}</span>
+                    <ChevronDown size={14} strokeWidth={2} aria-hidden="true" />
+                  </button>
+                  {historyPopoverOpen && (
+                    <div
+                      role="region"
+                      aria-label="近期会话列表"
+                      className="haven-ai-workbench__popover"
+                    >
+                      <div className="haven-ai-workbench__popover-header">
+                        <span>{mockMode ? "当前预览会话" : persisted ? "本机会话" : "当前工作台会话"}</span>
+                        <small>{persisted ? `${popoverSessions.length} 条` : `${fallbackSessions.length} 条`}</small>
+                      </div>
+                      <div className="haven-ai-workbench__popover-list">
+                        {persisted ? (
+                          popoverSessions.length > 0 ? popoverSessions.map((summary) => (
+                            <div
+                              key={summary.conversationId}
+                              data-active={summary.conversationId === state.conversationId}
+                              className="haven-ai-workbench__popover-row"
+                            >
+                              <button
+                                type="button"
+                                disabled={isDrafting || busy || historyWriteBlocked}
+                                onClick={() => {
+                                  setHistoryPopoverOpen(false)
+                                  void openConversation(summary.conversationId)
+                                }}
+                                className="haven-ai-workbench__popover-select disabled:opacity-50"
+                              >
+                                <strong>{summary.title}</strong>
+                                <span>{`${summary.messageCount} 条消息${summary.lastMessagePreview ? ` · ${summary.lastMessagePreview}` : ""}`}</span>
+                              </button>
+                              <button
+                                type="button"
+                                aria-label={`移除会话：${summary.title}`}
+                                disabled={busy || isDrafting}
+                                onClick={() => void deleteConversation(summary.conversationId)}
+                                className="haven-ai-workbench__popover-delete disabled:opacity-40"
+                              >
+                                删除
+                              </button>
+                            </div>
+                          )) : (
+                            <p className="haven-ai-workbench__popover-empty">
+                              还没有保存过会话。发送第一条消息后会自动保存在本机。
+                            </p>
+                          )
+                        ) : fallbackSessions.length > 0 ? (
+                          fallbackSessions.map((snapshot) => (
+                            <div key={snapshot.conversationId} className="haven-ai-workbench__popover-row">
+                              <button
+                                type="button"
+                                disabled={isDrafting || busy}
+                                onClick={() => {
+                                  setHistoryPopoverOpen(false)
+                                  dispatch({ type: "restore-conversation", snapshot })
+                                  setInput("")
+                                  setView("conversation")
+                                }}
+                                className="haven-ai-workbench__popover-select disabled:opacity-50"
+                              >
+                                <strong>{snapshot.messages.find((message) => message.role === "user")?.text.slice(0, 36) ?? "新会话"}</strong>
+                                <span>仅本次打开期间保留</span>
+                              </button>
+                            </div>
+                          ))
+                        ) : (
+                          <p className="haven-ai-workbench__popover-empty">
+                            暂无历史会话。发送消息后可在这里随时切换。
+                          </p>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  aria-label="新会话"
+                  title={isDrafting || busy ? "当前操作完成后才能新建会话" : "新会话"}
+                  disabled={isDrafting || busy || historyWriteBlocked}
+                  onClick={() => startNewConversation()}
+                  className="haven-ai-workbench__new-btn"
+                >
+                  <Plus size={15} strokeWidth={2} aria-hidden="true" />
+                </button>
+              </>
+            )}
           </div>
           <div className="haven-ai-workbench__actions">
-            <button
-              type="button"
-              aria-label="新会话"
-              title={isDrafting || busy ? "当前操作完成后才能新建会话" : "新会话"}
-              disabled={isDrafting || busy}
-              onClick={() => {
-                dispatch({ type: "reset" })
-                setInput("")
-                setSelectedProposalId(null)
-                setView("conversation")
-              }}
-              className="flex h-[36px] w-[36px] items-center justify-center rounded-[10px] border border-[var(--haven-settings-border)] bg-[var(--haven-settings-card)] text-[var(--haven-settings-muted-strong)] transition-colors hover:bg-[var(--haven-settings-card)] disabled:cursor-not-allowed disabled:opacity-45"
-            >
-              <Plus size={16} strokeWidth={1.8} /><span>新会话</span>
-            </button>
+            {view !== "conversation" && (
+              <button
+                type="button"
+                aria-label="新会话"
+                title={isDrafting || busy ? "当前操作完成后才能新建会话" : "新会话"}
+                disabled={isDrafting || busy || historyWriteBlocked}
+                onClick={() => startNewConversation()}
+              >
+                <Plus size={15} strokeWidth={1.9} aria-hidden="true" /><span>新会话</span>
+              </button>
+            )}
             <button
               type="button"
               aria-label="提案历史"
               aria-pressed={view === "proposals"}
               onClick={() => setView((current) => current === "proposals" ? "conversation" : "proposals")}
-              className={cn(
-                "flex h-[36px] w-[36px] items-center justify-center rounded-[10px] border border-[var(--haven-settings-border)] transition-colors hover:bg-[var(--haven-settings-card)]",
-                view === "proposals" ? "bg-[var(--haven-settings-primary-12)] text-[var(--haven-settings-primary)]" : "bg-[var(--haven-settings-card)] text-[var(--haven-settings-muted-strong)]",
-              )}
             >
-              <Clock3 size={16} strokeWidth={1.8} /><span>提案</span>
+              <Clock3 size={15} strokeWidth={1.9} aria-hidden="true" /><span>提案</span>
             </button>
             <button
               type="button"
               aria-label="执行记录"
               aria-pressed={view === "trace"}
               onClick={() => setView((current) => current === "trace" ? "conversation" : "trace")}
-              className={cn(
-                "flex h-[36px] w-[36px] items-center justify-center rounded-[10px] border border-[var(--haven-settings-border)] transition-colors hover:bg-[var(--haven-settings-card)]",
-                view === "trace" ? "bg-[var(--haven-settings-primary-12)] text-[var(--haven-settings-primary)]" : "bg-[var(--haven-settings-card)] text-[var(--haven-settings-muted-strong)]",
-              )}
             >
-              <Activity size={16} strokeWidth={1.8} /><span>执行记录</span>
+              <Activity size={15} strokeWidth={1.9} aria-hidden="true" /><span>轨迹</span>
             </button>
             <button
               type="button"
               aria-label="AI 设置"
               disabled={!onOpenSettings}
               onClick={() => onOpenSettings?.()}
-              className="flex h-[36px] w-[36px] items-center justify-center rounded-[10px] border border-[var(--haven-settings-border)] bg-[var(--haven-settings-card)] text-[var(--haven-settings-muted-strong)] transition-colors hover:bg-[var(--haven-settings-card)]"
             >
-              <Settings2 size={16} strokeWidth={1.8} /><span>AI 设置</span>
+              <Settings2 size={15} strokeWidth={1.9} aria-hidden="true" /><span>AI 设置</span>
             </button>
           </div>
         </header>
-        <div className="haven-ai-workbench__context">
-          <span>{mockMode ? "交互预览" : previewMode ? "本地预览" : profileId ? "已选择 AI 服务" : "未选择 AI 服务"}</span>
-          {view !== "conversation" ? <button type="button" onClick={() => setView("conversation")}>返回对话<ArrowRight size={13} aria-hidden="true" /></button> : <span>设置改动需经你批准</span>}
-        </div>
 
         {issue && (
           <div role="alert" aria-label={issue.title} className={cn(
-            "flex shrink-0 items-start gap-2.5 border-b px-6 py-3 text-[12px] leading-5",
-            issue.tone === "danger" ? "border-[#ff3b30]/25 bg-[#fdecea] text-[#a3231a]" : "border-[#f0b429]/30 bg-[#fff8e5] text-[#7a5a1a]",
+            "mx-auto mb-3 flex w-full max-w-[720px] shrink-0 items-start gap-2.5 rounded-2xl border px-4 py-3 text-[12px] leading-5",
+            issue.tone === "danger" ? "border-[#ff3b30]/25 bg-[#fdecea] text-[#a3231a] dark:border-[#ff453a]/30 dark:bg-[#3a1a18] dark:text-[#ff8a80]" : "border-[#f0b429]/30 bg-[#fff8e5] text-[#7a5a1a] dark:border-[#f0b429]/30 dark:bg-[#3a2f12] dark:text-[#f0b429]",
           )}>
             {issue.tone === "danger"
               ? <CircleX className="mt-0.5 h-[15px] w-[15px] shrink-0" strokeWidth={2.2} />
@@ -1724,22 +2541,71 @@ export function AiAssistantDialog({
           </div>
         )}
 
+        {historyNotice && (
+          <div role="alert" aria-label={historyNotice.title} className={cn(
+            "mx-auto mb-3 flex w-full max-w-[720px] shrink-0 items-start gap-2.5 rounded-2xl border px-4 py-3 text-[12px] leading-5",
+            historyNotice.tone === "danger" ? "border-[#ff3b30]/25 bg-[#fdecea] text-[#a3231a] dark:border-[#ff453a]/30 dark:bg-[#3a1a18] dark:text-[#ff8a80]" : "border-[#f0b429]/30 bg-[#fff8e5] text-[#7a5a1a] dark:border-[#f0b429]/30 dark:bg-[#3a2f12] dark:text-[#f0b429]",
+          )}>
+            {historyNotice.tone === "danger"
+              ? <CircleX className="mt-0.5 h-[15px] w-[15px] shrink-0" strokeWidth={2.2} />
+              : <TriangleAlert className="mt-0.5 h-[15px] w-[15px] shrink-0" strokeWidth={2.2} />}
+            <p className="min-w-0">
+              <span className="font-semibold">{historyNotice.title}</span>
+              <span className="mt-0.5 block">{historyNotice.message}</span>
+              {conversations.save.status === "error" && <span className="mt-1 block">请先处理未保存内容，再新建或切换会话。</span>}
+              {conversations.save.conflict && <button type="button" className="mt-2 font-semibold underline" onClick={() => void openConversation(state.conversationId)}>重新读取已保存版本（放弃当前未保存内容）</button>}
+              {conversations.save.status === "error" && !conversations.save.conflict && <button type="button" className="mt-2 font-semibold underline" onClick={() => { savingSignatureRef.current = null; setSaveRetry((value) => value + 1) }}>重试保存当前会话</button>}
+              {conversations.save.status === "error" && <button type="button" className="mt-2 ml-4 font-semibold underline" onClick={() => startNewConversation(true)}>放弃未保存内容并新建会话</button>}
+            </p>
+          </div>
+        )}
+
         {view === "conversation" && (
-          <div className="flex min-h-0 flex-1 flex-col">
-            {messagesPane}
-            {composer}
+          <div className={cn(
+            "flex min-h-0 flex-1 flex-col",
+            isFreshEmbedded && "haven-ai-workbench__welcome-stage settings-scrollbar-hidden",
+          )}>
+            {isFreshEmbedded ? (
+              <div className="haven-ai-workbench__welcome-hero">
+                <p className="haven-ai-workbench__welcome-kicker">HAVEN COPILOT · 栖伴</p>
+                <h3>想怎么调整今天的阅读体验？</h3>
+                <p>读取本机阅读设置并整理可审查提案，每次改动均由你确认后应用。</p>
+              </div>
+            ) : (
+              messagesPane
+            )}
+
+            {renderEmbeddedComposer(isFreshEmbedded)}
+
+            {isFreshEmbedded && (
+              <div className="haven-ai-workbench__starters" aria-label="对话快捷操作">
+                {WELCOME_STARTERS.map((starter) => (
+                  <button
+                    key={starter.id}
+                    type="button"
+                    aria-label={starter.ariaLabel}
+                    disabled={isDrafting || historyBusy || providerLoading}
+                    onClick={() => submitPrompt(starter.prompt)}
+                    className="haven-ai-workbench__starter-card"
+                  >
+                    <strong>{starter.title}</strong>
+                    <span>{starter.description}</span>
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
         )}
 
         {view === "trace" && (
-          <div role="tabpanel" aria-label="执行记录" className="settings-scrollbar-hidden min-h-0 flex-1 overflow-y-auto px-[32px] py-7 sm:px-12">
-            <div className="mx-auto w-full max-w-[720px]">{traceInspector}</div>
+          <div role="tabpanel" aria-label="执行记录" className="settings-scrollbar-hidden min-h-0 flex-1 overflow-y-auto px-2 py-4 sm:px-4">
+            <div className="mx-auto w-full max-w-[740px]">{traceInspector}</div>
           </div>
         )}
 
         {view === "proposals" && (
-          <div role="tabpanel" aria-label="提案历史" className="settings-scrollbar-hidden min-h-0 flex-1 overflow-y-auto px-6 py-6 sm:px-10">
-            <div className="mx-auto w-full max-w-[760px]">
+          <div role="tabpanel" aria-label="提案历史" className="settings-scrollbar-hidden min-h-0 flex-1 overflow-y-auto px-2 py-4 sm:px-4">
+            <div className="mx-auto w-full max-w-[740px]">
               {historyPane}
             </div>
           </div>
@@ -1917,15 +2783,16 @@ function ProposalAttachment({
   return (
     <section
       aria-label="设置提案"
-      className="w-full rounded-2xl border border-[var(--haven-settings-border)] bg-[var(--haven-settings-card)] p-[16px] text-left dark:border-[var(--haven-settings-border)] dark:bg-[var(--haven-settings-card)]"
+      className="haven-proposal-card"
     >
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0">
-          <p className="text-[13px] font-semibold">{record.title}</p>
+          <p className="haven-proposal-card__kicker">{`SETTING PROPOSAL · ${record.targetLabel}`}</p>
+          <p className="mt-1 text-[16px] font-semibold tracking-[-0.015em] text-[var(--haven-settings-foreground)]">{record.title}</p>
           {(record.mock || record.template || record.digestPreview) && (
             <p
               role="note"
-              className="mt-1 inline-flex items-center gap-1.5 rounded-full bg-[#f0b429]/[0.18] px-2.5 py-0.5 text-[11px] font-semibold text-[#b7791f] dark:text-[#f0b429]"
+              className="mt-1.5 inline-flex items-center gap-1.5 rounded-full bg-[#f0b429]/[0.16] px-2.5 py-0.5 text-[11px] font-semibold text-[#925207] dark:text-[#f0b429]"
             >
               {record.digestPreview
                 ? "本地预览 · 非真实模型输出"
@@ -1934,32 +2801,17 @@ function ProposalAttachment({
                   : "固定建议 · 非模型生成"}
             </p>
           )}
-          <p className="mt-1 text-[11px] text-[var(--haven-settings-muted-strong)] dark:text-[var(--haven-settings-muted-strong)]">
-            {`作用域 ${record.targetLabel} · digest ${digestDisplay(record)}`}
-          </p>
-          <p className="mt-0.5 text-[11px] text-[var(--haven-settings-muted-strong)] dark:text-[var(--haven-settings-muted-strong)]">
-            基线版本 {record.expectedRevision ?? "未提供（本地预览）"}
-          </p>
-          {/*
-            模型来源只在真实 Provider 路径上出现。模板与本地预览恒为 null，
-            因此这一行本身就是"这份建议到底是不是模型给的"的可核对证据。
-          */}
-          {record.modelId && (
-            <p className="mt-0.5 text-[11px] text-[var(--haven-settings-muted-strong)] dark:text-[var(--haven-settings-muted-strong)]">
-              {`模型 ${record.modelId}`}
-            </p>
-          )}
         </div>
         <span
           className={cn(
-            "shrink-0 rounded-full px-2.5 py-1 text-[11px] font-semibold",
+            "shrink-0 rounded-full px-3 py-1 text-[11px] font-semibold",
             record.status === "pending"
               ? "bg-[var(--haven-settings-primary-12)] text-[var(--haven-settings-primary)]"
               : record.status === "applied"
                 ? "bg-[#34c759]/[0.16] text-[#248a3d] dark:text-[#30d158]"
                 : record.status === "rejected"
                   ? "bg-black/[0.05] text-[var(--haven-settings-muted-strong)] dark:bg-[var(--haven-settings-control)] dark:text-[var(--haven-settings-muted-strong)]"
-                  : "bg-[#f0b429]/[0.18] text-[#b7791f] dark:text-[#f0b429]",
+                  : "bg-[#f0b429]/[0.18] text-[#925207] dark:text-[#f0b429]",
           )}
         >
           {PROPOSAL_STATUS_LABEL[record.status]}
@@ -1969,23 +2821,35 @@ function ProposalAttachment({
       {record.changes.length === 0 && (
         <p className="mt-3 text-[12px] leading-5 text-[var(--haven-settings-muted-strong)]">{record.summary}</p>
       )}
-      <ul className="mt-3 space-y-1.5">
+      <ul className="haven-proposal-card__diff-list">
         {record.changes.map((change) => (
           <li
             key={change.key}
-            className="flex flex-wrap items-center justify-between gap-[8px] rounded-xl bg-black/[0.025] px-3 py-[8px] dark:bg-[var(--haven-settings-control)]"
+            className="haven-proposal-card__diff-row"
           >
-            <span className="text-[13px] font-medium">{change.label}</span>
-            <span className="flex items-center gap-[8px] text-[12px]">
-              <span className="rounded-md bg-black/[0.05] px-[8px] py-0.5 text-[var(--haven-settings-muted-strong)] dark:bg-[var(--haven-settings-control)] dark:text-[var(--haven-settings-muted-strong)]">
+            <span className="text-[13.5px] font-medium text-[var(--haven-settings-foreground)]">{change.label}</span>
+            <span className="flex items-center gap-2 text-[12.5px]">
+              <span className="text-[var(--haven-settings-muted)]">
                 {change.from}
               </span>
-              <ArrowRight className="h-3.5 w-3.5 text-[var(--haven-settings-muted-strong)]" strokeWidth={2} />
-              <span className="rounded-md bg-[var(--haven-settings-primary-12)] px-[8px] py-0.5 font-semibold text-[var(--haven-settings-primary)]">{change.to}</span>
+              <ArrowRight className="h-3.5 w-3.5 text-[var(--haven-settings-muted-faint)]" strokeWidth={2} aria-hidden="true" />
+              <span className="rounded-md bg-[var(--haven-settings-primary-12)] px-2.5 py-0.5 font-semibold text-[var(--haven-settings-primary)]">{change.to}</span>
             </span>
           </li>
         ))}
       </ul>
+
+      <div className="haven-proposal-card__meta-bar">
+        <p className="haven-proposal-card__digest">
+          {`作用域 ${record.targetLabel} · digest ${digestDisplay(record)}`}
+        </p>
+        <p>
+          基线版本 {record.expectedRevision ?? "未提供（本地预览）"}
+        </p>
+        {record.modelId && (
+          <p>{`模型 ${record.modelId}`}</p>
+        )}
+      </div>
 
       {record.status === "rejected" && (
         <p className="mt-3 flex items-center gap-[8px] rounded-xl bg-black/[0.03] px-3 py-[8px] text-[12px] text-[var(--haven-settings-muted-strong)] dark:bg-[var(--haven-settings-control)] dark:text-[var(--haven-settings-muted-strong)]">
@@ -2031,34 +2895,37 @@ function ProposalAttachment({
 
       {record.receipt && <ProposalReceipt receipt={record.receipt} record={record} />}
 
-      <div className="mt-3 flex flex-wrap items-center gap-[8px]">
+      <div className="mt-4 flex flex-wrap items-center justify-between gap-3 pt-1">
         <button
           type="button"
           onClick={onViewTrace}
-          className="rounded-full border border-[var(--haven-settings-border)] px-3 py-1.5 text-[12px] font-medium text-[var(--haven-settings-muted-strong)] transition-colors hover:text-[var(--haven-settings-primary)] dark:border-[var(--haven-settings-border)] dark:text-[var(--haven-settings-muted-strong)]"
+          className="inline-flex items-center gap-1 text-[12px] font-medium text-[var(--haven-settings-muted-strong)] transition-colors hover:text-[var(--haven-settings-foreground)]"
         >
           查看执行轨迹
+          <ArrowUpRight className="h-3.5 w-3.5" strokeWidth={2} aria-hidden="true" />
         </button>
-        {isRejectable && (
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => { void onReject(record.id) }}
-            className="rounded-full border border-[var(--haven-settings-border)] px-3 py-1.5 text-[12px] font-semibold text-[#d70015] transition-colors hover:bg-[#d70015]/[0.06] disabled:cursor-not-allowed disabled:opacity-50 dark:border-[var(--haven-settings-border)]"
-          >
-            拒绝
-          </button>
-        )}
-        {isPending && (
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => { void onApprove(record.id) }}
-            className="rounded-full bg-[var(--haven-settings-primary)] px-[16px] py-1.5 text-[12px] font-semibold text-[var(--haven-settings-primary-foreground)] transition-colors hover:bg-[var(--haven-settings-primary-hover)] disabled:cursor-not-allowed disabled:opacity-50"
-          >
-            批准并应用
-          </button>
-        )}
+        <div className="flex flex-wrap items-center gap-2">
+          {isRejectable && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => { void onReject(record.id) }}
+              className="rounded-full border border-[var(--haven-settings-border)] px-4 py-1.5 text-[12px] font-medium text-[var(--haven-settings-foreground)] transition-colors hover:bg-[var(--haven-settings-card-hover)] disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              拒绝
+            </button>
+          )}
+          {isPending && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => { void onApprove(record.id) }}
+              className="rounded-full bg-[var(--haven-settings-strong-surface)] px-5 py-1.5 text-[12px] font-semibold text-[var(--haven-settings-strong-foreground)] transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45"
+            >
+              批准并应用
+            </button>
+          )}
+        </div>
       </div>
     </section>
   )
@@ -2167,10 +3034,20 @@ function TraceInspector({
   steps,
   statuses,
   running,
+  conversationId,
+  recordedEvents,
+  readError,
+  backendTraceAvailable,
 }: {
   steps: AiAssistantTraceStep[]
   statuses: AiAssistantTraceNodeStatus[]
   running: boolean
+  /** 轨迹所属的会话：会话 id 即 Agent session id，换会话即换轨迹。 */
+  conversationId: string
+  /** 后端为该会话记录的实际事件；null 表示未读取或读取失败。 */
+  recordedEvents: AgentTraceEventDto[] | null
+  backendTraceAvailable: boolean
+  readError: string | null
 }) {
   return (
     <div className="min-w-0">
@@ -2178,8 +3055,18 @@ function TraceInspector({
       <p className="mt-1 text-[11px] leading-5 text-[var(--haven-settings-muted-strong)] dark:text-[var(--haven-settings-muted-strong)]">
         只读步骤记录，不含查询语句、本机路径或凭据。
       </p>
+      <p className="mt-1 text-[11px] text-[var(--haven-settings-muted-strong)] dark:text-[var(--haven-settings-muted-strong)]">
+        {`当前会话 ${conversationId.slice(0, 8)}`}
+        {recordedEvents === null ? "" : ` · 本机记录 ${recordedEvents.length} 个事件`}
+      </p>
+      {readError && <p role="alert" className="mt-1 text-[11px] text-[var(--haven-settings-danger)]">{readError}</p>}
+      {backendTraceAvailable && (recordedEvents === null
+        ? <p className="mt-3 text-[11px]">{readError ? "未能确认后端执行记录。" : "正在读取后端执行记录…"}</p>
+        : <RecordedTrace events={recordedEvents} />)}
+      {!backendTraceAvailable && <>
+      <p className="mt-3 text-[11px]">当前交互预览，以下节点由页面状态推导。</p>
       <ol aria-label="执行轨迹节点" className="mt-[16px]">
-        {steps.map((step, index) => (
+        {steps.map((step, index) => statuses[index] !== "pending" && (
           <TraceNode
             key={step.id}
             step={step}
@@ -2195,6 +3082,7 @@ function TraceInspector({
           还没有执行记录。在对话中提交需求后，这里会逐步显示读取与提案节点。
         </p>
       )}
+      </>}
     </div>
   )
 }

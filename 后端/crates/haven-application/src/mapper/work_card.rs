@@ -11,9 +11,11 @@ use haven_common::AppError;
 use haven_domain::entities::{ArtworkRef, Edition, MediaItem, Progress, Work};
 use haven_domain::enums::{CompletionState, MediaType};
 
+use crate::mapper::locator::book_locator_to_dto;
 use crate::mapper::progress::progress_summary;
 use crate::wire::{
-    ContentCategory, LabelHint, MediaTypeDto, PrimaryActionDto, PrimaryActionKind, WorkCardDto,
+    BookLocatorDto, ContentCategory, LabelHint, LocatorDto, MediaTypeDto, PrimaryActionDto,
+    PrimaryActionKind, WorkCardDto,
 };
 
 /// WorkCardDto 组装输入（领域切片，由 Service 聚合后传入）。
@@ -25,14 +27,47 @@ pub struct WorkCardInput<'a> {
     pub favorite: bool,
 }
 
+pub async fn enrich_source_categories<
+    R: haven_domain::contracts::WorkRepository + Sync + ?Sized,
+>(
+    card: &mut WorkCardDto,
+    repository: &R,
+    work_id: haven_domain::ids::WorkId,
+) -> Result<(), AppError> {
+    let refs = match repository.list_source_refs(work_id).await {
+        Ok(refs) => refs,
+        Err(error) if error.code().as_str() == "WORK_SOURCE_REFS_UNIMPLEMENTED" => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let book_sources = crate::services::source_registry::builtin_book_source_ids()?;
+    if refs
+        .iter()
+        .any(|reference| book_sources.contains(&reference.provider))
+    {
+        // Article remains the actual safe HTML reader engine. Only its product
+        // classification changes when registered book provenance proves it.
+        if card.available_media_types.contains(&MediaTypeDto::Article) {
+            card.categories
+                .retain(|category| *category != ContentCategory::Periodical);
+            if !card.categories.contains(&ContentCategory::Book) {
+                card.categories.push(ContentCategory::Book);
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn work_card(input: &WorkCardInput<'_>) -> Result<WorkCardDto, AppError> {
     let categories = derive_categories(input);
     let media_types = derive_media_types(input);
 
     Ok(WorkCardDto {
+        authors: None,
+        source_importable: None,
         work_id: input.work.id.to_string(),
         title: input.work.canonical_title.clone(),
         original_title: input.work.original_title.clone(),
+        alternate_titles: None,
         description: input.work.description.clone(),
         categories,
         available_media_types: media_types,
@@ -45,6 +80,7 @@ pub fn work_card(input: &WorkCardInput<'_>) -> Result<WorkCardDto, AppError> {
         progress: input.progress.map(progress_summary).transpose()?,
         primary_action: primary_action(input)?,
         // v0.2（契约 §36.1）：Enrichment 匹配写入前的诚实空集；V2-B 流水线填充。
+        source_reference: None,
         external_ids: Vec::new(),
     })
 }
@@ -116,6 +152,7 @@ pub fn primary_action_for_media_item(
     media_item: &MediaItem,
     progress: Option<&Progress>,
 ) -> PrimaryActionDto {
+    let progress = progress.filter(|value| value.media_item_id == media_item.id);
     let kind = match edition_type {
         MediaType::Movie | MediaType::Series | MediaType::Episode | MediaType::Audio => {
             PrimaryActionKind::Playback
@@ -137,7 +174,27 @@ pub fn primary_action_for_media_item(
         label_hint,
         edition_id: edition_id.to_string(),
         media_item_id: Some(media_item.id.to_string()),
-        locator: None,
+        // The text reader's existing 0.1 compatibility identity is stable across
+        // short-lived sessions. Issue it here from the actual media item rather
+        // than requiring the frontend to invent a publication path or open a
+        // reading session merely to mark a newly imported book complete.
+        locator: if media_item.media_type == MediaType::Book {
+            Some(LocatorDto::Book(
+                match progress.map(|value| &value.locator) {
+                    Some(haven_domain::locator::Locator::Book(locator)) => {
+                        book_locator_to_dto(locator)
+                    }
+                    _ => BookLocatorDto {
+                        publication_resource: format!("haven-resource://text/{}", media_item.id),
+                        progression: Some(0.0),
+                        text_anchor: None,
+                        format_locator: None,
+                    },
+                },
+            ))
+        } else {
+            None
+        },
     }
 }
 
@@ -357,6 +414,81 @@ mod tests {
         let action = primary_action(&input).unwrap().unwrap();
         assert_eq!(action.kind, PrimaryActionKind::Reader);
         assert_eq!(action.label_hint, LabelHint::Start);
+        let Some(LocatorDto::Book(locator)) = action.locator else {
+            panic!("new books need a backend-issued starting locator");
+        };
+        assert_eq!(
+            locator.publication_resource,
+            format!("haven-resource://text/{}", input.media_items[0].id)
+        );
+        assert_eq!(locator.progression, Some(0.0));
+    }
+
+    #[test]
+    fn book_action_retains_matching_locator_and_ignores_other_item_progress() {
+        use haven_domain::ids::ProgressId;
+        use haven_domain::locator::{BookLocator, Locator, TextAnchor};
+        let work = sample_work();
+        let edition = sample_edition(work.id, MediaType::Book);
+        let item = sample_item(edition.id, MediaType::Book);
+        let mut progress = Progress {
+            id: ProgressId::new(),
+            work_id: work.id,
+            edition_id: edition.id,
+            media_item_id: item.id,
+            locator: Locator::Book(BookLocator {
+                publication_resource: "existing-resource".into(),
+                progression: Some(0.5),
+                text_anchor: Some(TextAnchor {
+                    exact: Some("anchor".into()),
+                    prefix: None,
+                    suffix: None,
+                }),
+                format_locator: Some("existing-format-position".into()),
+            }),
+            completion: CompletionState::InProgress,
+            percentage: Some(0.5),
+            last_active_at: haven_common::UtcMillis(1),
+            updated_at: haven_common::UtcMillis(1),
+            revision: Some("revision".into()),
+            keyframe_uri: None,
+        };
+        let action =
+            primary_action_for_media_item(edition.id, MediaType::Book, &item, Some(&progress));
+        assert_eq!(action.label_hint, LabelHint::Continue);
+        let Some(LocatorDto::Book(locator)) = action.locator else {
+            panic!("book locator missing")
+        };
+        assert_eq!(locator.publication_resource, "existing-resource");
+        assert_eq!(
+            locator.format_locator.as_deref(),
+            Some("existing-format-position")
+        );
+        assert_eq!(
+            locator.text_anchor.unwrap().exact.as_deref(),
+            Some("anchor")
+        );
+        progress.media_item_id = MediaItemId::new();
+        let action =
+            primary_action_for_media_item(edition.id, MediaType::Book, &item, Some(&progress));
+        assert_eq!(action.label_hint, LabelHint::Start);
+        let Some(LocatorDto::Book(locator)) = action.locator else {
+            panic!("book locator missing")
+        };
+        assert_eq!(locator.progression, Some(0.0));
+        assert_ne!(locator.publication_resource, "existing-resource");
+        let pdf = sample_item(edition.id, MediaType::Document);
+        assert!(
+            primary_action_for_media_item(edition.id, MediaType::Document, &pdf, None)
+                .locator
+                .is_none()
+        );
+        let article = sample_item(edition.id, MediaType::Article);
+        assert!(
+            primary_action_for_media_item(edition.id, MediaType::Article, &article, None)
+                .locator
+                .is_none()
+        );
     }
 
     #[test]

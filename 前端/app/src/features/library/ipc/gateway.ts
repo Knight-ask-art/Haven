@@ -23,6 +23,11 @@ import { markCompletedProgress } from "@/features/progress/ipc/progress-gateway"
 /** 每个 IPC 请求的上限；调用方必须继续消费 nextCursor。 */
 export const LIST_LIMIT = 200
 
+/** Remove the library record and its user state; the backend retains physical files. */
+export async function removeLibraryItem(workId: string): Promise<void> {
+  await getHavenClient().libraryRemove({ workId })
+}
+
 function deriveCardType(card: WorkCardDto): string {
   const media = card.availableMediaTypes
   if (media.includes("series") || media.includes("episode")) return "tv"
@@ -38,9 +43,8 @@ function deriveCardType(card: WorkCardDto): string {
 /**
  * A library card can have a consumable media item before it has any saved
  * progress. These are the only locator kinds whose start position is
- * unambiguous from the card contract. Books are intentionally excluded: a
- * BookLocator needs the real publication resource (for example an EPUB
- * spine item), which is not exposed by WorkCardDto.
+ * unambiguous from the card contract. Book locators must be issued by the
+ * backend primary action; this frontend never synthesizes publication keys.
  */
 export function defaultCompletionLocator(card: WorkCardDto): LocatorDto | null {
   const mediaItemId = card.primaryAction?.mediaItemId ?? card.progress?.mediaItemId
@@ -82,7 +86,9 @@ export function defaultCompletionLocator(card: WorkCardDto): LocatorDto | null {
 }
 
 function toMediaItemData(card: WorkCardDto): LibraryMediaItemData {
-  const progressLocator = card.primaryAction?.locator ?? card.progress?.locator ?? defaultCompletionLocator(card)
+  const progressMediaItemId = card.primaryAction?.mediaItemId ?? card.progress?.mediaItemId
+  const progressLocator = (card.progress?.mediaItemId === progressMediaItemId ? card.progress?.locator : null)
+    ?? card.primaryAction?.locator ?? defaultCompletionLocator(card)
   return {
     id: card.workId,
     title: card.title,
@@ -94,7 +100,7 @@ function toMediaItemData(card: WorkCardDto): LibraryMediaItemData {
     rating: card.ratingValue != null ? String(card.ratingValue) : undefined,
     description: card.description ?? undefined,
     favorite: card.favorite,
-    progressMediaItemId: card.primaryAction?.mediaItemId ?? card.progress?.mediaItemId,
+    progressMediaItemId,
     progressLocator,
   }
 }
@@ -148,15 +154,23 @@ export async function getLibraryBrowsePage(
   }
 }
 
-/** 消费完整 cursor 链；循环 cursor 是协议错误，不能静默重复请求。 */
-export async function loadAllLibraryPages(client: HavenClient = getHavenClient()): Promise<LibraryMediaItemData[]> {
+export interface LibraryPageStream {
+  cursor?: string | null
+  seen?: Set<string>
+  onPage?: (items: LibraryMediaItemData[], nextCursor: string | null) => void
+}
+
+/** Consume a cursor chain, exposing each validated page before the next request. */
+export async function loadAllLibraryPages(client: HavenClient = getHavenClient(), stream: LibraryPageStream = {}): Promise<LibraryMediaItemData[]> {
   const items: LibraryMediaItemData[] = []
-  const seen = new Set<string>()
-  let cursor: string | null = null
+  const seen = new Set(stream.seen)
+  let cursor: string | null = stream.cursor ?? null
   for (;;) {
     const page = await client.libraryList(listRequest(cursor))
-    items.push(...page.items.map(toMediaItemData))
+    const received = page.items.map(toMediaItemData)
     cursor = acceptLibraryCursor(seen, page.nextCursor)
+    items.push(...received)
+    stream.onPage?.(received, cursor)
     if (cursor === null) return items
   }
 }
@@ -169,10 +183,10 @@ export async function findLibraryItemById(
 }
 
 /** 拉取媒体库卡片投影：浏览器演示目录 or 真实 library_list（完整 cursor 序列）。 */
-export async function getLibraryBrowseItems(): Promise<LibraryMediaItemData[]> {
+export async function getLibraryBrowseItems(stream?: LibraryPageStream): Promise<LibraryMediaItemData[]> {
   const runtimeState = resolveLibraryRuntimeState(getHavenClientMode())
   if (runtimeState === "demo") return REPRESENTATIVE_ITEMS
-  return loadAllLibraryPages(getHavenClient())
+  return loadAllLibraryPages(getHavenClient(), stream)
 }
 
 /** 详情页收藏初始化使用同一服务端 WorkCard 投影，避免 localStorage 伪造权威状态。 */

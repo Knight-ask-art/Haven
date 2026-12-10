@@ -1,91 +1,113 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import type { ReactNode } from "react"
 import { Check, Info, LockKeyhole, MoreHorizontal, Plus, Search, Settings2, Trash2, TriangleAlert } from "lucide-react"
 import { cn } from "@/lib/utils"
 import { toHavenError, type HavenError } from "@/lib/ipc/errors"
 import { useNotice } from "@/app/notice-center/notice-context"
-import { addSource, isComicLibrarySourceId, isCustomSourceId, isFeedSourceId, isKavitaSourceId, isTvboxSourceId, listSources, removeSource, setSourceCredential, setSourceEnabled, setSourceEndpoint, updateSource, SOURCE_HEALTH_LABELS, type SourceAddKind, type SourceDescriptorWire } from "../ipc/sources-gateway"
+import { applyVideoSourcePreset, addSource, isComicLibrarySourceId, isCustomSourceId, isFeedSourceId, isKavitaSourceId, isTvboxSourceId, listSources, removeSource, setSourceCredential, setSourceEnabled, setSourceEndpoint, updateSource, SOURCE_HEALTH_LABELS, type SourceAddKind, type SourceDescriptorWire } from "../ipc/sources-gateway"
 import type { SourceCategoryDto, SourceKindDto, SourceRegistryDto } from "@/lib/ipc/generated/wire"
 import { SOURCE_CATEGORY_LABELS, SOURCE_CATEGORY_ORDER, SOURCE_MODE_LABELS, sourceUsesConfiguredEndpoint } from "../lib/source-catalog"
 import { TvboxConfigImporter } from "./TvboxConfigImporter"
 import { SettingsDialog } from "./SettingsDialog"
+import { VideoSourceManager } from "./VideoSourceManager"
+import { RuleSourceManager } from "./RuleSourceManager"
+import { SourceValidationDialog } from "./SourceValidationDialog"
 import "./sources-settings.css"
 
-/** CMS10 端点输入行：仅 cms10 显示；端点必须由用户明确填写。 */
+type SourceMutation = (action: () => Promise<void>) => Promise<void>
+
+/** CMS10 端点配置：可明确选择后端内置预设，或自行填写接口。 */
 function Cms10EndpointRow({
   source,
   showNotice,
-  onChanged,
+  runMutation,
+  busy,
 }: {
   source: SourceDescriptorWire
   showNotice: (message: string) => void
-  onChanged: () => void
+  runMutation: SourceMutation
+  busy: boolean
 }) {
   const { confirm } = useNotice()
   const [endpoint, setEndpoint] = useState("")
   const [saving, setSaving] = useState(false)
   const [clearing, setClearing] = useState(false)
-  // 保存与清除共用同步锁，覆盖确认和请求，防止确认期间保存新地址后又被清除。
-  const mutating = useRef(false)
+  const [applyingPreset, setApplyingPreset] = useState(false)
   const mounted = useRef(true)
   useEffect(() => {
     mounted.current = true
     return () => { mounted.current = false }
   }, [])
 
+  const applyPreset = async () => {
+    try {
+      await runMutation(async () => {
+        setApplyingPreset(true)
+        await applyVideoSourcePreset()
+        showNotice("已检查内置影视源；您停用的来源及自填地址保持不变")
+      })
+    } catch (error) {
+      showNotice(toHavenError(error).dto.userMessage)
+    } finally {
+      setApplyingPreset(false)
+    }
+  }
+
   const save = async () => {
-    if (mutating.current) return
     const next = endpoint.trim()
     if (next.length === 0) {
       showNotice("请先填写采集接口地址")
       return
     }
-    mutating.current = true
-    setSaving(true)
     try {
-      const result = await setSourceEndpoint({ sourceId: source.sourceId, endpoint: next })
-      if (result.endpointConfigured) {
-        showNotice("端点已保存")
-      } else {
-        showNotice("端点已清除")
-      }
-      onChanged()
+      await runMutation(async () => {
+        setSaving(true)
+        const result = await setSourceEndpoint({ sourceId: source.sourceId, endpoint: next })
+        showNotice(result.endpointConfigured ? "端点已保存" : "端点已清除")
+      })
     } catch (error) {
       showNotice(toHavenError(error).dto.userMessage)
     } finally {
-      mutating.current = false
       setSaving(false)
     }
   }
 
   /** 清除已配置端点：这是会让来源查询失效的动作，先说明后果再执行。 */
   const clear = async () => {
-    if (mutating.current) return
-    mutating.current = true
-    setClearing(true)
     try {
-      const confirmed = await confirm({
-        title: "清除采集接口地址",
-        message: "清除后该来源没有可用的采集接口，来源查询与内容获取都会不可用，直到重新填写地址。确定清除吗？",
-        confirmLabel: "清除",
-        cancelLabel: "取消",
-        dedupeKey: `settings:source:${source.sourceId}:endpoint-clear`,
+      await runMutation(async () => {
+        setClearing(true)
+        const confirmed = await confirm({
+          title: "清除采集接口地址",
+          message: "清除后该来源没有可用的采集接口，来源查询与内容获取都会不可用，直到重新填写地址。确定清除吗？",
+          confirmLabel: "清除",
+          cancelLabel: "取消",
+          dedupeKey: `settings:source:${source.sourceId}:endpoint-clear`,
+        })
+        // 面板关闭后旧确认不得清除重新打开面板时保存的新地址。
+        if (!confirmed || !mounted.current) return
+        await setSourceEndpoint({ sourceId: source.sourceId, endpoint: "" })
+        showNotice("端点已清除")
       })
-      // 面板关闭后旧确认不得清除重新打开面板时保存的新地址。
-      if (!confirmed || !mounted.current) return
-      await setSourceEndpoint({ sourceId: source.sourceId, endpoint: "" })
-      showNotice("端点已清除")
-      onChanged()
     } catch (error) {
       showNotice(toHavenError(error).dto.userMessage)
     } finally {
-      mutating.current = false
       setClearing(false)
     }
   }
 
   return (
     <div className="flex flex-col gap-3 border-t border-[var(--haven-settings-border-subtle)] px-5 py-[16px]">
+      {(
+        <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+          <p className="text-xs text-[var(--haven-settings-muted)]">补齐尚未选择的内置影视来源，保留您停用过的来源及自填地址。部分来源可能共用播放线路。</p>
+          <button type="button" disabled={busy}
+            onClick={() => { void applyPreset() }}
+            className="shrink-0 self-start rounded-full bg-[var(--haven-settings-primary)] px-4 py-2 text-xs font-semibold text-[var(--haven-settings-primary-foreground)] disabled:opacity-50">
+            {applyingPreset ? "配置中…" : "使用内置影视源"}
+          </button>
+        </div>
+      )}
       <div className="flex flex-col gap-[8px] border-t border-[var(--haven-settings-border-subtle)] pt-3 sm:flex-row sm:items-center">
         <label className="min-w-0 flex-1 text-xs text-[var(--haven-settings-muted)]" htmlFor={`endpoint-${source.sourceId}`}>
           用户配置采集接口地址（http/https，例如 https://host/api.php/provide/vod）
@@ -97,17 +119,17 @@ function Cms10EndpointRow({
             className="mt-1 w-full rounded-xl border border-[var(--haven-settings-border-subtle)] bg-[var(--haven-settings-card)] px-3 py-[8px] font-mono text-xs text-[var(--haven-settings-foreground)] outline-none focus:border-[var(--haven-settings-primary)]"
             autoComplete="off"
             spellCheck={false}
-            disabled={saving || clearing}
+            disabled={busy}
           />
           <span className="mt-1 block text-[11px] leading-5">
             {source.endpointConfigured
               ? "该来源已配置端点；填入新地址保存后会覆盖现有配置（原端点不会回显在这里）。"
-              : "该来源尚未配置端点，填写后保存才会参与来源查询。"}
+              : "选择内置影视源，或填写自己的采集接口后保存。"}
           </span>
         </label>
         <button
           type="button"
-          disabled={saving || clearing || endpoint.trim().length === 0}
+          disabled={busy || endpoint.trim().length === 0}
           onClick={() => { void save() }}
           className="shrink-0 self-start rounded-full bg-[var(--haven-settings-primary)] px-[16px] py-[8px] text-xs font-semibold text-[var(--haven-settings-primary-foreground)] disabled:opacity-50 sm:self-center"
         >
@@ -116,7 +138,7 @@ function Cms10EndpointRow({
         {source.endpointConfigured && (
           <button
             type="button"
-            disabled={saving || clearing}
+            disabled={busy}
             onClick={() => { void clear() }}
             className="shrink-0 self-start rounded-full border border-[var(--haven-settings-border-subtle)] px-[16px] py-[8px] text-xs font-semibold text-[var(--haven-settings-danger)] disabled:opacity-50 sm:self-center"
           >
@@ -247,11 +269,20 @@ export function SourcesSettings({ showNotice }: { showNotice: (message: string) 
   const [isLoading, setIsLoading] = useState(true)
   const [loadError, setLoadError] = useState<HavenError | null>(null)
   const [togglingId, setTogglingId] = useState<string | null>(null)
+  // CMS10 所有写入共用父级所有权；筛选列表或折叠配置不会重建锁。
+  const cms10Mutating = useRef(false)
+  const [cms10Busy, setCms10Busy] = useState(false)
   const [category, setCategory] = useState<SourceCategoryDto | "all">("all")
   const [sourceQuery, setSourceQuery] = useState("")
   const [addMenuOpen, setAddMenuOpen] = useState(false)
   const [customAddRequest, setCustomAddRequest] = useState<SourceAddKind | null>(null)
+  const [videoAddRequest, setVideoAddRequest] = useState<"cms10" | "m3u" | null>(null)
+  const [ruleAddRequest, setRuleAddRequest] = useState<"book" | "comic" | null>(null)
+  const [selectedValidationSource, setSelectedValidationSource] = useState<SourceDescriptorWire | null>(null)
   const [tvboxOpenRequest, setTvboxOpenRequest] = useState(0)
+  const [videoDialogOpen, setVideoDialogOpen] = useState(false)
+  const [ruleDialogOpen, setRuleDialogOpen] = useState(false)
+  const [customDialogOpen, setCustomDialogOpen] = useState(false)
   const addMenuRef = useRef<HTMLDivElement>(null)
   const loadEpochRef = useRef(0)
   const mountedRef = useRef(true)
@@ -321,7 +352,32 @@ export function SourcesSettings({ showNotice }: { showNotice: (message: string) 
     }
   }, [addMenuOpen])
 
+  const runCms10Mutation: SourceMutation = async (action) => {
+    if (cms10Mutating.current) return
+    cms10Mutating.current = true
+    setCms10Busy(true)
+    try {
+      await action()
+    } finally {
+      // 持有所有权直到 authoritative 回源结束，包含失败后的状态复核。
+      await load()
+      cms10Mutating.current = false
+      if (mountedRef.current) setCms10Busy(false)
+    }
+  }
+
   const toggleSource = async (source: SourceDescriptorWire) => {
+    if (["cms10", "cms10_360", "cms10_ikun", "cms10_modu", "cms10_haohua", "cms10_hongniu", "cms10_jinying", "cms10_guangsu"].includes(source.sourceId)) {
+      try {
+        await runCms10Mutation(async () => {
+          const result = await setSourceEnabled({ sourceId: source.sourceId, enabled: !source.enabled })
+          showNotice(result.enabled ? `${source.displayName} 已启用` : `${source.displayName} 已停用`)
+        })
+      } catch (error) {
+        showNotice(toHavenError(error).dto.userMessage)
+      }
+      return
+    }
     setTogglingId(source.sourceId)
     try {
       const result = await setSourceEnabled({
@@ -344,10 +400,12 @@ export function SourcesSettings({ showNotice }: { showNotice: (message: string) 
   )), [category, normalizedQuery, registry])
   const builtinSources = visibleSources.filter((source) => !isCustomSourceId(source.sourceId))
 
-  const beginAdding = (kind: SourceAddKind | "tvbox") => {
+  const beginAdding = (kind: SourceAddKind | "tvbox" | "ruleBook" | "ruleComic") => {
     setAddMenuOpen(false)
     // 菜单项马上卸载；先回到稳定触发器，窗口关闭后才有可恢复的焦点。
     addMenuRef.current?.querySelector<HTMLButtonElement>("button")?.focus()
+    if (kind === "cms10" || kind === "m3u") { setVideoAddRequest(kind); return }
+    if (kind === "ruleBook" || kind === "ruleComic") { setRuleAddRequest(kind === "ruleBook" ? "book" : "comic"); return }
     if (kind === "tvbox") {
       setTvboxOpenRequest((request) => request + 1)
       return
@@ -375,15 +433,19 @@ export function SourcesSettings({ showNotice }: { showNotice: (message: string) 
             添加来源
           </button>
           {addMenuOpen && (
-            <div role="menu" aria-label="选择来源类型" className="absolute right-0 top-12 z-40 w-[240px] overflow-hidden rounded-[14px] border border-[var(--haven-settings-border-subtle)] bg-[var(--haven-settings-card)] p-1.5 shadow-[0_12px_32px_rgba(0,0,0,0.14)]">
+            <div role="menu" aria-label="选择来源类型" className="absolute right-0 top-[calc(100%+8px)] z-40 max-h-[calc(100vh-180px)] w-[240px] overflow-y-auto rounded-[14px] border border-[var(--haven-settings-border-subtle)] bg-[var(--haven-settings-card)] p-[6px] shadow-[0_12px_32px_rgba(0,0,0,0.14)]">
+              <button type="button" role="menuitem" onClick={() => beginAdding("cms10")} className="flex min-h-[40px] w-full items-center rounded-[10px] px-[12px] py-[10px] text-left text-xs text-[var(--haven-settings-foreground)] hover:bg-[var(--haven-settings-card-hover)]">CMS10 影视接口</button>
+              <button type="button" role="menuitem" onClick={() => beginAdding("m3u")} className="flex min-h-[40px] w-full items-center rounded-[10px] px-[12px] py-[10px] text-left text-xs text-[var(--haven-settings-foreground)] hover:bg-[var(--haven-settings-card-hover)]">M3U 网址 / 本地文件</button>
               <button type="button" role="menuitem" onClick={() => beginAdding("tvbox")} className="flex w-full flex-col rounded-[10px] px-3 py-2.5 text-left hover:bg-[var(--haven-settings-card-hover)]">
                 <span className="text-[12px] font-semibold text-[var(--haven-settings-foreground)]">TVBox / FongMi</span>
-                <span className="mt-0.5 text-[10px] text-[var(--haven-settings-muted)]">影视配置 URL · 测试后导入</span>
+                <span className="mt-[4px] text-[10px] text-[var(--haven-settings-muted)]">识别 HTTP JSON 站点，加入独立影视子来源</span>
               </button>
               <div className="my-1 h-px bg-[var(--haven-settings-control)]" />
+              <button type="button" role="menuitem" onClick={() => beginAdding("ruleBook")} className="flex min-h-[40px] w-full items-center rounded-[10px] px-[12px] py-[10px] text-left text-xs text-[var(--haven-settings-foreground)] hover:bg-[var(--haven-settings-card-hover)]">图书规则 JSON</button>
+              <button type="button" role="menuitem" onClick={() => beginAdding("ruleComic")} className="flex min-h-[40px] w-full items-center rounded-[10px] px-[12px] py-[10px] text-left text-xs text-[var(--haven-settings-foreground)] hover:bg-[var(--haven-settings-card-hover)]">漫画规则 JSON</button>
               <button type="button" role="menuitem" onClick={() => beginAdding("opds")} className="flex w-full flex-col rounded-[10px] px-3 py-2.5 text-left hover:bg-[var(--haven-settings-card-hover)]">
                 <span className="text-[12px] font-semibold text-[var(--haven-settings-foreground)]">OPDS 书库</span>
-                <span className="mt-0.5 text-[10px] text-[var(--haven-settings-muted)]">图书目录与自托管书库</span>
+                <span className="mt-0.5 text-[10px] text-[var(--haven-settings-muted)]">同源 EPUB 导入、阅读与下载；暂不支持 PDF</span>
               </button>
               <button type="button" role="menuitem" onClick={() => beginAdding("komga")} className="flex w-full flex-col rounded-[10px] px-3 py-2.5 text-left hover:bg-[var(--haven-settings-card-hover)]">
                 <span className="text-[12px] font-semibold text-[var(--haven-settings-foreground)]">Komga 漫画库</span>
@@ -449,8 +511,10 @@ export function SourcesSettings({ showNotice }: { showNotice: (message: string) 
               <BuiltinSourceRow
                 key={source.sourceId}
                 source={source}
-                toggling={isLoading || loadError !== null || removingId !== null || togglingId === source.sourceId}
+                toggling={isLoading || loadError !== null || removingId !== null || togglingId === source.sourceId || (["cms10", "cms10_360", "cms10_ikun", "cms10_modu", "cms10_haohua", "cms10_hongniu", "cms10_jinying", "cms10_guangsu"].includes(source.sourceId) && cms10Busy)}
+                runCms10Mutation={runCms10Mutation}
                 onToggle={() => toggleSource(source)}
+                onValidate={() => setSelectedValidationSource(source)}
                 showNotice={showNotice}
                 onChanged={() => { void load() }}
               />
@@ -462,28 +526,35 @@ export function SourcesSettings({ showNotice }: { showNotice: (message: string) 
               requestedAddKind={customAddRequest}
               unavailable={isLoading || loadError !== null || removingId !== null}
               onRemove={removeCustomSource}
+              onValidate={setSelectedValidationSource}
+              onDialogChange={setCustomDialogOpen}
               onAddRequestConsumed={() => setCustomAddRequest(null)}
               showEmptyState={false}
               showNotice={showNotice}
               onChanged={() => { void load() }}
+              onAdded={() => { setCategory("all"); setSourceQuery(""); void load() }}
             />
+            <VideoSourceManager onDialogChange={setVideoDialogOpen} sources={visibleSources} requestedKind={videoAddRequest} onConsumed={() => setVideoAddRequest(null)} onChanged={() => { void load() }} onRemove={removeCustomSource} onValidate={setSelectedValidationSource} showNotice={showNotice} unavailable={isLoading || loadError !== null || removingId !== null} />
+            <RuleSourceManager onDialogChange={setRuleDialogOpen} sources={visibleSources} requestedKind={ruleAddRequest} onConsumed={() => setRuleAddRequest(null)} onChanged={() => { void load() }} onRemove={removeCustomSource} onValidate={setSelectedValidationSource} showNotice={showNotice} unavailable={isLoading || loadError !== null || removingId !== null} />
             <TvboxConfigImporter
               registry={registry}
               category={category}
               filterQuery={sourceQuery}
               openRequest={tvboxOpenRequest}
+              externalModalOpen={selectedValidationSource !== null || videoDialogOpen || ruleDialogOpen || customDialogOpen}
               showEmptyState={false}
               hideAddTrigger
-              renderSourceRow={(source) => (
+              renderSourceRow={(source, actions) => (
                 <SourceCatalogRow
                   source={source}
                   origin="外部 · TVBox / FongMi"
-                  capabilityLabel="已导入配置 · 影视搜索与播放未接入"
-                  statusLabel="暂不可用"
-                  statusHint="当前版本不支持启用"
+                  capabilityLabel="配置容器 · 子来源独立启用"
+                  statusLabel="已保存配置"
+                  statusHint="刷新可重新识别支持的 HTTP JSON 站点"
                   controls={(
                     <>
-                      <span className="rounded-full bg-[var(--haven-settings-control)] px-2.5 py-1 text-[10px] font-medium text-[var(--haven-settings-muted)]">只读</span>
+                      <button type="button" disabled={actions.busy || isLoading || loadError !== null || removingId !== null} onClick={actions.refresh} className="min-h-[32px] rounded-xl border border-[var(--haven-settings-border-subtle)] px-[12px] py-[8px] text-xs disabled:opacity-50">{actions.busy ? "识别中…" : "刷新子来源"}</button>
+                      <button type="button" disabled={actions.busy || isLoading || loadError !== null || removingId !== null} onClick={() => setSelectedValidationSource(source)} className="min-h-[32px] rounded-xl border border-[var(--haven-settings-border-subtle)] px-[12px] py-[8px] text-xs disabled:opacity-50">验证来源</button>
                       <button type="button" aria-label={`删除来源：${source.displayName}`} disabled={isLoading || loadError !== null || removingId !== null} onClick={() => { void removeCustomSource(source.sourceId) }} className="flex h-[28px] w-[28px] shrink-0 items-center justify-center rounded-lg text-[var(--haven-settings-danger)] hover:bg-[var(--haven-settings-card-hover)] disabled:opacity-50">
                         <Trash2 className="h-[14px] w-[14px]" aria-hidden="true" />
                       </button>
@@ -492,7 +563,7 @@ export function SourcesSettings({ showNotice }: { showNotice: (message: string) 
                 />
               )}
               showNotice={showNotice}
-              onChanged={() => { void load() }}
+              onChanged={() => { setCategory("all"); setSourceQuery(""); void load() }}
             />
             {visibleSources.length === 0 && (
               <p className="px-6 py-[32px] text-center text-[12px] text-[var(--haven-settings-muted)]">当前筛选下没有匹配的来源。</p>
@@ -515,6 +586,7 @@ export function SourcesSettings({ showNotice }: { showNotice: (message: string) 
           >浏览内置来源</button>
         </footer>
       )}
+      {selectedValidationSource && <SourceValidationDialog key={selectedValidationSource.sourceId} source={selectedValidationSource} onClose={() => setSelectedValidationSource(null)} />}
     </div>
   )
 }
@@ -601,16 +673,20 @@ function BuiltinSourceRow({
   onToggle,
   showNotice,
   onChanged,
+  runCms10Mutation,
+  onValidate,
 }: {
   source: SourceDescriptorWire
   toggling: boolean
   onToggle: () => void
   showNotice: (message: string) => void
   onChanged: () => void
+  runCms10Mutation: SourceMutation
+  onValidate: () => void
 }) {
   const healthLabel = SOURCE_HEALTH_LABELS[source.health] ?? "未检测"
   const [detailsOpen, setDetailsOpen] = useState(false)
-  const [endpointOpen, setEndpointOpen] = useState(false)
+  const [endpointOpen, setEndpointOpen] = useState(source.sourceId === "cms10" && !source.endpointConfigured)
   const supportsEndpoint = sourceUsesConfiguredEndpoint(source.sourceId)
   return (
     <div className="border-b border-[var(--haven-settings-border-subtle)] last:border-b-0">
@@ -631,6 +707,7 @@ function BuiltinSourceRow({
               onToggle={onToggle}
               onToggleDetails={() => setDetailsOpen((current) => !current)}
               onToggleEndpoint={() => setEndpointOpen((current) => !current)}
+              onValidate={onValidate}
             />
           </>
         )}
@@ -639,7 +716,7 @@ function BuiltinSourceRow({
       {supportsEndpoint && (source.sourceId === "cms10" || source.sourceId === "m3u") && endpointOpen && (
         <div className="px-5 pb-[16px] md:px-[32px]">
           {source.sourceId === "cms10"
-            ? <Cms10EndpointRow source={source} showNotice={showNotice} onChanged={onChanged} />
+            ? <Cms10EndpointRow source={source} showNotice={showNotice} busy={toggling} runMutation={runCms10Mutation} />
             : <M3uEndpointRow source={source} showNotice={showNotice} onChanged={onChanged} />}
         </div>
       )}
@@ -660,6 +737,7 @@ function SourceActionMenu({
   onEdit,
   onCredential,
   onRemove,
+  onValidate,
 }: {
   source: SourceDescriptorWire
   detailsOpen: boolean
@@ -673,6 +751,7 @@ function SourceActionMenu({
   onEdit?: () => void
   onCredential?: () => void
   onRemove?: () => void
+  onValidate?: () => void
 }) {
   const [open, setOpen] = useState(false)
   const menuRef = useRef<HTMLDivElement>(null)
@@ -708,7 +787,8 @@ function SourceActionMenu({
         <MoreHorizontal className="h-[16px] w-[16px]" strokeWidth={2} />
       </button>
       {open && (
-        <div role="menu" className="absolute right-0 top-9 z-30 min-w-[164px] overflow-hidden rounded-xl border border-[var(--haven-settings-border-subtle)] bg-[var(--haven-settings-card)] p-1 shadow-[0_10px_28px_rgba(0,0,0,0.14)]">
+        <div role="menu" className="absolute right-0 top-[calc(100%+6px)] z-30 min-w-[164px] overflow-hidden rounded-xl border border-[var(--haven-settings-border-subtle)] bg-[var(--haven-settings-card)] p-1 shadow-[0_10px_28px_rgba(0,0,0,0.14)]">
+          {onValidate && <button type="button" role="menuitem" disabled={busy} onClick={() => select(onValidate)} className="flex min-h-[36px] w-full items-center rounded-lg px-[10px] py-[8px] text-left text-xs text-[var(--haven-settings-foreground)] hover:bg-[var(--haven-settings-card-hover)] disabled:opacity-50">验证来源</button>}
           {allowToggle && <button type="button" role="menuitem" disabled={busy} onClick={() => select(onToggle)} className="flex w-full items-center gap-[8px] rounded-lg px-2.5 py-[8px] text-left text-xs text-[var(--haven-settings-foreground)] hover:bg-[var(--haven-settings-card-hover)] disabled:cursor-not-allowed disabled:opacity-50"><Check className="h-[14px] w-[14px] shrink-0 text-[var(--haven-settings-primary)]" />{busy ? "处理中…" : source.enabled ? "停用来源" : "启用来源"}</button>}
           {variant === "builtin" ? (
             <>
@@ -749,6 +829,9 @@ function CustomSourceManager({
   showEmptyState = true,
   showNotice,
   onChanged,
+  onAdded,
+  onValidate,
+  onDialogChange,
 }: {
   registry: SourceRegistryDto | null
   category: SourceCategoryDto | "all"
@@ -760,6 +843,9 @@ function CustomSourceManager({
   showEmptyState?: boolean
   showNotice: (message: string) => void
   onChanged: () => void
+  onAdded: () => void
+  onValidate?: (source: SourceDescriptorWire) => void
+  onDialogChange?: (open: boolean) => void
 }) {
   const [adding, setAdding] = useState(false)
   const [addStep, setAddStep] = useState<"details" | "credential" | "done">("details")
@@ -768,6 +854,7 @@ function CustomSourceManager({
   const [endpoint, setEndpoint] = useState("")
   const [createdSourceId, setCreatedSourceId] = useState<string | null>(null)
   const [addError, setAddError] = useState<string | null>(null)
+  const [enableError, setEnableError] = useState<string | null>(null)
   const [submitting, setSubmitting] = useState(false)
   const [editingId, setEditingId] = useState<string | null>(null)
   const [editName, setEditName] = useState("")
@@ -778,6 +865,8 @@ function CustomSourceManager({
   const [credentialConfigured, setCredentialConfigured] = useState(false)
   const [credentialError, setCredentialError] = useState<string | null>(null)
   const [customTogglingId, setCustomTogglingId] = useState<string | null>(null)
+  const dialogOpen = adding
+  useLayoutEffect(() => { onDialogChange?.(dialogOpen); return () => onDialogChange?.(false) }, [dialogOpen, onDialogChange])
 
   useEffect(() => {
     if (credentialFor === null || registry === null) return
@@ -794,6 +883,7 @@ function CustomSourceManager({
     setEndpoint("")
     setAddError(null)
     setCreatedSourceId(null)
+    setEnableError(null)
     setCredentialValue(""); setCredentialUsername("")
     setCredentialConfigured(false)
     setCredentialError(null)
@@ -807,11 +897,13 @@ function CustomSourceManager({
     // TVBox 配置来源同属 `custom_` 家族，但它默认停用且后端拒绝启用，因此不归这里管：
     // 它由下方的 TvboxConfigImporter 只读展示（没有启用开关、没有编辑/凭据入口）。
     .filter((s) => !isTvboxSourceId(s.sourceId))
+    .filter((s) => s.configuration?.protocol !== "cms10" && s.configuration?.protocol !== "m3u")
+    .filter((s) => s.configuration?.protocol !== "ruleBook" && s.configuration?.protocol !== "ruleComic")
     .filter((s) => category === "all" || s.categories.includes(category))
     .filter((s) => normalizedSearch.length === 0 || s.displayName.toLocaleLowerCase().includes(normalizedSearch))
 
   /** 添加流程的每一步文案随种类变化：订阅源没有凭据步骤。 */
-  const addSteps = addKind === "feed" ? ["填写信息"] : ["填写信息", "配置凭据"]
+  const addSteps = addKind === "feed" ? ["填写信息", "启用来源"] : ["填写信息", "配置凭据", "启用来源"]
 
   /** 自托管漫画库：端点必须 HTTPS 且不带查询串，凭据是 API key。 */
   const comicLibraryKind = addKind === "komga" || addKind === "kavita"
@@ -837,6 +929,7 @@ function CustomSourceManager({
     setDisplayName("")
     setEndpoint("")
     setCreatedSourceId(null)
+    setEnableError(null)
     setAddError(null)
     setCredentialValue(""); setCredentialUsername("")
     setCredentialConfigured(false)
@@ -850,6 +943,7 @@ function CustomSourceManager({
       const result = await addSource({ displayName, endpoint, kind: addKind })
       setCreatedSourceId(result.sourceId)
       setAddError(null)
+      setEnableError(null)
       if (addKind === "feed") {
         // 订阅源不使用系统凭据；直接给出完成态，不展示一个不会被消费的凭据表单。
         setAddStep("done")
@@ -858,7 +952,7 @@ function CustomSourceManager({
         setAddStep("credential")
         showNotice("来源已添加，可以现在配置凭据，也可以稍后再配")
       }
-      onChanged()
+      onAdded()
     } catch (error) {
       const message = toHavenError(error).dto.userMessage
       setAddError(message)
@@ -927,12 +1021,29 @@ function CustomSourceManager({
     }
   }
 
+  const enableCreatedSource = async () => {
+    if (submitting || createdSourceId === null) return
+    setSubmitting(true)
+    setEnableError(null)
+    try {
+      const result = await setSourceEnabled({ sourceId: createdSourceId, enabled: true })
+      if (!result.enabled) throw new Error("来源未能启用，请重试")
+      showNotice(`${displayName} 已启用，将参与下一次来源搜索`)
+      onChanged()
+      resetAddForm()
+    } catch (error) {
+      setEnableError(toHavenError(error).dto.userMessage)
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
   if (adding) {
     return (
       <SettingsDialog title="添加来源" description="新来源默认停用。可以添加多个书库、订阅或漫画服务，确认配置后再启用。" onClose={resetAddForm} busy={submitting}>
         <div className="mt-[16px] flex items-center gap-[8px]" aria-label="添加来源步骤">
           {addSteps.map((label, index) => {
-            const stepIndex = addStep === "details" ? 0 : 1
+            const stepIndex = addStep === "details" ? 0 : addStep === "credential" ? 1 : addSteps.length - 1
             return <span key={label} className={cn("rounded-full px-3 py-1 text-[11px] font-semibold", index <= stepIndex ? "bg-[var(--haven-settings-primary-12)] text-[var(--haven-settings-primary)]" : "bg-[var(--haven-settings-control)] text-[var(--haven-settings-muted)]")}>{index + 1}. {label}</span>
           })}
         </div>
@@ -942,7 +1053,7 @@ function CustomSourceManager({
               <span className="text-xs font-semibold">来源种类</span>
               <div role="group" aria-label="来源种类" className="grid grid-cols-1 gap-[8px] sm:grid-cols-2">
                 {([
-                  { kind: "opds" as const, label: "OPDS 书库", hint: "图书目录，可配置访问凭据" },
+                  { kind: "opds" as const, label: "OPDS 书库", hint: "同源 EPUB 导入、阅读与下载；暂不支持 PDF" },
                   { kind: "feed" as const, label: "RSS/Atom 订阅源", hint: "订阅文章，只读取订阅源自身内容" },
                   { kind: "komga" as const, label: "Komga 漫画库", hint: "自托管漫画库，用 API key 访问" },
                   { kind: "kavita" as const, label: "Kavita 漫画库", hint: "自托管漫画库，用 API key 访问" },
@@ -1012,10 +1123,15 @@ function CustomSourceManager({
         {addStep === "done" && (
           <div className="mt-5 flex flex-col gap-[16px]">
             <div className="rounded-2xl border border-[#34a853]/20 bg-[var(--haven-settings-card)] p-[16px]">
-              <p className="text-sm font-semibold text-[var(--haven-settings-primary)]">来源已添加</p>
+              <p className="text-sm font-semibold text-[var(--haven-settings-primary)]">来源已保存，尚未启用</p>
               <p className="mt-1 text-xs leading-5 text-[var(--haven-settings-primary)]">{displayName} · 单一来源 · {addKind === "feed" ? "RSS/Atom 订阅源（不使用访问凭据）" : comicLibraryKind ? `${comicLibraryLabel} 漫画库${credentialConfigured ? " · API key 已配置" : " · API key 稍后配置"}` : `OPDS 目录${credentialConfigured ? " · 凭据已配置" : " · 凭据稍后配置"}`}</p>
             </div>
-            <div className="flex justify-end"><button type="button" onClick={resetAddForm} className="rounded-full bg-[var(--haven-settings-primary)] px-[16px] py-[8px] text-xs font-semibold text-[var(--haven-settings-primary-foreground)]">返回来源列表</button></div>
+            <p className="text-xs leading-5 text-[var(--haven-settings-muted)]">地址和配置已保存，连接尚未验证。启用后会参与下一次来源搜索。{addKind === "opds" ? "支持同源 EPUB 导入、在线阅读与下载，暂不支持 PDF。" : ""}</p>
+            {enableError && <p role="alert" className="text-xs text-[var(--haven-settings-danger)]">{enableError}</p>}
+            <div className="flex flex-wrap justify-end gap-[8px]">
+              <button type="button" disabled={submitting} onClick={resetAddForm} className="rounded-full border border-[var(--haven-settings-border-subtle)] px-[16px] py-[8px] text-xs font-semibold">返回来源列表</button>
+              <button type="button" disabled={submitting || unavailable || createdSourceId === null} onClick={() => { void enableCreatedSource() }} className="rounded-full bg-[var(--haven-settings-primary)] px-[16px] py-[8px] text-xs font-semibold text-[var(--haven-settings-primary-foreground)] disabled:opacity-50">{submitting ? "启用中…" : "启用并用于搜索"}</button>
+            </div>
           </div>
         )}
       </SettingsDialog>
@@ -1080,6 +1196,7 @@ function CustomSourceManager({
                       setCredentialError(null)
                     }}
                     onRemove={() => { void onRemove(source.sourceId) }}
+                    onValidate={onValidate ? () => onValidate(source) : undefined}
                   />
                 </>
               )}

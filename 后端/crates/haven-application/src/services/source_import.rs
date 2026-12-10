@@ -56,6 +56,20 @@ use crate::services::source_registry::{
 };
 use crate::wire::ContentCategory;
 
+pub mod assessment;
+mod candidate;
+mod html_identity;
+mod html_import;
+mod opds_identity;
+pub use html_identity::{
+    HTML_BOOK_SOURCE_KEY, HTML_COMIC_SOURCE_KEY, html_rule_family, html_rule_remote_id,
+    split_html_rule_remote_id, valid_html_locator,
+};
+pub use opds_identity::{
+    CUSTOM_OPDS_SOURCE_KEY, OPDS_CACHED_ENTRY_PREFIX, opds_feed_remote_id, opds_remote_id,
+    split_opds_feed_remote_id, split_opds_remote_id,
+};
+
 /// 来源目录条目（application 视角；由 infrastructure 适配器填充）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct SourceCatalogEntry {
@@ -114,6 +128,43 @@ pub struct LocalAcquiredFile {
 /// 来源目录提供方端口（infrastructure 的 CMS10 客户端实现）。
 #[async_trait]
 pub trait SourceCatalogProvider: Send + Sync {
+    async fn html_rule_detail(
+        &self,
+        _snapshot: &crate::services::source_registry::HtmlRuleSnapshot,
+        _external: &str,
+    ) -> Result<SourceCatalogEntry, AppError> {
+        Err(comic_catalog_unsupported())
+    }
+    async fn html_rule_probe_chapter(
+        &self,
+        _snapshot: &crate::services::source_registry::HtmlRuleSnapshot,
+        _remote: &str,
+    ) -> Result<u32, AppError> {
+        Err(comic_catalog_unsupported())
+    }
+    async fn assess(
+        &self,
+        source_id: &str,
+        endpoint: &str,
+        external_id: &str,
+    ) -> Result<super::source_assessment::SourceContentAssessment, AppError> {
+        let started = std::time::Instant::now();
+        let entry = self.detail(source_id, endpoint, external_id).await?;
+        if entry.title.trim().is_empty() {
+            return Err(AppError::new(
+                "SOURCE_CONTENT_INVALID",
+                ErrorKind::Validation,
+                "来源详情缺少作品标题",
+                false,
+            ));
+        }
+        Ok(
+            super::source_assessment::SourceContentAssessment::from_detail(
+                &entry,
+                started.elapsed().as_millis() as u64,
+            ),
+        )
+    }
     async fn detail(
         &self,
         source_id: &str,
@@ -153,6 +204,9 @@ type ComicContentCandidateRoute = (Arc<dyn SourceCatalogProvider>, &'static str,
 /// 来源入库服务。
 #[derive(Clone)]
 pub struct SourceImportService {
+    html_rules: Option<Arc<dyn SourceCatalogProvider>>,
+    html_import_snapshot: Option<crate::services::source_registry::HtmlRuleSnapshot>,
+    expected_generation: Option<(String, Option<String>)>,
     ports: Arc<dyn SourceImportPorts>,
     uow: Arc<dyn UnitOfWork>,
     registry: SourceRegistryService,
@@ -207,13 +261,13 @@ pub const OPDS_SOURCE_PROVIDER: &str = "opds";
 
 /// 候选卡片 work_id 前缀（非 UUID 形状即表明"未入库候选"，不得冒充已入库作品）。
 pub const CMS10_CANDIDATE_PREFIX: &str = "cms10-candidate-";
+pub const CMS10_SOURCE_CANDIDATE_PREFIX: &str = "cms10-source-candidate-";
 /// OPDS 候选句柄前缀：`opds-candidate-<sourceId>\u{1}<encoded-entry-identity>`。
 ///
 /// 条目页身份以百分号编码形式存在于操作缓存句柄中，前端只能把它当作
 /// opaque candidate 使用；只有服务端在来源校验通过后才会解码并重新验证。
 pub const OPDS_CANDIDATE_PREFIX: &str = "opds-candidate-";
-/// 当前唯一开放“搜索后可导入”的 OPDS 来源。自定义 OPDS 仍可搜索，
-/// 但没有受控正文获取 Provider，必须在后端入口明确拒绝导入。
+/// 内置 OPDS 来源；已登记的自定义 OPDS 使用独立的固定 `opds` 资源家族。
 pub const OPDS_GUTENBERG_SOURCE_ID: &str = "opds_gutenberg";
 /// 可导入正文候选的 opaque 句柄前缀。句柄只在搜索操作缓存与导入命令之间流转，
 /// 不表示可由前端直接访问的 URL。
@@ -223,6 +277,7 @@ pub const CONTENT_CANDIDATE_PREFIX: &str = "content-candidate-";
 /// is a provider-owned `(display title, stream URL)` pair and is only decoded
 /// at this application boundary.
 pub const M3U_SOURCE_ID: &str = "m3u";
+pub const USER_CMS10_SOURCE_KEY: &str = "user_cms10";
 /// 用户登记的 RSS/Atom 订阅源在 `work_source_refs` / `Resource.source_id` 中
 /// 使用的固定来源键。
 ///
@@ -255,7 +310,19 @@ pub const MAX_COMIC_LIBRARY_ID_BYTES: usize = 64;
 ///
 /// 这是「哪些来源键走漫画章节目录路径」的**唯一**清单：路由判定与 Work 级刷新入口
 /// 都从它派生，新增来源时只改这一处，不会出现某条路径静默漏掉新来源。
-pub const COMIC_CATALOG_SOURCE_KEYS: [&str; 3] = ["mangadex", KOMGA_SOURCE_KEY, KAVITA_SOURCE_KEY];
+pub const PUBLIC_COMIC_SOURCE_KEYS: [&str; 4] = ["kuaikan", "mangadex", "webtoon", "xkcd"];
+pub fn is_public_comic_source_key(source_key: &str) -> bool {
+    PUBLIC_COMIC_SOURCE_KEYS.contains(&source_key)
+}
+pub const COMIC_CATALOG_SOURCE_KEYS: [&str; 7] = [
+    HTML_COMIC_SOURCE_KEY,
+    "kuaikan",
+    "mangadex",
+    "webtoon",
+    "xkcd",
+    KOMGA_SOURCE_KEY,
+    KAVITA_SOURCE_KEY,
+];
 
 /// 该来源键是否走「漫画章节目录 + 章节归档资源」的持久化路径。
 pub fn is_comic_catalog_source_key(source_key: &str) -> bool {
@@ -356,6 +423,33 @@ pub fn comic_library_candidate_handle(source_id: &str, series_id: &str) -> Strin
 const MAX_PERIODICAL_IMPORT_ATTEMPTS: usize = 2;
 
 impl SourceImportService {
+    /// Scope one import to the immutable search operation generation.
+    pub fn for_candidate_generation(&self, source_id: &str, revision: Option<String>) -> Self {
+        let mut scoped = self.clone();
+        scoped.expected_generation = Some((source_id.into(), revision));
+        scoped
+    }
+
+    fn check_expected_video_generation(
+        &self,
+        source_id: &str,
+        snapshot: &Option<crate::services::source_registry::RuntimeConfigurationSnapshot>,
+    ) -> Result<(), AppError> {
+        if let Some((expected_source, expected_revision)) = &self.expected_generation {
+            if expected_source != source_id
+                || snapshot.as_ref().and_then(|snapshot| snapshot.revision())
+                    != expected_revision.as_deref()
+            {
+                return Err(AppError::new(
+                    "SOURCE_CONFIG_STALE",
+                    ErrorKind::Conflict,
+                    "来源配置已更改，请重新搜索",
+                    true,
+                ));
+            }
+        }
+        Ok(())
+    }
     pub fn new(
         ports: Arc<dyn SourceImportPorts>,
         uow: Arc<dyn UnitOfWork>,
@@ -363,6 +457,9 @@ impl SourceImportService {
         catalog: Arc<dyn SourceCatalogProvider>,
     ) -> Self {
         Self {
+            html_rules: None,
+            html_import_snapshot: None,
+            expected_generation: None,
             ports,
             uow,
             registry,
@@ -443,18 +540,14 @@ impl SourceImportService {
     /// 海报经受控图片代理注册（契约 §36 C1）：外部 URL 不进 IPC 或 Work
     /// 业务事实；仅落到受控技术映射，业务引用只保存 haven://artwork/<uuid>。
     /// 登记失败按「该条目没有海报」处理，不影响其余元数据。
-    async fn register_source_poster(&self, url: &str) -> Option<ArtworkRef> {
-        match haven_domain::contracts::ImageProxyRepository::register(
-            &*self.ports,
-            SOURCE_PROVIDER,
-            url,
-        )
-        .await
+    async fn register_source_poster(&self, provider: &str, url: &str) -> Option<ArtworkRef> {
+        match haven_domain::contracts::ImageProxyRepository::register(&*self.ports, provider, url)
+            .await
         {
             Ok(id) => Some(ArtworkRef {
                 kind: ArtworkKind::Poster,
                 uri: format!("haven://artwork/{id}"),
-                provider: Some(SOURCE_PROVIDER.to_string()),
+                provider: Some(provider.to_string()),
             }),
             Err(_) => None,
         }
@@ -465,6 +558,50 @@ impl SourceImportService {
         &self,
         external_id: &str,
     ) -> Result<ImportedWork, AppError> {
+        self.import_video_candidate(SOURCE_PROVIDER, external_id)
+            .await
+    }
+
+    async fn import_video_candidate(
+        &self,
+        source_id: &str,
+        external_id: &str,
+    ) -> Result<ImportedWork, AppError> {
+        self.import_video_candidate_for_work(source_id, external_id, None)
+            .await
+    }
+
+    async fn import_video_candidate_for_work(
+        &self,
+        source_id: &str,
+        external_id: &str,
+        target_work_id: Option<WorkId>,
+    ) -> Result<ImportedWork, AppError> {
+        let dynamic_snapshot = self
+            .registry
+            .runtime_configuration_snapshot(source_id)
+            .await?;
+        let dynamic_cms =
+            source_id.starts_with(crate::services::source_registry::CUSTOM_CMS10_SOURCE_PREFIX);
+        if dynamic_cms {
+            self.check_expected_video_generation(source_id, &dynamic_snapshot)?;
+        }
+        if dynamic_cms
+            && !dynamic_snapshot.as_ref().is_some_and(|snapshot| {
+                snapshot.kind() == crate::services::source_registry::CustomSourceKind::Cms10
+                    && snapshot.enabled()
+            })
+        {
+            return Err(source_unavailable("影视来源未登记或未启用"));
+        }
+        if !crate::services::source_registry::is_cms10_source(source_id) && !dynamic_cms {
+            return Err(AppError::new(
+                "INVALID_ARGUMENT",
+                ErrorKind::Validation,
+                "影视来源未注册",
+                false,
+            ));
+        }
         let external_id = external_id.trim();
         if external_id.is_empty() || external_id.len() > MAX_CMS10_EXTERNAL_ID_BYTES {
             return Err(AppError::new(
@@ -474,29 +611,81 @@ impl SourceImportService {
                 false,
             ));
         }
-        if let Some(work_id) =
-            WorkRepository::id_for_source_ref(&*self.ports, SOURCE_PROVIDER, external_id).await?
-        {
+        if let Some(snapshot) = dynamic_snapshot.as_ref().filter(|_| dynamic_cms) {
+            if let Some(existing) =
+                self.uow
+                    .resolve_registered_video_import(snapshot, external_id, target_work_id)?
+            {
+                return Ok(existing);
+            }
+        }
+        if let Some(work_id) = if dynamic_cms {
+            None
+        } else {
+            WorkRepository::id_for_source_ref(&*self.ports, source_id, external_id).await?
+        } {
+            if target_work_id.is_some_and(|target| target != work_id) {
+                return Err(AppError::new(
+                    "SOURCE_REF_CONFLICT",
+                    ErrorKind::Conflict,
+                    "该来源已经属于另一个作品，当前播放保持不变",
+                    false,
+                ));
+            }
+            // New source editions have stable identity; legacy random editions
+            // continue to resolve through their existing work without rewriting them.
+            let edition_id = video_source_edition_id(source_id, external_id);
+            let items = MediaItemRepository::list_by_edition(&*self.ports, edition_id).await?;
+            if let Some(item) = items.first() {
+                return Ok(ImportedWork {
+                    work_id,
+                    media_item_id: item.id,
+                });
+            }
             return self.existing_identity(work_id).await;
         }
 
         // 端点必须已配置；未配置属于组合缺口，稳定失败而非猜测端点。
-        let endpoint = self
-            .registry
-            .endpoint(SOURCE_PROVIDER)
-            .await?
-            .ok_or_else(|| {
-                AppError::new(
-                    "INVALID_ARGUMENT",
-                    ErrorKind::Validation,
-                    "该来源尚未配置端点",
-                    false,
-                )
-            })?;
+        let endpoint = if let Some(snapshot) = dynamic_snapshot.as_ref().filter(|_| dynamic_cms) {
+            match snapshot.configuration() {
+                crate::services::source_registry::RuntimeSourceConfiguration::Endpoint(
+                    endpoint,
+                ) => Some(endpoint.clone()),
+                _ => None,
+            }
+        } else {
+            self.registry.endpoint(source_id).await?
+        }
+        .ok_or_else(|| {
+            AppError::new(
+                "INVALID_ARGUMENT",
+                ErrorKind::Validation,
+                "该来源尚未配置端点",
+                false,
+            )
+        })?;
         let entry = self
             .catalog
-            .detail(SOURCE_PROVIDER, &endpoint, external_id)
+            .detail(source_id, &endpoint, external_id)
             .await?;
+        if dynamic_cms
+            && self
+                .registry
+                .runtime_configuration_snapshot(source_id)
+                .await?
+                != dynamic_snapshot
+        {
+            return Err(source_unavailable("影视来源配置已变化"));
+        }
+        let source_name = self
+            .registry
+            .list()
+            .await?
+            .sources
+            .into_iter()
+            .find(|source| source.source_id == source_id)
+            .map(|source| source.display_name)
+            .unwrap_or_else(|| source_id.to_owned());
 
         let now = UtcMillis::now();
         let media_type = derive_media_type(entry.type_name.as_deref(), entry.episodes.len());
@@ -504,7 +693,7 @@ impl SourceImportService {
         // 海报经受控图片代理注册（契约 §36 C1）：外部 URL 不进 IPC 或 Work
         // 业务事实；仅落到受控技术映射，业务引用只保存 haven://artwork/<uuid>。
         let poster = match entry.pic.as_deref() {
-            Some(url) => self.register_source_poster(url).await,
+            Some(url) => self.register_source_poster(source_id, url).await,
             None => None,
         };
 
@@ -530,10 +719,10 @@ impl SourceImportService {
             updated_at: now,
         };
         let edition = Edition {
-            id: haven_domain::ids::EditionId::new(),
+            id: video_source_edition_id(source_id, external_id),
             work_id: work.id,
             title: entry.title.clone(),
-            subtitle: None,
+            subtitle: Some(format!("播放来源 · {source_name}")),
             edition_type: media_type,
             release_date: None,
             language: None,
@@ -552,10 +741,7 @@ impl SourceImportService {
             let index_kind = if media_type == MediaType::Movie {
                 MediaIndex::Movie
             } else {
-                MediaIndex::Episode {
-                    season: None,
-                    episode: parse_episode_number(label, ordinal),
-                }
+                video_episode_index(label, ordinal)
             };
             let item = MediaItem {
                 id: haven_domain::ids::MediaItemId::new(),
@@ -577,7 +763,11 @@ impl SourceImportService {
                 media_item_id: item.id,
                 resource_type: stream_resource_type(url),
                 // 资源级来源追踪暂不需要；作品级去重由 work_source_refs 承担。
-                source_id: None,
+                source_id: if dynamic_cms {
+                    Some(stable_source_id(USER_CMS10_SOURCE_KEY)?)
+                } else {
+                    None
+                },
                 storage_location_id: None,
                 locator: haven_domain::entities::ResourceLocator::Http { url: url.clone() },
                 mime_type: Some(stream_mime(url).to_owned()),
@@ -595,21 +785,54 @@ impl SourceImportService {
             resources.push(resource);
         }
 
-        let Some(media_item_id) = items.first().map(|item| item.id) else {
+        if items.is_empty() {
             return Err(source_unavailable("采集站条目没有可播放地址"));
-        };
-        self.persist_import(
-            SOURCE_PROVIDER,
+        }
+        let known_type = known_video_media_type(entry.type_name.as_deref()).is_some();
+        if dynamic_cms
+            && self
+                .registry
+                .runtime_configuration_snapshot(source_id)
+                .await?
+                != dynamic_snapshot
+        {
+            return Err(source_unavailable("影视来源配置已变化"));
+        }
+        if let Some(snapshot) = dynamic_snapshot.as_ref().filter(|_| dynamic_cms) {
+            return self.uow.run_registered_video_import(
+                &crate::services::ports::RegisteredVideoImportPlan {
+                    snapshot,
+                    external_id,
+                    work: &work,
+                    edition: &edition,
+                    items: &items,
+                    resources: &resources,
+                    target_work_id,
+                    allow_cross_source_match: known_type,
+                },
+            );
+        }
+        if let Some(target) = target_work_id {
+            return self.uow.run_video_source_import_into_work(
+                target,
+                source_id,
+                external_id,
+                known_type,
+                &work,
+                &edition,
+                &items,
+                &resources,
+            );
+        }
+        self.uow.run_video_source_import(
+            source_id,
             external_id,
+            known_type,
             &work,
             &edition,
             &items,
             &resources,
-        )?;
-        Ok(ImportedWork {
-            work_id: work.id,
-            media_item_id,
-        })
+        )
     }
 
     /// 候选句柄路由导入。
@@ -619,63 +842,35 @@ impl SourceImportService {
     /// 因此必须在这里明确拒绝，不能回退到 CMS10 或把一个来源的候选误交给
     /// 另一个 Provider。旧版 CMS10 候选仍通过显式 `cms10-candidate-` 前缀兼容。
     pub async fn import_candidate(&self, handle: &str) -> Result<ImportedWork, AppError> {
-        let handle = handle.trim();
-        if let Some(rest) = handle.strip_prefix(OPDS_CANDIDATE_PREFIX) {
-            let Some((source_id, encoded_external_id)) = rest.split_once('\u{1}') else {
-                return Err(AppError::new(
-                    "INVALID_ARGUMENT",
-                    ErrorKind::Validation,
-                    "候选句柄非法",
-                    false,
-                ));
-            };
-            let source_id = source_id.trim();
-            if source_id.is_empty() || source_id.len() > 64 || has_control_character(source_id) {
-                return Err(AppError::new(
-                    "INVALID_ARGUMENT",
-                    ErrorKind::Validation,
-                    "候选句柄非法",
-                    false,
-                ));
+        use candidate::CandidateRoute;
+        match CandidateRoute::decode(handle)? {
+            CandidateRoute::Video {
+                source_id,
+                external_id,
+            } => self.import_video_candidate(&source_id, &external_id).await,
+            CandidateRoute::Opds {
+                source_id,
+                external_id,
+            } => self.import_opds_candidate(&source_id, &external_id).await,
+            CandidateRoute::Content {
+                source_id,
+                external_id,
+            } => {
+                self.import_content_candidate(&source_id, &external_id)
+                    .await
             }
-            let external_id = decode_candidate_component(encoded_external_id)?;
-            return self.import_opds_candidate(source_id, &external_id).await;
+            CandidateRoute::M3u {
+                source_id,
+                external_id,
+            } => self.import_m3u_candidate(&source_id, &external_id).await,
         }
-        if let Some(rest) = handle.strip_prefix(CONTENT_CANDIDATE_PREFIX) {
-            let Some((source_id, encoded_external_id)) = rest.split_once('-') else {
-                return Err(AppError::new(
-                    "INVALID_ARGUMENT",
-                    ErrorKind::Validation,
-                    "正文候选句柄非法",
-                    false,
-                ));
-            };
-            let external_id = if source_id == M3U_SOURCE_ID {
-                decode_candidate_component_with_separator(encoded_external_id)?
-            } else {
-                decode_candidate_component(encoded_external_id)?
-            };
-            if source_id == M3U_SOURCE_ID {
-                return self.import_m3u_candidate(&external_id).await;
-            }
-            return self.import_content_candidate(source_id, &external_id).await;
-        }
-        if let Some(external_id) = handle.strip_prefix(CMS10_CANDIDATE_PREFIX) {
-            return self.import_cms10_candidate(external_id).await;
-        }
-        Err(AppError::new(
-            "SOURCE_IMPORT_UNSUPPORTED",
-            ErrorKind::Unsupported,
-            "该搜索候选暂不支持导入媒体库",
-            false,
-        ))
     }
 
     /// Import an opaque source candidate into an existing local Work.
     ///
     /// The target form is intentionally narrower than [`Self::import_candidate`]:
-    /// only a comic content candidate (MangaDex or a registered Komga/Kavita
-    /// library) can add chapters to an existing comic Work. The candidate is
+    /// CMS video candidates can add a validated source Edition; comic content
+    /// candidates can add chapters to an existing comic Work. The candidate is
     /// decoded and validated here, so a caller cannot turn this method into an
     /// arbitrary remote-id or URL router.
     pub async fn import_candidate_into_work(
@@ -686,6 +881,21 @@ impl SourceImportService {
         let Some(target_work_id) = target_work_id else {
             return self.import_candidate(candidate_handle).await;
         };
+
+        let handle = candidate_handle.trim();
+        if let Some(rest) = handle.strip_prefix(CMS10_SOURCE_CANDIDATE_PREFIX) {
+            let (source, external) = rest
+                .split_once('-')
+                .ok_or_else(invalid_remote_candidate_id)?;
+            return self
+                .import_video_candidate_for_work(source, external, Some(target_work_id))
+                .await;
+        }
+        if let Some(external) = handle.strip_prefix(CMS10_CANDIDATE_PREFIX) {
+            return self
+                .import_video_candidate_for_work(SOURCE_PROVIDER, external, Some(target_work_id))
+                .await;
+        }
 
         let target_work = WorkRepository::get(&*self.ports, target_work_id)
             .await?
@@ -786,13 +996,18 @@ impl SourceImportService {
                 remote_work_id,
             ));
         }
-        if source_id == "mangadex" {
+        if is_public_comic_source_key(source_id) {
             let external_id = decode_candidate_component(encoded)?;
-            validate_remote_candidate_id("mangadex", &external_id)?;
+            validate_remote_candidate_id(source_id, &external_id)?;
+            let source_key = PUBLIC_COMIC_SOURCE_KEYS
+                .iter()
+                .copied()
+                .find(|key| *key == source_id)
+                .ok_or_else(comic_binding_unsupported)?;
             return Ok((
                 self.catalog.clone(),
-                "mangadex",
-                "mangadex".to_owned(),
+                source_key,
+                source_key.to_owned(),
                 external_id,
             ));
         }
@@ -813,6 +1028,11 @@ impl SourceImportService {
         source_id: &str,
         external_id: &str,
     ) -> Result<ImportedWork, AppError> {
+        if SourceRegistryService::is_html_rule_source_id(source_id) {
+            return self
+                .import_html_rule_candidate(source_id, external_id)
+                .await;
+        }
         if SourceRegistryService::is_feed_source_id(source_id) {
             return self.import_feed_candidate(source_id, external_id).await;
         }
@@ -822,7 +1042,18 @@ impl SourceImportService {
                 .import_comic_library_candidate(source_id, &work_ref)
                 .await;
         }
-        if !matches!(source_id, "mangadex" | "arxiv" | "europepmc" | "wikisource") {
+        if !matches!(
+            source_id,
+            "guwendao"
+                | "archive"
+                | "mangadex"
+                | "kuaikan"
+                | "webtoon"
+                | "xkcd"
+                | "arxiv"
+                | "europepmc"
+                | "wikisource"
+        ) {
             return Err(AppError::new(
                 "INVALID_ARGUMENT",
                 ErrorKind::Validation,
@@ -993,8 +1224,15 @@ impl SourceImportService {
         source_key: &str,
         remote_work_id: &str,
     ) -> Result<(Arc<dyn SourceCatalogProvider>, String), AppError> {
-        if source_key == "mangadex" {
-            return Ok((self.catalog.clone(), "mangadex".to_owned()));
+        if source_key == HTML_COMIC_SOURCE_KEY {
+            let (source, _, chapter) = split_html_rule_remote_id(remote_work_id)?;
+            if chapter.is_some() || html_rule_family(&source)? != source_key {
+                return Err(comic_catalog_unsupported());
+            }
+            return Ok((self.html_rule_provider()?.clone(), source));
+        }
+        if is_public_comic_source_key(source_key) {
+            return Ok((self.catalog.clone(), source_key.to_owned()));
         }
         if matches!(source_key, KOMGA_SOURCE_KEY | KAVITA_SOURCE_KEY) {
             let (custom_id, _series_id) = split_comic_library_work_ref(remote_work_id)?;
@@ -1026,7 +1264,14 @@ impl SourceImportService {
         remote_work_id: &str,
     ) -> Result<bool, AppError> {
         let source_id = match source_key {
-            "mangadex" => "mangadex".to_owned(),
+            HTML_COMIC_SOURCE_KEY => {
+                let (source, _, chapter) = split_html_rule_remote_id(remote_work_id)?;
+                if chapter.is_some() {
+                    return Ok(false);
+                }
+                source
+            }
+            key if is_public_comic_source_key(key) => key.to_owned(),
             KOMGA_SOURCE_KEY | KAVITA_SOURCE_KEY => {
                 let (custom_id, _series_id) = split_comic_library_work_ref(remote_work_id)?;
                 if comic_library_source_key(&custom_id)? != source_key {
@@ -1098,6 +1343,27 @@ impl SourceImportService {
         prefetched_catalog: Option<ComicChapterCatalog>,
         record_failure: bool,
     ) -> Result<ComicChapterCatalog, AppError> {
+        let html_snapshot = if source_id == HTML_COMIC_SOURCE_KEY {
+            let (dynamic_source, _, chapter) = split_html_rule_remote_id(remote_work_id)?;
+            if chapter.is_some() {
+                return Err(invalid_remote_candidate_id());
+            }
+            let snapshot = match &self.html_import_snapshot {
+                Some(snapshot) => snapshot.clone(),
+                None => self
+                    .registry
+                    .html_rule_snapshot(&dynamic_source)
+                    .await?
+                    .ok_or_else(comic_catalog_unsupported)?,
+            };
+            self.registry.ensure_html_rule_snapshot(&snapshot).await?;
+            if prefetched_catalog.is_some() && self.html_import_snapshot.is_none() {
+                return Err(comic_catalog_unsupported());
+            }
+            Some(snapshot)
+        } else {
+            None
+        };
         // 解析分发身份既校验了「该来源是否支持目录」，也校验了远端作品身份与
         // 请求来源键一致（动态漫画库 sourceId 不能借用另一个库的身份）。
         let (_provider, dispatched_id) = self.comic_catalog_dispatch(source_id, remote_work_id)?;
@@ -1138,6 +1404,7 @@ impl SourceImportService {
                 work,
                 expected_generation,
                 prefetched_catalog,
+                html_snapshot,
             )
             .await;
         if record_failure
@@ -1156,6 +1423,10 @@ impl SourceImportService {
         result
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "work identity, catalog generation and immutable HTML snapshot must share the guarded refresh CAS boundary"
+    )]
     async fn refresh_comic_chapter_catalog_inner(
         &self,
         work_id: WorkId,
@@ -1164,15 +1435,25 @@ impl SourceImportService {
         work: Work,
         expected_generation: u64,
         prefetched_catalog: Option<ComicChapterCatalog>,
+        html_snapshot: Option<crate::services::source_registry::HtmlRuleSnapshot>,
     ) -> Result<ComicChapterCatalog, AppError> {
         let catalog = match prefetched_catalog {
             Some(catalog) => catalog,
+            None if html_snapshot.is_some() => self
+                .html_rule_provider()?
+                .html_rule_detail(html_snapshot.as_ref().unwrap(), remote_work_id)
+                .await?
+                .comic_catalog
+                .ok_or_else(comic_catalog_unsupported)?,
             None => {
                 self.comic_chapter_catalog(source_id, remote_work_id)
                     .await?
             }
         };
         ensure_catalog_identity(&catalog, source_id, remote_work_id)?;
+        if let Some(snapshot) = &html_snapshot {
+            self.registry.ensure_html_rule_snapshot(snapshot).await?;
+        }
         let next_generation = expected_generation.checked_add(1).ok_or_else(|| {
             AppError::new(
                 "COMIC_CATALOG_GENERATION_INVALID",
@@ -1383,6 +1664,7 @@ impl SourceImportService {
             &catalog,
         ));
         let plan = ComicChapterRefreshPlan {
+            expected_html_rule: html_snapshot,
             source_key: source_id.to_owned(),
             remote_work_id: remote_work_id.to_owned(),
             expected_generation,
@@ -1410,7 +1692,25 @@ impl SourceImportService {
     /// method receives only the opaque title/URL pair from the operation cache
     /// and persists the URL as a server-side HTTP locator.  The frontend never
     /// sees that locator and playback still goes through `stream_open`.
-    async fn import_m3u_candidate(&self, external_id: &str) -> Result<ImportedWork, AppError> {
+    async fn import_m3u_candidate(
+        &self,
+        source_id: &str,
+        external_id: &str,
+    ) -> Result<ImportedWork, AppError> {
+        let snapshot = self
+            .registry
+            .runtime_configuration_snapshot(source_id)
+            .await?;
+        if source_id != M3U_SOURCE_ID {
+            self.check_expected_video_generation(source_id, &snapshot)?;
+        }
+        if source_id != M3U_SOURCE_ID
+            && !snapshot.as_ref().is_some_and(|s| {
+                s.kind() == crate::services::source_registry::CustomSourceKind::M3u && s.enabled()
+            })
+        {
+            return Err(source_unavailable("播放列表未登记或未启用"));
+        }
         let (title, url) = external_id
             .split_once('\u{1}')
             .ok_or_else(invalid_m3u_candidate)?;
@@ -1422,9 +1722,19 @@ impl SourceImportService {
         }
         let source_uuid = m3u_source_id()?;
         let dedupe_key = format!("{title}\u{1}{url}");
-        if let Some(work_id) =
-            WorkRepository::id_for_source_ref(&*self.ports, M3U_SOURCE_ID, &dedupe_key).await?
-        {
+        if let Some(snapshot) = &snapshot {
+            if let Some(existing) =
+                self.uow
+                    .resolve_registered_video_import(snapshot, &dedupe_key, None)?
+            {
+                return Ok(existing);
+            }
+        }
+        if let Some(work_id) = if snapshot.is_some() {
+            None
+        } else {
+            WorkRepository::id_for_source_ref(&*self.ports, source_id, &dedupe_key).await?
+        } {
             return self.existing_identity(work_id).await;
         }
 
@@ -1508,8 +1818,31 @@ impl SourceImportService {
         // fixed remote providers.  A failed resource insert must not leave a
         // Work/source-ref pair that makes the next import look idempotently
         // complete while its playable unit is missing.
+        if snapshot.is_some()
+            && self
+                .registry
+                .runtime_configuration_snapshot(source_id)
+                .await?
+                != snapshot
+        {
+            return Err(source_unavailable("播放列表配置已变化"));
+        }
+        if let Some(snapshot) = &snapshot {
+            return self.uow.run_registered_video_import(
+                &crate::services::ports::RegisteredVideoImportPlan {
+                    snapshot,
+                    external_id: &dedupe_key,
+                    work: &work,
+                    edition: &edition,
+                    items: std::slice::from_ref(&item),
+                    resources: std::slice::from_ref(&resource),
+                    target_work_id: None,
+                    allow_cross_source_match: false,
+                },
+            );
+        }
         self.persist_import(
-            M3U_SOURCE_ID,
+            source_id,
             &dedupe_key,
             &work,
             &edition,
@@ -1672,6 +2005,19 @@ impl SourceImportService {
             created_at: now,
             updated_at: now,
         };
+        if let Some(snapshot) = &self.html_import_snapshot {
+            return self.uow.run_html_rule_import(
+                &crate::services::ports::RegisteredHtmlImportPlan {
+                    snapshot,
+                    source_key,
+                    external_id,
+                    work: &work,
+                    edition: &edition,
+                    items: std::slice::from_ref(&item),
+                    resources: std::slice::from_ref(&resource),
+                },
+            );
+        }
         self.persist_import(
             source_key,
             external_id,
@@ -1712,8 +2058,9 @@ impl SourceImportService {
             None => None,
         };
         let work = new_comic_work(&entry, poster, catalog.fetched_at);
-        let (plan, first_media_item_id) =
+        let (mut plan, first_media_item_id) =
             new_comic_catalog_plan(source_key, external_id, work, entry, catalog)?;
+        plan.expected_html_rule = self.html_import_snapshot.clone();
         if let Err(error) = self.uow.run_comic_chapter_refresh(&plan) {
             // Two first-time imports may both finish the network request before
             // either transaction commits. If the other transaction won, return
@@ -1724,6 +2071,12 @@ impl SourceImportService {
                 error.code().as_str(),
                 "COMIC_CATALOG_GENERATION_CONFLICT" | "SOURCE_REF_CONFLICT"
             ) {
+                if let Some(snapshot) = &self.html_import_snapshot {
+                    return self
+                        .uow
+                        .resolve_html_rule_import(snapshot, source_key, external_id)?
+                        .ok_or(error);
+                }
                 if let Some(existing_work_id) =
                     WorkRepository::id_for_source_ref(&*self.ports, source_key, external_id).await?
                 {
@@ -1895,7 +2248,8 @@ impl SourceImportService {
     }
 
     /// OPDS 书籍入库：只抓取条目元数据并登记远端身份。
-    /// 幂等键：`opds` provider + `<sourceId>\u{1}<entryUrl>`。
+    /// 幂等键：固定 provider（内置 `opds_gutenberg` / 自定义 `opds`）
+    /// + `<sourceId>\u{1}<entryUrl>`，兼容读取既有共享 provider 引用。
     ///
     /// `entry_url` 只允许由后端候选句柄解码或内部 Provider 传入，不能由
     /// 前端任意提交；Provider 仍会按来源的固定 HTTPS/Host 策略再次验证。
@@ -1909,7 +2263,10 @@ impl SourceImportService {
         if source_id.is_empty()
             || source_id.len() > 64
             || has_control_character(source_id)
-            || !(entry_url.starts_with("https://") || entry_url.starts_with("http://"))
+            || !(entry_url.starts_with("https://")
+                || entry_url.starts_with("http://")
+                || (source_id != OPDS_GUTENBERG_SOURCE_ID
+                    && entry_url.starts_with(OPDS_CACHED_ENTRY_PREFIX)))
             || has_control_character(entry_url)
         {
             return Err(AppError::new(
@@ -1920,12 +2277,20 @@ impl SourceImportService {
             ));
         }
         if source_id != OPDS_GUTENBERG_SOURCE_ID {
-            return Err(AppError::new(
-                "SOURCE_IMPORT_UNSUPPORTED",
-                ErrorKind::Unsupported,
-                "该 OPDS 来源目前仅支持搜索，正文导入尚未开放",
-                false,
-            ));
+            let snapshot = self
+                .registry
+                .registered_source_request_snapshot(source_id)
+                .await?;
+            if !snapshot.is_some_and(|snapshot| {
+                snapshot.kind() == CustomSourceKind::Opds && snapshot.enabled()
+            }) {
+                return Err(AppError::new(
+                    "SOURCE_IMPORT_UNSUPPORTED",
+                    ErrorKind::Unsupported,
+                    "该 OPDS 来源未登记或已停用",
+                    false,
+                ));
+            }
         }
         if entry_url.len() > 512 {
             return Err(AppError::new(
@@ -1935,12 +2300,27 @@ impl SourceImportService {
                 false,
             ));
         }
+        let cached_candidate = entry_url.starts_with(OPDS_CACHED_ENTRY_PREFIX);
         let dedupe_external = format!("{source_id}\u{1}{entry_url}");
-        if let Some(work_id) =
-            WorkRepository::id_for_source_ref(&*self.ports, OPDS_SOURCE_PROVIDER, &dedupe_external)
-                .await?
+        // Gutenberg already persisted this fixed provider family before custom
+        // OPDS consumption existed. Keep those references authoritative and also
+        // recognize the shared-provider references produced by older importers.
+        let providers: &[&str] = if source_id == OPDS_GUTENBERG_SOURCE_ID {
+            &[OPDS_GUTENBERG_SOURCE_ID, OPDS_SOURCE_PROVIDER]
+        } else {
+            &[OPDS_SOURCE_PROVIDER]
+        };
+        // Custom candidates must pass the current provider authority/receipt
+        // checks before an existing work can satisfy the import request.
+        for provider in providers
+            .iter()
+            .filter(|_| source_id == OPDS_GUTENBERG_SOURCE_ID)
         {
-            return self.existing_identity(work_id).await;
+            if let Some(work_id) =
+                WorkRepository::id_for_source_ref(&*self.ports, provider, &dedupe_external).await?
+            {
+                return self.existing_identity(work_id).await;
+            }
         }
 
         let endpoint = self.registry.endpoint(source_id).await?.ok_or_else(|| {
@@ -1952,6 +2332,22 @@ impl SourceImportService {
             )
         })?;
         let entry = self.catalog.detail(source_id, &endpoint, entry_url).await?;
+        let dedupe_external = if cached_candidate {
+            format!("{source_id}\u{1}{}", entry.external_id)
+        } else {
+            dedupe_external
+        };
+        if source_id != OPDS_GUTENBERG_SOURCE_ID {
+            if let Some(work_id) = WorkRepository::id_for_source_ref(
+                &*self.ports,
+                OPDS_SOURCE_PROVIDER,
+                &dedupe_external,
+            )
+            .await?
+            {
+                return self.existing_identity(work_id).await;
+            }
+        }
         let remote = entry.remote.clone().ok_or_else(|| {
             AppError::new(
                 "SOURCE_UNAVAILABLE",
@@ -1960,7 +2356,12 @@ impl SourceImportService {
                 true,
             )
         })?;
-        if remote.source_key != source_id {
+        let expected_key = if source_id == OPDS_GUTENBERG_SOURCE_ID {
+            source_id
+        } else {
+            CUSTOM_OPDS_SOURCE_KEY
+        };
+        if remote.source_key != expected_key {
             return Err(AppError::new(
                 "SOURCE_UNAVAILABLE",
                 ErrorKind::Network,
@@ -1968,8 +2369,21 @@ impl SourceImportService {
                 true,
             ));
         }
-        stable_source_id(source_id)?;
-        self.import_remote_entry(source_id, &dedupe_external, entry, remote)
+        if expected_key == CUSTOM_OPDS_SOURCE_KEY {
+            let (registered, entry_id) = split_opds_remote_id(&remote.remote_id)?;
+            if registered != source_id
+                || entry_id
+                    != if cached_candidate {
+                        entry.external_id.as_str()
+                    } else {
+                        entry_url
+                    }
+            {
+                return Err(invalid_remote_candidate_id());
+            }
+        }
+        stable_source_id(expected_key)?;
+        self.import_remote_entry(expected_key, &dedupe_external, entry, remote)
             .await
     }
 
@@ -2038,7 +2452,7 @@ impl SourceImportService {
             return Ok(Cms10WorkMetadataOutcome::NotFound);
         };
         let poster = match entry.pic.as_deref() {
-            Some(url) => self.register_source_poster(url).await,
+            Some(url) => self.register_source_poster(SOURCE_PROVIDER, url).await,
             None => None,
         };
         let remote_media_type = entry
@@ -2810,12 +3224,136 @@ fn merge_publication_date(
     }
 }
 
-/// 分类名 → 媒介类型：含"电影"为电影；单集亦按电影处理，其余按剧集。
-fn derive_media_type(type_name: Option<&str>, episode_count: usize) -> MediaType {
-    if type_name.is_some_and(|name| name.contains("电影")) || episode_count <= 1 {
-        MediaType::Movie
-    } else {
-        MediaType::Series
+/// Explicit source classification wins even for a series with only one published episode.
+pub fn derive_media_type(type_name: Option<&str>, episode_count: usize) -> MediaType {
+    known_video_media_type(type_name).unwrap_or({
+        if episode_count <= 1 {
+            MediaType::Movie
+        } else {
+            MediaType::Series
+        }
+    })
+}
+
+fn known_video_media_type(type_name: Option<&str>) -> Option<MediaType> {
+    let name = type_name?;
+    if name.contains("电影")
+        || [
+            "剧情片",
+            "动作片",
+            "喜剧片",
+            "爱情片",
+            "科幻片",
+            "恐怖片",
+            "战争片",
+        ]
+        .iter()
+        .any(|category| name.contains(category))
+    {
+        return Some(MediaType::Movie);
+    }
+    if (name.ends_with('剧') && !matches!(name, "喜剧" | "悲剧" | "话剧" | "戏剧"))
+        || name.contains("剧集")
+        || name.contains("连续")
+        || name.contains("动漫")
+        || name.contains("综艺")
+    {
+        return Some(MediaType::Series);
+    }
+    None
+}
+
+/// Source-qualified edition identity. Work identity may converge across sources,
+/// while an edition must never lose its original source/external identity.
+pub fn video_source_edition_id(source_id: &str, external_id: &str) -> EditionId {
+    let mut hash = Sha256::new();
+    hash.update(b"haven:video-source-edition:v1\0");
+    hash.update(source_id.as_bytes());
+    hash.update([0]);
+    hash.update(external_id.as_bytes());
+    let digest = hash.finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x80;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    EditionId::from_uuid(Uuid::from_bytes(bytes))
+}
+
+/// Conservative equality: ignore case and whitespace, retaining punctuation,
+/// season numbers, subtitles and all other identity-bearing characters.
+pub fn normalized_video_title(value: &str) -> String {
+    value
+        .chars()
+        .filter(|ch| !ch.is_whitespace())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+#[cfg(test)]
+mod video_identity_tests {
+    use super::*;
+
+    #[test]
+    fn partially_published_series_is_not_reclassified_as_movie() {
+        assert_eq!(derive_media_type(Some("国产剧"), 1), MediaType::Series);
+        assert_eq!(derive_media_type(Some("国产动漫"), 1), MediaType::Series);
+        assert_eq!(derive_media_type(Some("电影"), 2), MediaType::Movie);
+        assert_eq!(derive_media_type(Some("剧情片"), 2), MediaType::Movie);
+        assert!(known_video_media_type(Some("动画片")).is_none());
+        assert!(known_video_media_type(Some("剧情")).is_none());
+        assert!(known_video_media_type(Some("喜剧")).is_none());
+    }
+
+    #[test]
+    fn source_edition_identity_is_stable_and_preserves_namespace() {
+        assert_eq!(
+            video_source_edition_id("cms10", "42"),
+            video_source_edition_id("cms10", "42")
+        );
+        assert_ne!(
+            video_source_edition_id("cms10", "42"),
+            video_source_edition_id("cms10_ikun", "42")
+        );
+        assert_ne!(
+            video_source_edition_id("cms10", "42"),
+            video_source_edition_id("cms10", "43")
+        );
+        assert_ne!(
+            normalized_video_title("Series 2"),
+            normalized_video_title("Series")
+        );
+        assert_ne!(normalized_video_title("A-B"), normalized_video_title("AB"));
+    }
+
+    #[test]
+    fn video_episode_identity_never_uses_special_labels_or_resolution_digits() {
+        assert_eq!(
+            video_episode_index("第003集", 1),
+            MediaIndex::Episode {
+                season: None,
+                episode: 3
+            }
+        );
+        assert_eq!(
+            video_episode_index("S02E03", 1),
+            MediaIndex::Episode {
+                season: Some(2),
+                episode: 3
+            }
+        );
+        assert_eq!(
+            video_episode_index("EP03", 1),
+            MediaIndex::Episode {
+                season: None,
+                episode: 3
+            }
+        );
+        for label in ["预告", "1080p", "特别篇2024", "第00集"] {
+            assert!(matches!(
+                video_episode_index(label, 1),
+                MediaIndex::Custom { .. }
+            ));
+        }
     }
 }
 
@@ -3242,6 +3780,7 @@ fn new_comic_catalog_plan(
         success_refresh_receipt(work.id, source_key, remote_work_id, 0, 1, &catalog);
     Ok((
         ComicChapterRefreshPlan {
+            expected_html_rule: None,
             source_key: source_key.to_owned(),
             remote_work_id: remote_work_id.to_owned(),
             expected_generation: 0,
@@ -3434,25 +3973,47 @@ fn source_resource_matches(resource: &Resource, source_id: SourceId, remote_id: 
 }
 
 fn comic_remote_id(remote_work_id: &str, remote_chapter_id: &str) -> String {
+    if let Ok((source, work, None)) = split_html_rule_remote_id(remote_work_id) {
+        return html_rule_remote_id(&source, &work, Some(remote_chapter_id)).unwrap_or_default();
+    }
     format!("{remote_work_id}:{remote_chapter_id}")
 }
 
 /// 从"第01集"/"第0001集"类标签提取集号；去前导零，无数字时退化为序号。
-fn parse_episode_number(label: &str, fallback: u32) -> u32 {
-    let digits: String = label
-        .chars()
-        .skip_while(|c| !c.is_ascii_digit())
-        .take_while(|c| c.is_ascii_digit())
-        .collect();
-    if digits.is_empty() {
-        return fallback;
+fn video_episode_index(label: &str, ordinal: u32) -> MediaIndex {
+    let normalized = label.trim().to_ascii_lowercase();
+    let number = |value: &str| -> Option<u32> {
+        if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        value.parse().ok().filter(|value| *value > 0)
+    };
+    let explicit = normalized
+        .strip_prefix('s')
+        .and_then(|rest| rest.split_once('e'))
+        .and_then(|(season, episode)| Some((Some(number(season)?), number(episode)?)))
+        .or_else(|| {
+            normalized
+                .strip_prefix('第')
+                .and_then(|rest| rest.strip_suffix('集'))
+                .and_then(number)
+                .map(|episode| (None, episode))
+        })
+        .or_else(|| {
+            normalized
+                .strip_prefix("episode")
+                .or_else(|| normalized.strip_prefix("ep"))
+                .and_then(|rest| number(rest.trim()))
+                .map(|episode| (None, episode))
+        })
+        .or_else(|| number(&normalized).map(|episode| (None, episode)));
+    match explicit {
+        Some((season, episode)) => MediaIndex::Episode { season, episode },
+        None => MediaIndex::Custom {
+            label: label.to_owned(),
+            ordinal: Some(f64::from(ordinal)),
+        },
     }
-    // 去前导零，"0001" → 1
-    let trimmed = digits.trim_start_matches('0');
-    if trimmed.is_empty() {
-        return 1;
-    }
-    trimmed.parse().unwrap_or(fallback)
 }
 
 fn stream_resource_type(url: &str) -> ResourceType {
@@ -3751,12 +4312,43 @@ fn invalid_m3u_candidate() -> AppError {
 /// 这不是 Provider 的网络校验替代品，而是 Application 边界的第一道
 /// allowlist：前端只能通过候选句柄引用已经支持的标识形状，不能把 URL、
 /// Header 片段、路径逃逸或任意长文本伪装成 remote_id 交给 Provider。
+fn is_kuaikan_numeric_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 16
+        && !value.starts_with('0')
+        && value.bytes().all(|b| b.is_ascii_digit())
+}
+
 fn validate_remote_candidate_id(source_key: &str, value: &str) -> Result<(), AppError> {
+    if SourceRegistryService::is_html_rule_source_id(source_key)
+        || matches!(source_key, HTML_BOOK_SOURCE_KEY | HTML_COMIC_SOURCE_KEY)
+    {
+        let (source, _, chapter) = split_html_rule_remote_id(value)?;
+        return if chapter.is_none()
+            && (source == source_key || html_rule_family(&source)? == source_key)
+        {
+            Ok(())
+        } else {
+            Err(invalid_remote_candidate_id())
+        };
+    }
     if value.is_empty() || value.len() > 512 || has_control_character(value) {
         return Err(invalid_remote_candidate_id());
     }
 
     let valid = match source_key {
+        "guwendao" => {
+            value.len() == 12
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        }
+        "archive" => valid_archive_identifier(value),
+        "kuaikan" => is_kuaikan_numeric_id(value),
+        "webtoon" => value
+            .strip_prefix("zh-hant:")
+            .is_some_and(is_kuaikan_numeric_id),
+        "xkcd" => is_kuaikan_numeric_id(value),
         // MangaDex 作品身份是 UUID；章节身份由详情 Provider 在内部拼接，
         // 不允许候选阶段携带冒号或 CDN 地址。
         "mangadex" => is_canonical_uuid(value),
@@ -3822,14 +4414,36 @@ pub fn validate_remote_source_object(
     resource_type: ResourceType,
     remote_id: &str,
 ) -> Result<(), AppError> {
+    if matches!(source_key, HTML_BOOK_SOURCE_KEY | HTML_COMIC_SOURCE_KEY) {
+        let (source, _, chapter) = split_html_rule_remote_id(remote_id)?;
+        let valid = html_rule_family(&source)? == source_key
+            && match source_key {
+                HTML_BOOK_SOURCE_KEY => {
+                    chapter.is_none() && resource_type == ResourceType::ArticleSnapshot
+                }
+                HTML_COMIC_SOURCE_KEY => {
+                    chapter.is_some() && resource_type == ResourceType::ComicArchive
+                }
+                _ => false,
+            };
+        return if valid {
+            Ok(())
+        } else {
+            Err(invalid_remote_candidate_id())
+        };
+    }
     if remote_id.is_empty() || remote_id.len() > 512 || has_control_character(remote_id) {
         return Err(invalid_remote_candidate_id());
     }
 
     let expected_type = match source_key {
-        "mangadex" | KOMGA_SOURCE_KEY | KAVITA_SOURCE_KEY => ResourceType::ComicArchive,
-        "arxiv" | "opds_gutenberg" => ResourceType::PublicationFile,
-        "europepmc" | "wikisource" => ResourceType::ArticleSnapshot,
+        "mangadex" | "kuaikan" | "webtoon" | "xkcd" | KOMGA_SOURCE_KEY | KAVITA_SOURCE_KEY => {
+            ResourceType::ComicArchive
+        }
+        "archive" | "arxiv" | "opds_gutenberg" | CUSTOM_OPDS_SOURCE_KEY => {
+            ResourceType::PublicationFile
+        }
+        "guwendao" | "europepmc" | "wikisource" => ResourceType::ArticleSnapshot,
         FEED_SOURCE_KEY => ResourceType::ArticleSnapshot,
         _ => return Err(invalid_remote_candidate_id()),
     };
@@ -3843,6 +4457,33 @@ pub fn validate_remote_source_object(
     }
 
     let valid = match source_key {
+        "guwendao" => {
+            remote_id.len() == 12
+                && remote_id
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        }
+        "archive" => serde_json::from_str::<(String, String)>(remote_id).is_ok_and(|(id, file)| {
+            valid_archive_identifier(&id)
+                && !file.is_empty()
+                && file.len() <= 300
+                && file.to_ascii_lowercase().ends_with(".pdf")
+                && !file.contains(['/', '\\', ':'])
+                && !file.chars().any(char::is_control)
+                && serde_json::to_string(&(&id, &file))
+                    .is_ok_and(|canonical| canonical == remote_id)
+        }),
+        "kuaikan" => remote_id.split_once(':').is_some_and(|(work, chapter)| {
+            is_kuaikan_numeric_id(work) && is_kuaikan_numeric_id(chapter)
+        }),
+        "webtoon" => remote_id.rsplit_once(':').is_some_and(|(work, chapter)| {
+            work.strip_prefix("zh-hant:")
+                .is_some_and(is_kuaikan_numeric_id)
+                && is_kuaikan_numeric_id(chapter)
+        }),
+        "xkcd" => remote_id
+            .split_once(':')
+            .is_some_and(|(work, chapter)| is_kuaikan_numeric_id(work) && work == chapter),
         "mangadex" => {
             let Some((manga_id, chapter_id)) = remote_id.split_once(':') else {
                 return Err(invalid_remote_candidate_id());
@@ -3860,6 +4501,7 @@ pub fn validate_remote_source_object(
                 && !remote_id.chars().any(char::is_control)
         }
         "opds_gutenberg" => validate_gutenberg_remote_id(remote_id),
+        CUSTOM_OPDS_SOURCE_KEY => split_opds_remote_id(remote_id).is_ok(),
         // 自托管漫画库章节身份是 `<动态 sourceId>:<seriesId>:<chapterId>`；三段都由
         // 注册表/Provider 生成，不含 URL、凭据或任意路径。动态 sourceId 必须映射回
         // 本固定来源键（`custom_komga_*` → `komga`、`custom_kavita_*` → `kavita`）：
@@ -3897,7 +4539,13 @@ pub fn remote_source_mime_compatible(
         return false;
     };
     let expected = match source_key {
-        "mangadex" | KOMGA_SOURCE_KEY | KAVITA_SOURCE_KEY
+        "mangadex"
+        | "kuaikan"
+        | "webtoon"
+        | "xkcd"
+        | KOMGA_SOURCE_KEY
+        | KAVITA_SOURCE_KEY
+        | HTML_COMIC_SOURCE_KEY
             if resource_type == ResourceType::ComicArchive =>
         {
             [
@@ -3907,11 +4555,15 @@ pub fn remote_source_mime_compatible(
             ]
             .as_slice()
         }
-        "arxiv" if resource_type == ResourceType::PublicationFile => ["application/pdf"].as_slice(),
-        "opds_gutenberg" if resource_type == ResourceType::PublicationFile => {
+        "archive" | "arxiv" if resource_type == ResourceType::PublicationFile => {
+            ["application/pdf"].as_slice()
+        }
+        "opds_gutenberg" | CUSTOM_OPDS_SOURCE_KEY
+            if resource_type == ResourceType::PublicationFile =>
+        {
             ["application/epub+zip"].as_slice()
         }
-        "europepmc" | "wikisource" | FEED_SOURCE_KEY
+        "guwendao" | "europepmc" | "wikisource" | FEED_SOURCE_KEY | HTML_BOOK_SOURCE_KEY
             if resource_type == ResourceType::ArticleSnapshot =>
         {
             ["text/html", "application/xhtml+xml"].as_slice()
@@ -3927,6 +4579,16 @@ fn is_canonical_uuid(value: &str) -> bool {
     Uuid::parse_str(value)
         .ok()
         .is_some_and(|parsed| parsed.to_string() == value)
+}
+
+fn valid_archive_identifier(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 150
+        && value != "."
+        && value != ".."
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
 }
 
 fn validate_arxiv_remote_id(value: &str) -> bool {
@@ -4024,11 +4686,19 @@ fn comic_catalog_unsupported() -> AppError {
 /// 未列入 allowlist 的来源明确拒绝，避免把用户输入当成来源身份。
 pub fn stable_source_id(source_key: &str) -> Result<SourceId, AppError> {
     let uuid = match source_key {
+        HTML_BOOK_SOURCE_KEY => "9fd4a7d0-0d59-4dc5-9f96-5b9bca4c1017",
+        HTML_COMIC_SOURCE_KEY => "9fd4a7d0-0d59-4dc5-9f96-5b9bca4c1018",
+        "guwendao" => "9fd4a7d0-0d59-4dc5-9f96-5b9bca4c1011",
+        "archive" => "9fd4a7d0-0d59-4dc5-9f96-5b9bca4c1012",
+        "kuaikan" => "9fd4a7d0-0d59-4dc5-9f96-5b9bca4c1010",
+        "webtoon" => "9fd4a7d0-0d59-4dc5-9f96-5b9bca4c1013",
+        "xkcd" => "9fd4a7d0-0d59-4dc5-9f96-5b9bca4c1014",
         "mangadex" => "9fd4a7d0-0d59-4dc5-9f96-5b9bca4c1001",
         "arxiv" => "9fd4a7d0-0d59-4dc5-9f96-5b9bca4c1002",
         "europepmc" => "9fd4a7d0-0d59-4dc5-9f96-5b9bca4c1003",
         "wikisource" => "9fd4a7d0-0d59-4dc5-9f96-5b9bca4c1004",
         "opds_gutenberg" => "9fd4a7d0-0d59-4dc5-9f96-5b9bca4c1005",
+        CUSTOM_OPDS_SOURCE_KEY => "9fd4a7d0-0d59-4dc5-9f96-5b9bca4c1015",
         // 用户登记的 RSS/Atom 订阅源共用一个来源键：具体订阅源身份由 opaque
         // `remote_id` 承载，因此不需要为每个用户 Feed 分配新的 SourceId。
         FEED_SOURCE_KEY => "9fd4a7d0-0d59-4dc5-9f96-5b9bca4c1006",
@@ -4038,6 +4708,7 @@ pub fn stable_source_id(source_key: &str) -> Result<SourceId, AppError> {
         // 用户登记的 M3U 播放列表：频道资源以此为服务端来源身份，播放作用域
         // （个人 LAN 目标 vs 严格公开目标）只从这一列派生。
         M3U_SOURCE_ID => "9fd4a7d0-0d59-4dc5-9f96-5b9bca4c1009",
+        USER_CMS10_SOURCE_KEY => "9fd4a7d0-0d59-4dc5-9f96-5b9bca4c1016",
         _ => {
             return Err(AppError::new(
                 "INVALID_ARGUMENT",
@@ -4062,15 +4733,24 @@ pub fn stable_source_id(source_key: &str) -> Result<SourceId, AppError> {
 /// 固定 Provider key。未知 UUID 不猜测、不回退到 URL。
 pub fn source_key_for_id(source_id: SourceId) -> Option<&'static str> {
     [
+        "guwendao",
+        "archive",
+        "kuaikan",
+        "webtoon",
+        "xkcd",
         "mangadex",
         "arxiv",
         "europepmc",
         "wikisource",
         "opds_gutenberg",
+        CUSTOM_OPDS_SOURCE_KEY,
         FEED_SOURCE_KEY,
         KOMGA_SOURCE_KEY,
         KAVITA_SOURCE_KEY,
         M3U_SOURCE_ID,
+        USER_CMS10_SOURCE_KEY,
+        HTML_BOOK_SOURCE_KEY,
+        HTML_COMIC_SOURCE_KEY,
     ]
     .into_iter()
     .find(|key| stable_source_id(key).ok() == Some(source_id))
@@ -4208,6 +4888,75 @@ mod candidate_tests {
                 "accepted {value}"
             );
         }
+    }
+
+    #[test]
+    fn kuaikan_identity_is_supported_across_candidate_catalog_resource_and_mime_routes() {
+        assert!(validate_remote_candidate_id("kuaikan", "21881").is_ok());
+        assert!(is_comic_catalog_source_key("kuaikan"));
+        assert_eq!(
+            source_key_for_id(stable_source_id("kuaikan").unwrap()),
+            Some("kuaikan")
+        );
+        assert!(
+            validate_remote_source_object("kuaikan", ResourceType::ComicArchive, "21881:682699")
+                .is_ok()
+        );
+        assert!(remote_source_mime_compatible(
+            "kuaikan",
+            ResourceType::ComicArchive,
+            Some("application/vnd.comicbook+zip")
+        ));
+        for bad in ["01", "1:2", "https://api.kkmh.com/1", "1?token=x"] {
+            assert!(validate_remote_candidate_id("kuaikan", bad).is_err());
+        }
+        for bad in [
+            "21881:0",
+            "21881:682699:1",
+            "21881:https://evil.test",
+            "021881:682699",
+        ] {
+            assert!(
+                validate_remote_source_object("kuaikan", ResourceType::ComicArchive, bad).is_err()
+            );
+        }
+        assert!(
+            validate_remote_source_object("kuaikan", ResourceType::ArticleSnapshot, "21881:682699")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn public_comic_new_sources_have_strict_stable_identity_routes() {
+        for (source, work, remote) in [
+            ("webtoon", "zh-hant:160", "zh-hant:160:2"),
+            ("xkcd", "614", "614:614"),
+        ] {
+            assert!(validate_remote_candidate_id(source, work).is_ok());
+            assert!(is_comic_catalog_source_key(source));
+            assert_eq!(
+                source_key_for_id(stable_source_id(source).unwrap()),
+                Some(source)
+            );
+            assert!(
+                validate_remote_source_object(source, ResourceType::ComicArchive, remote).is_ok()
+            );
+            assert!(remote_source_mime_compatible(
+                source,
+                ResourceType::ComicArchive,
+                Some("application/vnd.comicbook+zip")
+            ));
+            for bad in ["https://evil.invalid/a", "1?token=x", "01", "zh-hant:01"] {
+                assert!(validate_remote_candidate_id(source, bad).is_err());
+            }
+        }
+        assert!(
+            validate_remote_source_object("webtoon", ResourceType::ComicArchive, "en:160:2")
+                .is_err()
+        );
+        assert!(
+            validate_remote_source_object("xkcd", ResourceType::ComicArchive, "614:615").is_err()
+        );
     }
 
     #[test]

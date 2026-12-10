@@ -23,6 +23,8 @@ use async_trait::async_trait;
 use haven_application::services::CMS10_CANDIDATE_PREFIX;
 use haven_application::services::SourceRegistryService;
 use haven_application::services::search_source::SearchSourceParticipant;
+use haven_application::services::source_import::CMS10_SOURCE_CANDIDATE_PREFIX;
+use haven_application::services::source_registry::is_cms10_source;
 use haven_application::wire::WorkCardDto;
 use haven_common::network::{HttpUrlPolicy, parse_http_url};
 use haven_common::{AppError, ErrorKind};
@@ -50,12 +52,78 @@ pub struct Cms10Entry {
     pub director: Option<String>,
     /// 主演（vod_actor，已清洗 / 分隔）。
     pub actor: Option<String>,
+    pub declared_duration_seconds: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
 struct Cms10Response {
     #[serde(default)]
+    code: Option<serde_json::Value>,
+    #[serde(default)]
+    pagecount: Option<serde_json::Value>,
     list: Vec<Cms10RawItem>,
+}
+
+struct Cms10Page {
+    entries: Vec<Cms10Entry>,
+    page_count: u32,
+}
+
+fn decode_page(bytes: &[u8]) -> Result<Cms10Page, AppError> {
+    let parsed: Cms10Response = serde_json::from_slice(bytes)
+        .map_err(|_| source_unavailable("采集站响应不是有效 CMS10 JSON"))?;
+    if parsed.code.as_ref().is_some_and(|code| {
+        code.as_i64()
+            .or_else(|| code.as_str().and_then(|value| value.parse().ok()))
+            != Some(1)
+    }) {
+        return Err(source_unavailable(
+            "采集站未能完成请求，请检查接口或访问凭据",
+        ));
+    }
+    let page_count = parsed
+        .pagecount
+        .as_ref()
+        .and_then(|count| {
+            count
+                .as_u64()
+                .or_else(|| count.as_str().and_then(|value| value.parse().ok()))
+        })
+        .unwrap_or(1)
+        .clamp(1, u32::MAX as u64) as u32;
+    Ok(Cms10Page {
+        entries: parsed
+            .list
+            .into_iter()
+            .map(Cms10Entry::try_from)
+            .collect::<Result<_, _>>()?,
+        page_count,
+    })
+}
+
+pub(crate) fn validation_entries(bytes: &[u8]) -> Result<Vec<Cms10Entry>, AppError> {
+    decode_page(bytes).map(|page| page.entries)
+}
+
+fn query_title_key(value: &str) -> String {
+    value
+        .chars()
+        .flat_map(char::to_lowercase)
+        .filter(|character| character.is_alphanumeric())
+        .collect()
+}
+
+fn has_exact_title(entries: &[Cms10Entry], query: &str) -> bool {
+    let key = query_title_key(query);
+    !key.is_empty() && entries.iter().any(|entry| entry_matches_title(entry, &key))
+}
+
+fn entry_matches_title(entry: &Cms10Entry, target: &str) -> bool {
+    let title = query_title_key(&entry.name);
+    title == target
+        || entry
+            .year
+            .is_some_and(|year| format!("{title}{year}") == target)
 }
 
 #[derive(Debug, Deserialize)]
@@ -78,6 +146,8 @@ struct Cms10RawItem {
     vod_director: Option<String>,
     #[serde(default)]
     vod_actor: Option<String>,
+    #[serde(default)]
+    vod_duration: Option<serde_json::Value>,
 }
 
 const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
@@ -101,10 +171,7 @@ impl TryFrom<Cms10RawItem> for Cms10Entry {
         if name.is_empty() {
             return Err(source_unavailable("采集站返回缺少标题"));
         }
-        let year = item
-            .vod_year
-            .as_deref()
-            .and_then(|value| value.trim().parse::<i32>().ok());
+        let year = item.vod_year.as_deref().and_then(parse_release_year);
         let play_urls = parse_play_urls(item.vod_play_url.as_deref());
         let pic = item
             .vod_pic
@@ -115,6 +182,10 @@ impl TryFrom<Cms10RawItem> for Cms10Entry {
         let content = clean_content(item.vod_content.as_deref());
         let director = clean_person(item.vod_director.as_deref());
         let actor = clean_person(item.vod_actor.as_deref());
+        let declared_duration_seconds = item
+            .vod_duration
+            .as_ref()
+            .and_then(declared_duration_seconds);
         Ok(Self {
             vod_id,
             name,
@@ -125,8 +196,54 @@ impl TryFrom<Cms10RawItem> for Cms10Entry {
             content,
             director,
             actor,
+            declared_duration_seconds,
         })
     }
+}
+
+/// CMS duration uses minutes; accept an integer or its explicit minute label.
+/// Unknown formats remain unknown rather than inventing a playback duration.
+fn declared_duration_seconds(value: &serde_json::Value) -> Option<u32> {
+    let minutes = match value {
+        serde_json::Value::Number(n) => u32::try_from(n.as_u64()?).ok()?,
+        serde_json::Value::String(s) => s
+            .trim()
+            .trim_end_matches("分钟")
+            .trim()
+            .parse::<u32>()
+            .ok()?,
+        _ => return None,
+    };
+    minutes.checked_mul(60).filter(|seconds| *seconds > 0)
+}
+
+/// A continuing series may report `2026–` or `2026–2027`. The release year is
+/// the first year; malformed text and backwards ranges remain unknown.
+fn parse_release_year(value: &str) -> Option<i32> {
+    let value = value.trim();
+    let (start, end) = match value.find(['-', '–', '—']) {
+        Some(index) => (
+            &value[..index],
+            Some(value[index..].chars().skip(1).collect::<String>()),
+        ),
+        None => (value, None),
+    };
+    let parse = |part: &str| {
+        let part = part.trim();
+        if part.len() != 4 || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        part.parse::<i32>()
+            .ok()
+            .filter(|year| (1800..=2200).contains(year))
+    };
+    let start = parse(start)?;
+    if let Some(end) = end.filter(|end| !end.trim().is_empty()) {
+        if parse(&end)? < start {
+            return None;
+        }
+    }
+    Some(start)
 }
 
 fn normalize_label(label: &str) -> String {
@@ -152,6 +269,7 @@ fn parse_play_urls(raw: Option<&str>) -> Vec<(String, String)> {
         return Vec::new();
     };
     let mut best: Vec<(String, String)> = Vec::new();
+    let mut best_direct = false;
     for group in raw.split("$$$") {
         let parsed: Vec<(String, String)> = group
             .split('#')
@@ -168,9 +286,20 @@ fn parse_play_urls(raw: Option<&str>) -> Vec<(String, String)> {
                 Some((label, url))
             })
             .collect();
-        // 过滤后若含有效集数，取最长的组为最佳（通常主线路集数最多）
-        if parsed.len() > best.len() {
+        // Prefer actual media over an HTML player wrapper (e.g. ukyun before
+        // ukm3u8). Within the same kind keep the most complete episode group.
+        let direct = !parsed.is_empty()
+            && parsed.iter().all(|(_, url)| {
+                reqwest::Url::parse(url).ok().is_some_and(|url| {
+                    let path = url.path().to_ascii_lowercase();
+                    [".m3u8", ".mp4", ".webm", ".m4v"]
+                        .iter()
+                        .any(|extension| path.ends_with(extension))
+                })
+            });
+        if (direct, parsed.len()) > (best_direct, best.len()) {
             best = parsed;
+            best_direct = direct;
         }
     }
     // 过滤特别篇：若组内含大量常规集 + 少量特别篇，去除特别篇以避免错位
@@ -285,7 +414,16 @@ impl Cms10Client {
         }
         let mut url = self.parse_endpoint(endpoint)?;
         {
+            // A copied API URL may already contain a previous search. These
+            // parameters belong to this request; unrelated access parameters do not.
+            let retained: Vec<(String, String)> = url
+                .query_pairs()
+                .filter(|(name, _)| !matches!(name.as_ref(), "ac" | "wd" | "ids" | "pg"))
+                .map(|(name, value)| (name.into_owned(), value.into_owned()))
+                .collect();
+            url.set_query(None);
             let mut query = url.query_pairs_mut();
+            query.extend_pairs(retained);
             query.append_pair("ac", "videolist");
             query.append_pair(key, value);
         }
@@ -298,6 +436,26 @@ impl Cms10Client {
         url: &str,
         payload: Option<&serde_json::Value>,
     ) -> Result<Vec<Cms10Entry>, AppError> {
+        Ok(self.fetch_page(method, url, payload).await?.entries)
+    }
+
+    async fn fetch_page(
+        &self,
+        method: reqwest::Method,
+        url: &str,
+        payload: Option<&serde_json::Value>,
+    ) -> Result<Cms10Page, AppError> {
+        self.fetch_page_bounded(method, url, payload, MAX_BODY_BYTES)
+            .await
+    }
+
+    async fn fetch_page_bounded(
+        &self,
+        method: reqwest::Method,
+        url: &str,
+        payload: Option<&serde_json::Value>,
+        max_body_bytes: usize,
+    ) -> Result<Cms10Page, AppError> {
         // CMS10 端点由用户提供：保存与出站都使用同一用户来源策略，支持自建服务的
         // 本机/局域网地址与非零端口。链路本地、云元数据和保留目标仍会被拒绝。
         let mut current = self.parse_endpoint(url)?;
@@ -339,36 +497,104 @@ impl Cms10Client {
             }
             if response
                 .content_length()
-                .is_some_and(|length| length > MAX_BODY_BYTES as u64)
+                .is_some_and(|length| length > max_body_bytes as u64)
             {
                 return Err(source_unavailable("采集站响应超出大小上限"));
             }
             let mut bytes = Vec::with_capacity(64 * 1024);
             let mut response = response;
             while let Some(chunk) = response.chunk().await.map_err(map_network_err)? {
-                if bytes.len().saturating_add(chunk.len()) > MAX_BODY_BYTES {
+                if bytes.len().saturating_add(chunk.len()) > max_body_bytes {
                     return Err(source_unavailable("采集站响应超出大小上限"));
                 }
                 bytes.extend_from_slice(chunk.as_ref());
             }
-            let parsed: Cms10Response = serde_json::from_slice(&bytes)
-                .map_err(|_| source_unavailable("采集站响应不是有效 CMS10 JSON"))?;
-            return parsed.list.into_iter().map(Cms10Entry::try_from).collect();
+            return decode_page(&bytes);
         }
         Err(source_unavailable("采集站重定向次数过多"))
     }
 
-    /// 关键词搜索（按 limit 截断）。
+    /// Identify one CMS JSON catalog page without search retries or pagination.
+    /// TVBox import applies its independent per-site and total time budgets.
+    pub async fn identify_protocol(&self, endpoint: &str) -> Result<(), AppError> {
+        let mut url = self.endpoint_url(endpoint, "wd", "")?;
+        let retained: Vec<(String, String)> = url
+            .query_pairs()
+            .filter(|(key, _)| key != "pagesize")
+            .map(|(key, value)| (key.into_owned(), value.into_owned()))
+            .collect();
+        url.set_query(None);
+        url.query_pairs_mut()
+            .extend_pairs(retained)
+            .append_pair("pg", "1")
+            .append_pair("pagesize", "1");
+        self.fetch_page_bounded(reqwest::Method::GET, url.as_str(), None, 1024 * 1024)
+            .await
+            .map(|_| ())
+    }
+
+    /// Prioritize exact works before truncation; inspect at most three advertised
+    /// pages when the first page contains only incidental keyword matches.
     pub async fn search(
         &self,
         endpoint: &str,
         query: &str,
         limit: u32,
     ) -> Result<Vec<Cms10Entry>, AppError> {
-        let url = self.endpoint_url(endpoint, "wd", query)?;
-        let mut entries = self
-            .fetch_limited(reqwest::Method::GET, url.as_str(), None)
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let started = std::time::Instant::now();
+        let mut url = self.endpoint_url(endpoint, "wd", query)?;
+        let mut page = self
+            .fetch_page(reqwest::Method::GET, url.as_str(), None)
             .await?;
+        // CMS catalogs often store season suffixes without spaces, while title
+        // providers include them. Retry only a successful empty response, once;
+        // retain every title/season character and never hide network failures.
+        let compact: String = query.chars().filter(|ch| !ch.is_whitespace()).collect();
+        if page.entries.is_empty() && !compact.is_empty() && compact != query {
+            url = self.endpoint_url(endpoint, "wd", &compact)?;
+            page = self
+                .fetch_page(reqwest::Method::GET, url.as_str(), None)
+                .await?;
+        }
+        let page_count = page.page_count.min(3);
+        let mut entries = page.entries;
+        let mut seen: std::collections::HashSet<String> =
+            entries.iter().map(|entry| entry.vod_id.clone()).collect();
+        for number in 2..=page_count {
+            if has_exact_title(&entries, query) {
+                break;
+            }
+            let budget = Duration::from_secs(18).saturating_sub(started.elapsed());
+            if budget < Duration::from_millis(300) {
+                break;
+            }
+            let mut next = url.clone();
+            next.query_pairs_mut()
+                .append_pair("pg", &number.to_string());
+            // Failure of an additional page must not discard a valid first page.
+            let Ok(Ok(page)) = tokio::time::timeout(
+                budget,
+                self.fetch_page(reqwest::Method::GET, next.as_str(), None),
+            )
+            .await
+            else {
+                break;
+            };
+            let before = entries.len();
+            entries.extend(
+                page.entries
+                    .into_iter()
+                    .filter(|entry| seen.insert(entry.vod_id.clone())),
+            );
+            if entries.len() == before {
+                break;
+            }
+        }
+        let target = query_title_key(query);
+        entries.sort_by_key(|entry| !entry_matches_title(entry, &target));
         entries.truncate(limit as usize);
         Ok(entries)
     }
@@ -376,11 +602,12 @@ impl Cms10Client {
     /// 按 vod_id 取详情（含播放组）。
     pub async fn detail(&self, endpoint: &str, vod_id: &str) -> Result<Cms10Entry, AppError> {
         let url = self.endpoint_url(endpoint, "ids", vod_id)?;
-        let mut entries = self
+        let entries = self
             .fetch_limited(reqwest::Method::GET, url.as_str(), None)
             .await?;
         entries
-            .pop()
+            .into_iter()
+            .find(|entry| entry.vod_id == vod_id.trim())
             .ok_or_else(|| source_unavailable("采集站无此条目"))
     }
 }
@@ -410,23 +637,108 @@ fn endpoint_invalid() -> AppError {
 /// CMS10 目录适配器：把 Cms10Client 适配为 application 的 SourceCatalogProvider。
 pub struct Cms10CatalogProvider {
     client: Arc<Cms10Client>,
+    registry: Option<SourceRegistryService>,
 }
 
 impl Cms10CatalogProvider {
     pub fn new(client: Arc<Cms10Client>) -> Self {
-        Self { client }
+        Self {
+            client,
+            registry: None,
+        }
+    }
+    pub fn with_registry(mut self, registry: SourceRegistryService) -> Self {
+        self.registry = Some(registry);
+        self
     }
 }
+mod dynamic;
+#[cfg(test)]
+mod dynamic_tests;
 
 #[async_trait]
 impl haven_application::services::SourceCatalogProvider for Cms10CatalogProvider {
+    async fn assess(
+        &self,
+        source_id: &str,
+        endpoint: &str,
+        external_id: &str,
+    ) -> Result<haven_application::services::source_assessment::SourceContentAssessment, AppError>
+    {
+        use haven_application::services::source_assessment::{
+            ContentSampleEvidence, SourceContentAssessment,
+        };
+        let snapshot = self.guard_dynamic(source_id, endpoint).await?;
+        if !is_cms10_source(source_id)
+            && !source_id.starts_with(
+                haven_application::services::source_registry::CUSTOM_CMS10_SOURCE_PREFIX,
+            )
+        {
+            return Err(source_unavailable("影视来源未注册"));
+        }
+        let started = std::time::Instant::now();
+        let entry = self.client.detail(endpoint, external_id).await?;
+        self.recheck_dynamic(source_id, snapshot.clone()).await?;
+        let detail_latency_ms = started.elapsed().as_millis() as u64;
+        if entry.name.trim().is_empty() {
+            return Err(source_unavailable("来源详情缺少作品标题"));
+        }
+        let count = entry.play_urls.len() as u32;
+        let sample_start = std::time::Instant::now();
+        let sample = if let Some((_, raw)) = entry.play_urls.first() {
+            let result = match reqwest::Url::parse(raw) {
+                Ok(url) if url.path().to_ascii_lowercase().ends_with(".m3u8") => {
+                    if snapshot.is_some() {
+                        crate::hls::probe_user_vod_source(raw, entry.declared_duration_seconds)
+                            .await
+                    } else {
+                        crate::hls::probe_vod_source(raw, entry.declared_duration_seconds).await
+                    }
+                }
+                Ok(url)
+                    if [".mp4", ".webm", ".m4v"]
+                        .iter()
+                        .any(|ext| url.path().to_ascii_lowercase().ends_with(ext)) =>
+                {
+                    crate::hls::validate_direct_video_source_with_scope(
+                        raw,
+                        if snapshot.is_some() {
+                            haven_common::network::StreamUrlScope::UserProvidedSource
+                        } else {
+                            haven_common::network::StreamUrlScope::Media
+                        },
+                    )
+                    .await
+                }
+                _ => Err(source_unavailable("来源返回的不是直接视频入口")),
+            };
+            match result {
+                Ok(()) => ContentSampleEvidence::Fetched,
+                Err(error) => ContentSampleEvidence::Failed(error),
+            }
+        } else {
+            ContentSampleEvidence::NotChecked
+        };
+        self.recheck_dynamic(source_id, snapshot).await?;
+        Ok(SourceContentAssessment {
+            item_count: Some(count),
+            detail_latency_ms,
+            sample_latency_ms: (count > 0).then(|| sample_start.elapsed().as_millis() as u64),
+            sample,
+        })
+    }
     async fn detail(
         &self,
         source_id: &str,
         endpoint: &str,
         external_id: &str,
     ) -> Result<haven_application::services::SourceCatalogEntry, AppError> {
-        if source_id != CMS10_SOURCE_ID {
+        let snapshot = self.guard_dynamic(source_id, endpoint).await?;
+        if !is_cms10_source(source_id)
+            && !source_id.starts_with(
+                haven_application::services::source_registry::CUSTOM_CMS10_SOURCE_PREFIX,
+            )
+        {
             return Err(AppError::new(
                 "INVALID_ARGUMENT",
                 ErrorKind::Validation,
@@ -435,6 +747,41 @@ impl haven_application::services::SourceCatalogProvider for Cms10CatalogProvider
             ));
         }
         let entry = self.client.detail(endpoint, external_id).await?;
+        self.recheck_dynamic(source_id, snapshot.clone()).await?;
+        let first = entry
+            .play_urls
+            .first()
+            .ok_or_else(|| source_unavailable("来源没有可播放视频"))?;
+        let url =
+            reqwest::Url::parse(&first.1).map_err(|_| source_unavailable("来源播放地址无效"))?;
+        if url.path().to_ascii_lowercase().ends_with(".m3u8") {
+            if snapshot.is_some() {
+                crate::hls::validate_user_vod_source(&first.1, entry.declared_duration_seconds)
+                    .await?;
+            } else {
+                crate::hls::validate_vod_source(&first.1, entry.declared_duration_seconds).await?;
+            }
+        } else if ![".mp4", ".webm", ".m4v"]
+            .iter()
+            .any(|ext| url.path().to_ascii_lowercase().ends_with(ext))
+        {
+            return Err(AppError::new(
+                "SOURCE_CONTENT_INVALID",
+                ErrorKind::Validation,
+                "来源返回的是网页播放入口，无法作为视频导入，请更换片源",
+                false,
+            ));
+        } else {
+            crate::hls::validate_direct_video_source_with_scope(
+                &first.1,
+                if snapshot.is_some() {
+                    haven_common::network::StreamUrlScope::UserProvidedSource
+                } else {
+                    haven_common::network::StreamUrlScope::Media
+                },
+            )
+            .await?;
+        }
         Ok(haven_application::services::SourceCatalogEntry {
             external_id: entry.vod_id,
             title: entry.name,
@@ -459,7 +806,12 @@ impl haven_application::services::SourceCatalogProvider for Cms10CatalogProvider
         query: &str,
         limit: u32,
     ) -> Result<Vec<haven_application::services::SourceCatalogEntry>, AppError> {
-        if source_id != CMS10_SOURCE_ID {
+        let snapshot = self.guard_dynamic(source_id, endpoint).await?;
+        if !is_cms10_source(source_id)
+            && !source_id.starts_with(
+                haven_application::services::source_registry::CUSTOM_CMS10_SOURCE_PREFIX,
+            )
+        {
             return Err(AppError::new(
                 "INVALID_ARGUMENT",
                 ErrorKind::Validation,
@@ -468,6 +820,7 @@ impl haven_application::services::SourceCatalogProvider for Cms10CatalogProvider
             ));
         }
         let entries = self.client.search(endpoint, query, limit).await?;
+        self.recheck_dynamic(source_id, snapshot).await?;
         Ok(entries
             .into_iter()
             .map(|entry| haven_application::services::SourceCatalogEntry {
@@ -492,6 +845,7 @@ impl haven_application::services::SourceCatalogProvider for Cms10CatalogProvider
 /// CMS10 搜索参与者：注册表启用 + 端点已配置时参与渐进式搜索；
 /// 未配置端点视为组合缺口，诚实返回空集（契约 §36.3）。
 pub struct Cms10SearchParticipant {
+    source_id: String,
     registry: SourceRegistryService,
     client: Arc<Cms10Client>,
     /// 受控图片登记端口。未注入时搜索照常工作，只是没有海报。
@@ -501,10 +855,16 @@ pub struct Cms10SearchParticipant {
 impl Cms10SearchParticipant {
     pub fn new(registry: SourceRegistryService, client: Arc<Cms10Client>) -> Self {
         Self {
+            source_id: CMS10_SOURCE_ID.into(),
             registry,
             client,
             image_proxy: None,
         }
+    }
+
+    pub fn for_source(mut self, source_id: &str) -> Self {
+        self.source_id = source_id.into();
+        self
     }
 
     /// 注入受控 Artwork 登记端口（`image_proxy` migration 015 的 ImageProxyRepository）。
@@ -517,7 +877,33 @@ impl Cms10SearchParticipant {
 #[async_trait]
 impl SearchSourceParticipant for Cms10SearchParticipant {
     fn source_id(&self) -> &str {
-        CMS10_SOURCE_ID
+        &self.source_id
+    }
+    fn id_prefix(&self) -> Option<&str> {
+        (self.source_id == haven_application::services::source_registry::CUSTOM_CMS10_SOURCE_PREFIX)
+            .then_some(self.source_id.as_str())
+    }
+    async fn search_for(
+        &self,
+        source_id: &str,
+        query: &str,
+        limit: u32,
+        cancelled: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<Vec<WorkCardDto>, AppError> {
+        if !is_cms10_source(source_id)
+            && !source_id.starts_with(
+                haven_application::services::source_registry::CUSTOM_CMS10_SOURCE_PREFIX,
+            )
+        {
+            return Err(source_unavailable("影视来源种类不匹配"));
+        }
+        let participant = Self {
+            source_id: source_id.into(),
+            registry: self.registry.clone(),
+            client: self.client.clone(),
+            image_proxy: self.image_proxy.clone(),
+        };
+        participant.search(query, limit, cancelled).await
     }
 
     fn supports_category(&self, category: Option<haven_application::wire::QueryCategory>) -> bool {
@@ -534,25 +920,62 @@ impl SearchSourceParticipant for Cms10SearchParticipant {
         limit: u32,
         is_cancelled: &(dyn Fn() -> bool + Send + Sync),
     ) -> Result<Vec<WorkCardDto>, AppError> {
-        let Some(endpoint) = self.registry.endpoint(CMS10_SOURCE_ID).await? else {
+        let snapshot = self
+            .registry
+            .runtime_configuration_snapshot(&self.source_id)
+            .await?;
+        if self
+            .source_id
+            .starts_with(haven_application::services::source_registry::CUSTOM_CMS10_SOURCE_PREFIX)
+            && !snapshot.as_ref().is_some_and(|s| {
+                s.kind() == haven_application::services::source_registry::CustomSourceKind::Cms10
+                    && s.enabled()
+            })
+        {
+            return Err(source_unavailable("影视来源未登记或未启用"));
+        }
+        let Some(endpoint) = self.registry.enabled_endpoint(&self.source_id).await? else {
             return Ok(Vec::new());
         };
         if is_cancelled() {
             return Ok(Vec::new());
         }
         let entries = self.client.search(&endpoint, query, limit).await?;
+        if snapshot.is_some()
+            && self
+                .registry
+                .runtime_configuration_snapshot(&self.source_id)
+                .await?
+                != snapshot
+        {
+            return Err(source_unavailable("影视来源配置已变化"));
+        }
         let mut cards: Vec<WorkCardDto> = Vec::with_capacity(entries.len());
         for entry in entries {
             // 海报地址来自采集站响应本身；登记交给受控 ImageProxyRepository，卡片只拿
             // opaque `haven://artwork/<id>`。登记失败/被拒/缺失/取消时卡片保持原样。
             let poster_uri = crate::opds::projected_poster(
                 self.image_proxy.as_deref(),
-                CMS10_SOURCE_ID,
+                &self.source_id,
                 entry.pic.as_deref(),
                 is_cancelled,
             )
             .await;
-            cards.push(cms10_card(entry, poster_uri));
+            let mut card = cms10_card(entry, poster_uri);
+            if self.source_id != CMS10_SOURCE_ID {
+                let external_id = card
+                    .work_id
+                    .strip_prefix(CMS10_CANDIDATE_PREFIX)
+                    .expect("CMS candidate");
+                card.work_id = format!(
+                    "{CMS10_SOURCE_CANDIDATE_PREFIX}{}-{external_id}",
+                    self.source_id
+                );
+            }
+            if let Some(reference) = card.source_reference.as_mut() {
+                reference.source_id = self.source_id.to_owned();
+            }
+            cards.push(card);
         }
         Ok(cards)
     }
@@ -561,14 +984,29 @@ impl SearchSourceParticipant for Cms10SearchParticipant {
 /// 单条 CMS10 条目 → 搜索卡片：候选句柄是"未入库候选"形状，海报只接收已经登记过的
 /// 受控 URI（`None` = 没有海报）。
 fn cms10_card(entry: Cms10Entry, poster_uri: Option<String>) -> WorkCardDto {
+    let media_type = haven_application::services::source_import::derive_media_type(
+        entry.type_name.as_deref(),
+        entry.play_urls.len(),
+    );
     WorkCardDto {
+        authors: None,
+        source_importable: Some(true),
+        source_reference: Some(haven_application::wire::SourceReferenceDto {
+            source_id: CMS10_SOURCE_ID.to_owned(),
+            external_id: entry.vod_id.clone(),
+        }),
         // 候选句柄：非 UUID 前缀形状明确标识"未入库候选"。
         work_id: format!("{CMS10_CANDIDATE_PREFIX}{}", entry.vod_id),
         title: entry.name,
         original_title: None,
+        alternate_titles: None,
         description: None,
         categories: vec![haven_application::wire::ContentCategory::Video],
-        available_media_types: vec![haven_application::wire::MediaTypeDto::Series],
+        available_media_types: vec![if media_type == haven_domain::enums::MediaType::Movie {
+            haven_application::wire::MediaTypeDto::Movie
+        } else {
+            haven_application::wire::MediaTypeDto::Series
+        }],
         poster_uri,
         backdrop_uri: None,
         release_year: entry.year,
@@ -587,6 +1025,125 @@ mod tests {
     use crate::opds::fixture::{
         ArtworkOutcome, FixtureResponse, FixtureServer, RecordingImageProxy, seeded_cms10_registry,
     };
+
+    #[test]
+    fn copied_endpoint_search_parameters_are_replaced_without_losing_access_parameters() {
+        let client = Cms10Client::new().unwrap();
+        let url = client
+            .endpoint_url(
+                "https://catalog.example.com/api.php?ac=list&wd=old&ids=99&pg=8&token=keep",
+                "wd",
+                "狂飙",
+            )
+            .unwrap();
+        let pairs: Vec<_> = url.query_pairs().into_owned().collect();
+        assert_eq!(pairs.iter().filter(|(key, _)| key == "ac").count(), 1);
+        assert_eq!(pairs.iter().filter(|(key, _)| key == "wd").count(), 1);
+        assert!(pairs.contains(&("wd".into(), "狂飙".into())));
+        assert!(pairs.contains(&("token".into(), "keep".into())));
+        assert!(
+            !pairs
+                .iter()
+                .any(|(key, _)| matches!(key.as_str(), "pg" | "ids"))
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_api_responses_are_not_misreported_as_zero_search_results() {
+        let server = FixtureServer::start(|_| {
+            vec![
+                (
+                    "/missing".into(),
+                    FixtureResponse::json(r#"{"message":"private upstream detail"}"#),
+                ),
+                (
+                    "/rejected".into(),
+                    FixtureResponse::json(
+                        r#"{"code":0,"list":[],"msg":"private upstream detail"}"#,
+                    ),
+                ),
+                (
+                    "/empty".into(),
+                    FixtureResponse::json(r#"{"code":"1","list":[]}"#),
+                ),
+            ]
+        });
+        let client = Cms10Client::new().unwrap();
+        for path in ["missing", "rejected"] {
+            let error = client
+                .search(&format!("{}/{path}", server.origin()), "作品", 5)
+                .await
+                .unwrap_err();
+            assert_eq!(error.code().as_str(), "SOURCE_UNAVAILABLE");
+            assert!(!error.user_message().contains("private upstream detail"));
+        }
+        assert!(
+            client
+                .search(&format!("{}/empty", server.origin()), "作品", 5)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn exact_work_is_kept_before_raw_response_is_truncated() {
+        let mut items: Vec<_> = (1..=15)
+            .map(|id| serde_json::json!({"vod_id":id,"vod_name":format!("狂飙之其他故事{id}")}))
+            .collect();
+        items.push(serde_json::json!({"vod_id":99,"vod_name":"狂飙","vod_year":"2023"}));
+        let body = serde_json::json!({"code":1,"pagecount":9,"list":items}).to_string();
+        let server =
+            FixtureServer::start(|_| vec![("/api.php".into(), FixtureResponse::json(body))]);
+        for query in ["狂飙", "狂飙 2023"] {
+            let found = Cms10Client::new()
+                .unwrap()
+                .search(&format!("{}/api.php", server.origin()), query, 3)
+                .await
+                .unwrap();
+            assert_eq!(found.len(), 3);
+            assert_eq!(found[0].vod_id, "99");
+        }
+        assert_eq!(server.connections(), 2);
+    }
+
+    #[tokio::test]
+    async fn next_page_can_recover_an_exact_work_and_extra_page_errors_preserve_first_results() {
+        for second in [
+            r#"{"code":1,"list":[{"vod_id":99,"vod_name":"狂飙"}]}"#,
+            r#"{"code":0,"list":[]}"#,
+        ] {
+            let server = FixtureServer::start(|origin| {
+                let client = Cms10Client::new().unwrap();
+                let mut second_url = client
+                    .endpoint_url(&format!("{origin}/api.php"), "wd", "狂飙")
+                    .unwrap();
+                second_url.query_pairs_mut().append_pair("pg", "2");
+                vec![
+                    (
+                        "/api.php".into(),
+                        FixtureResponse::json(
+                            r#"{"code":1,"pagecount":"10","list":[{"vod_id":1,"vod_name":"狂飙之其他故事"}]}"#,
+                        ),
+                    ),
+                    (
+                        format!("{}?{}", second_url.path(), second_url.query().unwrap()),
+                        FixtureResponse::json(second),
+                    ),
+                ]
+            });
+            let found = Cms10Client::new()
+                .unwrap()
+                .search(&format!("{}/api.php", server.origin()), "狂飙", 5)
+                .await
+                .unwrap();
+            assert_eq!(server.connections(), 2);
+            assert_eq!(
+                found[0].vod_id,
+                if second.contains("99") { "99" } else { "1" }
+            );
+        }
+    }
 
     /// 采集条目里的 `vod_pic` 必须成为受控海报：登记使用固定的 CMS10 来源身份，卡片只拿
     /// opaque `haven://artwork/<id>`；被拒 / 缺失 / 取消一律保持无海报并保留元数据。
@@ -765,6 +1322,63 @@ mod tests {
         assert_eq!(server.connections(), 1, "配置的本机端点应收到一次请求");
     }
 
+    #[tokio::test]
+    async fn empty_title_search_retries_without_spaces_and_preserves_season() {
+        let server = FixtureServer::start(|_| {
+            vec![(
+                "/api.php".to_owned(),
+                FixtureResponse::json(r#"{"code":1,"list":[]}"#.to_owned()),
+            )]
+        });
+        let client = Cms10Client::new().unwrap();
+        let endpoint = format!("{}/api.php", server.origin());
+        assert!(
+            client
+                .search(&endpoint, "指环王：力量之戒 第三季", 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let requests = server.requests();
+        assert_eq!(requests.len(), 2, "one bounded fallback only");
+        let queries: Vec<String> = requests
+            .iter()
+            .map(|request| {
+                reqwest::Url::parse(&format!("{}{}", server.origin(), request.target()))
+                    .unwrap()
+                    .query_pairs()
+                    .find(|(key, _)| key == "wd")
+                    .unwrap()
+                    .1
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(
+            queries,
+            ["指环王：力量之戒 第三季", "指环王：力量之戒第三季"]
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "explicit live title-space regression against public catalogs"]
+    async fn live_spaced_season_title_returns_the_requested_season() {
+        let client = Cms10Client::new().unwrap();
+        for endpoint in [
+            "https://360zy.com/api.php/provide/vod/",
+            "https://ikunzyapi.com/api.php/provide/vod/",
+        ] {
+            let entries = client
+                .search(endpoint, "指环王：力量之戒 第三季", 20)
+                .await
+                .unwrap();
+            assert!(
+                entries
+                    .iter()
+                    .any(|entry| entry.name == "指环王：力量之戒第三季")
+            );
+        }
+    }
+
     #[test]
     fn parses_first_play_group_and_filters_non_http() {
         let urls = parse_play_urls(Some(
@@ -776,6 +1390,88 @@ mod tests {
 
         assert!(parse_play_urls(Some("正片$magnet:?xt=1")).is_empty());
         assert!(parse_play_urls(None).is_empty());
+    }
+
+    #[tokio::test]
+    async fn detail_requires_the_requested_identity_instead_of_the_last_returned_item() {
+        let server = FixtureServer::start(|_| {
+            vec![(
+                "/api.php".into(),
+                FixtureResponse::json(
+                    r#"{"code":1,"list":[{"vod_id":42,"vod_name":"正片"},{"vod_id":99,"vod_name":"不相关内容"}]}"#,
+                ),
+            )]
+        });
+        let endpoint = format!("{}/api.php", server.origin());
+        assert_eq!(
+            Cms10Client.detail(&endpoint, "42").await.unwrap().name,
+            "正片"
+        );
+        assert!(Cms10Client.detail(&endpoint, "43").await.is_err());
+    }
+
+    #[test]
+    fn declared_runtime_remains_unknown_for_ambiguous_formats() {
+        assert_eq!(
+            declared_duration_seconds(&serde_json::json!(45)),
+            Some(2700)
+        );
+        assert_eq!(
+            declared_duration_seconds(&serde_json::json!("45分钟")),
+            Some(2700)
+        );
+        assert_eq!(declared_duration_seconds(&serde_json::json!("01:30")), None);
+        assert_eq!(declared_duration_seconds(&serde_json::json!(0)), None);
+    }
+
+    #[test]
+    fn continuing_series_release_year_matches_the_same_known_start_year() {
+        for value in [
+            "2026",
+            "2026–",
+            "2026-",
+            "2026—",
+            "2026–2027",
+            " 2026 - 2027 ",
+        ] {
+            assert_eq!(parse_release_year(value), Some(2026), "{value}");
+        }
+        for value in ["2026更新", "26", "2026–2025", "2026–2027–2028", "未知", "0"] {
+            assert_eq!(parse_release_year(value), None, "{value}");
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "explicit live search/detail/playback preflight on public providers"]
+    async fn new_builtin_video_sources_pass_real_catalog_and_media_preflight() {
+        use haven_application::services::SourceCatalogProvider;
+        let client = Arc::new(Cms10Client::new().unwrap());
+        let provider = Cms10CatalogProvider::new(client.clone());
+        for source in [
+            "cms10_haohua",
+            "cms10_hongniu",
+            "cms10_jinying",
+            "cms10_guangsu",
+        ] {
+            let endpoint =
+                haven_application::services::source_registry::builtin_video_endpoint(source)
+                    .unwrap();
+            let entries = client
+                .search(endpoint, "庆余年", 10)
+                .await
+                .expect("real source search");
+            let entry = entries.first().expect("real video search result");
+            let detail = provider
+                .detail(source, endpoint, &entry.vod_id)
+                .await
+                .expect("real detail and playback preflight");
+            assert_eq!(detail.external_id, entry.vod_id);
+            assert!(!detail.episodes.is_empty());
+            println!(
+                "{source}: search/detail/HLS preflight passed, {} episodes",
+                detail.episodes.len()
+            );
+        }
     }
 
     #[test]

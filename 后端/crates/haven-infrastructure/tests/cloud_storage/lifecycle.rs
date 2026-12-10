@@ -5,6 +5,155 @@ use haven_application::services::cloud_storage::state::{
     CLOUD_CREDENTIAL_CLEANUP_BATCH, CloudStorageRepository,
 };
 
+struct ConfigProbe(std::sync::atomic::AtomicUsize);
+#[async_trait::async_trait]
+impl haven_application::services::cloud_storage::oauth_config::CloudOAuthConfigPort
+    for ConfigProbe
+{
+    fn state(
+        &self,
+    ) -> haven_application::services::cloud_storage::oauth_config::CloudOAuthConfigView {
+        use haven_application::services::cloud_storage::oauth_config::*;
+        CloudOAuthConfigView {
+            configured: true,
+            source: CloudOAuthConfigSource::Imported,
+            client_id: Some("test-client".into()),
+            change_allowed: true,
+            blocked_reason: None,
+            error_code: None,
+        }
+    }
+    async fn import_json(&self, _: &[u8]) -> Result<(), haven_common::AppError> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn oauth_configuration_cannot_change_during_authorization_or_connected_account() {
+    use haven_application::services::cloud_storage::{
+        oauth_config::*, service::CloudStorageService, views::CloudConnectBeginRequest,
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let harness = Harness::new(vec![credential("access-token-1", "refresh-token-1")]);
+    let probe = Arc::new(ConfigProbe(AtomicUsize::new(0)));
+    let core = CloudStorageService::new(
+        harness.repo.clone(),
+        harness.drive.clone(),
+        harness.auth.clone(),
+        harness.store.clone(),
+    )
+    .with_oauth_config(probe.clone());
+    core.import_oauth_client_json(b"native bytes")
+        .await
+        .unwrap();
+    let attempt = core
+        .begin_connect(CloudConnectBeginRequest { account_id: None })
+        .await
+        .unwrap();
+    assert_eq!(
+        core.oauth_client_state().await.unwrap().blocked_reason,
+        Some(CloudOAuthConfigBlockedReason::AuthorizationInProgress)
+    );
+    assert_eq!(
+        core.import_oauth_client_json(b"must not import")
+            .await
+            .unwrap_err()
+            .code()
+            .as_str(),
+        "CLOUD_OAUTH_CONFIG_BUSY"
+    );
+    let account = core.complete_connect(&attempt.attempt_id).await.unwrap();
+    assert_eq!(
+        core.oauth_client_state().await.unwrap().blocked_reason,
+        Some(CloudOAuthConfigBlockedReason::ConnectedAccounts)
+    );
+    assert!(
+        core.import_oauth_client_json(b"must not import")
+            .await
+            .is_err()
+    );
+    assert_eq!(probe.0.load(Ordering::SeqCst), 1);
+    core.disconnect_account(&account.id, account.generation)
+        .await
+        .unwrap();
+    core.import_oauth_client_json(b"allowed after disconnect")
+        .await
+        .unwrap();
+    assert_eq!(probe.0.load(Ordering::SeqCst), 2);
+    let pending = core
+        .begin_connect(CloudConnectBeginRequest { account_id: None })
+        .await
+        .unwrap();
+    core.cancel_connect(&pending.attempt_id).await.unwrap();
+    core.import_oauth_client_json(b"allowed after cancel")
+        .await
+        .unwrap();
+}
+
+struct BlockingConfig {
+    started: tokio::sync::Notify,
+    finish: tokio::sync::Notify,
+}
+#[async_trait::async_trait]
+impl haven_application::services::cloud_storage::oauth_config::CloudOAuthConfigPort
+    for BlockingConfig
+{
+    fn state(
+        &self,
+    ) -> haven_application::services::cloud_storage::oauth_config::CloudOAuthConfigView {
+        ConfigProbe(std::sync::atomic::AtomicUsize::new(0)).state()
+    }
+    async fn import_json(&self, _: &[u8]) -> Result<(), haven_common::AppError> {
+        self.started.notify_one();
+        self.finish.notified().await;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn begin_waits_for_config_write_even_when_import_caller_is_cancelled() {
+    use haven_application::services::cloud_storage::{
+        service::CloudStorageService, views::CloudConnectBeginRequest,
+    };
+    use std::sync::Arc;
+    let harness = Harness::new(vec![]);
+    let config = Arc::new(BlockingConfig {
+        started: tokio::sync::Notify::new(),
+        finish: tokio::sync::Notify::new(),
+    });
+    let core = Arc::new(
+        CloudStorageService::new(
+            harness.repo.clone(),
+            harness.drive.clone(),
+            harness.auth.clone(),
+            harness.store.clone(),
+        )
+        .with_oauth_config(config.clone()),
+    );
+    let import_service = core.clone();
+    let importing = tokio::spawn(async move {
+        import_service
+            .import_oauth_client_json(b"native-json")
+            .await
+    });
+    config.started.notified().await;
+    importing.abort();
+    let mut beginning = Box::pin(core.begin_connect(CloudConnectBeginRequest { account_id: None }));
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(20), &mut beginning)
+            .await
+            .is_err()
+    );
+    assert!(harness.auth.issued_scopes().is_empty());
+    config.finish.notify_one();
+    beginning.await.unwrap();
+    assert!(!harness.auth.issued_scopes().is_empty());
+}
+
 #[tokio::test]
 async fn disconnect_clears_secret_and_outbox_but_keeps_remote_files() {
     let harness = Harness::new(vec![credential("access-token-1", "refresh-token-1")]);
