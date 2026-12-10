@@ -285,6 +285,13 @@ impl haven_domain::contracts::ComicCatalogRefreshOutcomeRepository for SqliteRep
 
 #[async_trait::async_trait]
 impl haven_domain::contracts::EditionRepository for SqliteRepositories {
+    async fn local_season_numbers(
+        &self,
+        work: haven_domain::ids::WorkId,
+    ) -> Result<std::collections::HashMap<haven_domain::ids::EditionId, u32>, AppError> {
+        self.edition.local_season_numbers(work).await
+    }
+
     async fn source_reference(
         &self,
         id: haven_domain::ids::EditionId,

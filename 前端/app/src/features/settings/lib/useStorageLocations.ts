@@ -52,11 +52,13 @@ export function useStorageLocations(showNotice: (message: string) => void) {
     }
   }
 
-  const addDirectory = () => action(async () => {
-    await pickLocalDirectory()
-    if (!alive.current) return
-    await reload()
-    showNotice("已添加本地目录")
+  const addDirectory = (series = false) => action(async () => {
+    const id = series ? await pickLocalDirectory(true) : await pickLocalDirectory()
+    if (alive.current) await reload()
+    if (series) {
+      await startTrackedScan(id)
+      if (alive.current) showNotice("已开始扫描剧集目录")
+    } else if (alive.current) showNotice("已添加本地目录")
   })
 
   const rebindDirectory = (location: StorageLocationWire) => action(async () => {

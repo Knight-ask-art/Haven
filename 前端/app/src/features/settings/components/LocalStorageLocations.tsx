@@ -11,8 +11,8 @@ const STATUS_LABELS: Record<string, string> = {
 export function LocalStorageLocations({ storage }: { storage: ReturnType<typeof useStorageLocations> }) {
   const [confirmId, setConfirmId] = useState<string | null>(null)
   const locations = storage.locations.filter(location => location.providerType === "local")
-  return <ManagementSection feature="storage.locations" title="本地目录" description="扫描本地文件，将影视、图书和漫画收进媒体库。"
-    action={<button type="button" className="storage-action storage-action-primary" disabled={storage.busy} onClick={() => void storage.addDirectory()}>添加本地目录</button>}>
+  return <ManagementSection feature="storage.locations" title="本地目录" description="剧集可按「剧名/Season 01/S01E01.mp4」存放。导入只读文件，不移动或删除；重复集号不会自动选版本。"
+    action={<div className="storage-actions"><button type="button" className="storage-action storage-action-primary" disabled={storage.busy} onClick={() => void storage.addDirectory()}>添加本地目录</button><button type="button" className="storage-action" disabled={storage.busy} onClick={() => void storage.addDirectory(true)}>导入剧集目录</button></div>}>
     {storage.isLoading && <p role="status" className="storage-message">正在读取本地目录…</p>}
     {storage.error && <div role="alert" className="storage-error">{storage.error.message}<button type="button" className="storage-action" onClick={() => void storage.reload()}>重新读取</button></div>}
     {!storage.isLoading && !storage.error && locations.length === 0 && <p className="storage-message">还没有本地目录。添加文件夹后，即可扫描其中的媒体。</p>}
@@ -21,7 +21,7 @@ export function LocalStorageLocations({ storage }: { storage: ReturnType<typeof 
         const scan = storage.scans[location.locationId]
         const running = scan && !scan.terminal
         const errorSummary = scan && scan.errors > 0 ? `${scan.errors} 个条目未能索引` : ""
-        return <tr key={location.locationId}><td><strong>{location.displayName}</strong>{scan && <span className="storage-detail" role="status">{scan.phase} · 已见 {scan.filesSeen} · 新增 {scan.newItem}{errorSummary ? ` · ${errorSummary}` : ""}{scan.message && scan.message !== errorSummary ? ` · ${scan.message}` : ""}{scan.warning && scan.warning !== scan.message ? ` · 最近警告：${scan.warning}` : ""}</span>}</td>
+        return <tr key={location.locationId}><td><strong>{location.displayName}</strong>{scan && <span className="storage-detail" role="status">{scan.phase} · 已见 {scan.filesSeen} · 新增 {scan.newItem}{scan.updated > 0 ? ` · 更新 ${scan.updated}` : ""}{scan.skipped > 0 ? ` · 跳过 ${scan.skipped}` : ""}{errorSummary ? ` · ${errorSummary}` : ""}{scan.message && scan.message !== errorSummary ? ` · ${scan.message}` : ""}{scan.warning && scan.warning !== scan.message ? ` · 最近警告：${scan.warning}` : ""}</span>}</td>
           <td>本地目录</td><td>{STATUS_LABELS[location.status] ?? location.status}</td><td><div className="storage-actions">
             {running ? <button type="button" className="storage-action" disabled={storage.busy || !scan.taskId || scan.cancelling} onClick={() => void storage.cancelDirectoryScan(location, scan)}>{scan.cancelling ? "正在取消…" : "取消扫描"}</button>
               : <button type="button" className="storage-action" disabled={storage.busy || location.status !== "connected"} onClick={() => void storage.scanDirectory(location)}>扫描</button>}

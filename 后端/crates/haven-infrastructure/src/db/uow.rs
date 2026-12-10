@@ -1999,6 +1999,25 @@ struct SqliteStorageTx<'a> {
 }
 
 impl haven_application::services::storage_location::StorageTxPorts for SqliteStorageTx<'_> {
+    fn is_series_location(
+        &self,
+        id: haven_domain::ids::StorageLocationId,
+    ) -> Result<bool, AppError> {
+        crate::scanner::series::is_series_location(self.tx, id)
+    }
+    fn mark_series_location(
+        &self,
+        id: haven_domain::ids::StorageLocationId,
+    ) -> Result<(), AppError> {
+        self.tx
+            .execute(
+                "INSERT INTO local_series_locations(location_id) VALUES(?1)",
+                [id.to_string()],
+            )
+            .map_err(|e| tx_err("登记剧集目录失败", e))?;
+        Ok(())
+    }
+
     fn load_location(
         &self,
         id: haven_domain::ids::StorageLocationId,

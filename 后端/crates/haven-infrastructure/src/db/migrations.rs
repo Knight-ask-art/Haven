@@ -241,6 +241,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "056_ai_conversation_traces",
         include_str!("../../../../migrations/056_ai_conversation_traces.sql"),
     ),
+    (
+        "057_local_series_directories",
+        include_str!("../../../../migrations/057_local_series_directories.sql"),
+    ),
 ];
 
 pub fn run(conn: &mut Connection) -> Result<(), AppError> {
@@ -2635,7 +2639,7 @@ mod tests {
             before.as_slice(),
             "已有 001-048 迁移记录必须原样保留",
         );
-        assert_eq!(after.len(), before.len() + 8);
+        assert_eq!(after.len(), before.len() + 9);
         assert_eq!(
             after[before.len()..]
                 .iter()
@@ -2650,6 +2654,7 @@ mod tests {
                 "054_video_source_import_provenance",
                 "055_ai_conversations",
                 "056_ai_conversation_traces",
+                "057_local_series_directories",
             ],
         );
 
@@ -2753,12 +2758,12 @@ mod tests {
         );
         assert_eq!(
             migrations_after.len(),
-            migrations_before.len() + 13,
+            migrations_before.len() + 14,
             "只允许追加已登记的外观、AI、来源缓存、云盘与本地路径索引迁移"
         );
         assert_eq!(
             migrations_after.last().map(|(version, _)| version.as_str()),
-            Some("056_ai_conversation_traces")
+            Some("057_local_series_directories")
         );
         for expected in [
             "045_interface_font_assets",

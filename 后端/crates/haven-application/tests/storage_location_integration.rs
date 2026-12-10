@@ -694,6 +694,19 @@ impl StorageLocationUoW for FailingResourceUoW {
         self.inner.run(&|tx| {
             struct FailOnce<'a>(&'a dyn StorageTxPorts);
             impl StorageTxPorts for FailOnce<'_> {
+                fn is_series_location(
+                    &self,
+                    id: haven_domain::ids::StorageLocationId,
+                ) -> Result<bool, AppError> {
+                    self.0.is_series_location(id)
+                }
+                fn mark_series_location(
+                    &self,
+                    id: haven_domain::ids::StorageLocationId,
+                ) -> Result<(), AppError> {
+                    self.0.mark_series_location(id)
+                }
+
                 fn load_location(
                     &self,
                     id: haven_domain::ids::StorageLocationId,

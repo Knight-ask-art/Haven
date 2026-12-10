@@ -89,6 +89,7 @@ pub struct LocalLibraryScanner {
 
 /// D1：单个条目的索引准备结果（只读阶段产物，写入推迟到整次枚举完成后）。
 struct PreparedEntry {
+    episode: Option<super::series::Episode>,
     detected: crate::scanner::detect::DetectResult,
     fingerprint: FileFingerprint,
     modified_ms: u64,
@@ -237,6 +238,8 @@ impl LocalLibraryScanner {
         let mut report = ScanReport::default();
         // D1：扫描开始快照（一次读，不跨 IO 持锁）——用于结束后 Missing 协调与改名匹配。
         let snapshot = self.snapshot_local_resources(storage_id)?;
+        let series = super::series::is_series_location(&self.db.lock(), storage_id)?;
+        let mut slots = std::collections::HashMap::new();
         // 阶段事件（契约 §14.4）：枚举与指纹交错，写入在完整清单之后进行，
         // Detecting/Fingerprinting 是单文件内的子阶段——若按文件发阶段事件，
         // on_phase 的强制发射会绕过限频淹没 Channel。因此只发两个全局阶段
@@ -329,7 +332,7 @@ impl LocalLibraryScanner {
             } else if entry.file_type().is_dir() {
                 // 存储根目录只负责容纳资源，不能因为根目录下直接放了图片就把
                 // 整个媒体库登记成一个漫画资源。隐藏/临时目录也不作为来源。
-                if entry.depth() == 0 || is_temporary(path) {
+                if series || entry.depth() == 0 || is_temporary(path) {
                     continue;
                 }
                 match detect_image_sequence_directory(path) {
@@ -357,10 +360,30 @@ impl LocalLibraryScanner {
                 continue;
             };
 
+            let episode = if series {
+                if detected.media_type != MediaType::Movie {
+                    report.skipped += 1;
+                    continue;
+                }
+                let Some(spec) = super::series::parse(&root, path) else {
+                    report.skipped += 1;
+                    if let Some(o) = observer {
+                        o.on_warning(
+                            format!("无法确认剧名或季集号，已跳过：{}", file_name(path)),
+                            to_progress(&report, Some(path)),
+                        );
+                    }
+                    continue;
+                };
+                *slots.entry(spec.clone()).or_insert(0usize) += 1;
+                Some(spec)
+            } else {
+                None
+            };
             report.recognized += 1;
             // D1：metadata / 指纹 / 全量哈希（只读）+ 现有精确路径匹配；写入推迟。
             match self
-                .prepare_entry(token, storage_id, path, &detected, observer)
+                .prepare_entry(token, storage_id, path, &detected, episode, observer)
                 .await
             {
                 Ok(Some(prepared)) => deferred.push((path.to_path_buf(), prepared)),
@@ -425,6 +448,27 @@ impl LocalLibraryScanner {
                 scan_complete = false;
                 break;
             }
+            if prepared
+                .episode
+                .as_ref()
+                .is_some_and(|ep| !scan_complete || slots.get(ep).copied().unwrap_or(0) > 1)
+                && self
+                    .find_resource_by_local_path(&normalize_path(path), storage_id)
+                    .await?
+                    .is_none()
+            {
+                report.skipped += 1;
+                if let Some(o) = observer {
+                    o.on_warning(
+                        format!(
+                            "扫描不完整或同集有多个文件，未选择新版本：{}",
+                            file_name(path)
+                        ),
+                        to_progress(&report, Some(path)),
+                    );
+                }
+                continue;
+            }
             let reuse = reuse_plan
                 .get(index)
                 .copied()
@@ -440,6 +484,23 @@ impl LocalLibraryScanner {
                 Err(e) if e.code().as_str() == "SCAN_HASH_CANCELLED" => {
                     scan_complete = false;
                     break;
+                }
+                Err(e)
+                    if matches!(
+                        e.code().as_str(),
+                        "SCAN_SERIES_SLOT_CONFLICT" | "SCAN_SERIES_VERSION_CHANGED"
+                    ) =>
+                {
+                    report.skipped += 1;
+                    if let Some(o) = observer {
+                        o.on_warning(
+                            format!(
+                                "同一季集的其他版本未关联，已保留旧记录：{}",
+                                file_name(path)
+                            ),
+                            to_progress(&report, Some(path)),
+                        );
+                    }
                 }
                 Err(e) if is_file_level_error(&e) => {
                     report.errors += 1;
@@ -527,6 +588,7 @@ impl LocalLibraryScanner {
         storage_id: StorageLocationId,
         path: &Path,
         detected: &crate::scanner::detect::DetectResult,
+        episode: Option<super::series::Episode>,
         observer: Option<&dyn ScanObserver>,
     ) -> Result<Option<PreparedEntry>, AppError> {
         let _ = token;
@@ -654,7 +716,8 @@ impl LocalLibraryScanner {
                 );
             let needs_mime_normalize = resource.mime_type.as_deref() != Some(detected.mime_type);
             let needs_type_normalize = resource.resource_type != detected.resource_type;
-            if unchanged
+            if episode.is_none()
+                && unchanged
                 && !needs_overlay_restore
                 && !needs_source_normalize
                 && !needs_mime_normalize
@@ -671,6 +734,7 @@ impl LocalLibraryScanner {
         // legacy identity must be seeded before moving, not inferred after.
         let full_hash = Some(full_hash_off_thread(path, is_image_sequence, observer).await?);
         Ok(Some(PreparedEntry {
+            episode,
             detected: detected.clone(),
             fingerprint,
             modified_ms,
@@ -757,6 +821,29 @@ impl LocalLibraryScanner {
             ));
         }
         if let Some(resource) = existing {
+            if let Some(ep) = prepared.episode.as_ref() {
+                if !super::series::belongs(&self.db.lock(), storage_id, ep, resource.media_item_id)?
+                    || !storage_identity_matches(&resource, prepared)
+                {
+                    self.db.with_tx(|tx|{
+                        if let Some(t)=token{verify_token_on_conn(tx,t)?;}
+                        tx.execute("UPDATE resources SET availability='missing', availability_source='storage',updated_at=? WHERE id=? AND availability='available'",rusqlite::params![haven_common::UtcMillis::now().0, resource.id.to_string()]).map_err(map_db_error("保留旧版本失败"))?;
+                        Ok(())
+                    })?;
+                    return Err(AppError::new(
+                        "SCAN_SERIES_VERSION_CHANGED",
+                        haven_common::ErrorKind::Conflict,
+                        "文件内容已不同，未继承旧集进度。",
+                        false,
+                    ));
+                }
+                if resource.availability == Availability::Available
+                    && resource.availability_source == AvailabilitySource::User
+                    && resource.modified_ms == Some(modified_ms)
+                {
+                    return Ok(IndexOutcome::Skipped);
+                }
+            }
             let needs_overlay_restore = resource.availability_source == AvailabilitySource::Storage
                 && resource.availability != Availability::Available;
             if needs_overlay_restore && !storage_identity_matches(&resource, prepared) {
@@ -839,6 +926,11 @@ impl LocalLibraryScanner {
                 let Some(mut fresh) = fresh.filter(|_| occupied == 0) else {
                     return Ok(false);
                 };
+                if let Some(ep) = prepared.episode.as_ref()
+                    && !super::series::belongs(tx, storage_id, ep, fresh.media_item_id)?
+                {
+                    return Ok(false);
+                }
                 let still_same_identity = fresh.id == old.id
                     && fresh.storage_location_id == Some(storage_id)
                     && fresh.resource_type == old.resource_type
@@ -986,6 +1078,11 @@ impl LocalLibraryScanner {
             // R-MAIN-09B：写事务内先重读校验 token，再四层 save（guard 强制）。
             if let Some(t) = token {
                 verify_token_on_conn(tx, t)?;
+            }
+            if let Some(ep) = prepared.episode.as_ref() {
+                return super::series::save(
+                    tx, storage_id, ep, work, edition, media_item, resource,
+                );
             }
             crate::db::repos::work::save_on_conn(tx, &work)?;
             crate::db::repos::edition::save_on_conn(tx, &edition)?;
@@ -3394,6 +3491,7 @@ mod tests {
             ..old.clone()
         };
         let mut prepared = PreparedEntry {
+            episode: None,
             detected: detect_by_extension("new.mkv").unwrap(),
             fingerprint: fp,
             modified_ms: 2,

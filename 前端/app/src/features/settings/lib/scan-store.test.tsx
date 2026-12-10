@@ -3,7 +3,7 @@ import { act, cleanup, fireEvent, render, renderHook, screen } from "@testing-li
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { LibraryScanEvent, ScanStartResult, StorageLocationDto } from "@/lib/ipc/generated/wire"
 import { LocalStorageLocations } from "../components/LocalStorageLocations"
-import { cancelScan, listStorageLocations, startLibraryScan } from "../ipc/storage-gateway"
+import { cancelScan, listStorageLocations, startLibraryScan, pickLocalDirectory } from "../ipc/storage-gateway"
 import { cancelTrackedScan, removeTrackedScan, startTrackedScan, useTrackedScans } from "./scan-store"
 import { useStorageLocations } from "./useStorageLocations"
 
@@ -12,6 +12,7 @@ vi.mock("../ipc/storage-gateway", async (original) => ({
   listStorageLocations: vi.fn(),
   startLibraryScan: vi.fn(),
   cancelScan: vi.fn(),
+  pickLocalDirectory: vi.fn(),
 }))
 
 const directory: StorageLocationDto = {
@@ -54,6 +55,18 @@ function SettingsDirectoryList() {
 }
 
 describe("扫描路由存活范围与终态", () => {
+  it("从剧集入口选择目录并扫描同一个位置；取消选择不启动新扫描", async () => {
+    vi.mocked(pickLocalDirectory).mockResolvedValueOnce(id)
+    render(<SettingsDirectoryList />)
+    fireEvent.click(await screen.findByRole("button", { name: "导入剧集目录" }))
+    await screen.findByRole("button", { name: "取消扫描" })
+    expect(pickLocalDirectory).toHaveBeenCalledExactlyOnceWith(true)
+    expect(startLibraryScan).toHaveBeenCalledExactlyOnceWith(id, expect.any(Function))
+    vi.mocked(pickLocalDirectory).mockRejectedValueOnce({ code: "OPERATION_CANCELLED", userMessage: "取消", retryable: false })
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "导入剧集目录" })) })
+    expect(startLibraryScan).toHaveBeenCalledTimes(1)
+  })
+
   it("从设置开始，离开期间继续接收进度，回来可取消同一任务，无需再点扫描", async () => {
     const view = render(<SettingsDirectoryList />)
     fireEvent.click(await screen.findByRole("button", { name: "扫描" }))

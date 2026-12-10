@@ -94,11 +94,12 @@ export async function listStorageLocations(): Promise<StorageLocationWire[]> {
 /** 唤起系统目录选择对话框并注册本地媒体库（路径不经 WebView，P0-1）。
  * displayName 传空串：后端以所选目录名兜底；返回新位置的 opaque ID
  * （UUID 字符串），完整行数据由 listStorageLocations 拉取。 */
-export async function pickLocalDirectory(): Promise<string> {
+export async function pickLocalDirectory(series = false): Promise<string> {
   if (!isTauriRuntime()) demoUnsupported("选择本地目录");
   try {
     return await invoke<string>("storage_location_pick_local_directory", {
       displayName: "",
+      ...(series ? { series: true } : {}),
     });
   } catch (error) {
     throw toHavenError(error);

@@ -138,7 +138,17 @@ impl WorkService {
             .await?
             .ok_or_else(work_not_found)?;
         let mut editions = self.ports.list_by_work(work_id).await?;
-        editions.sort_by_key(edition_sort_key);
+        let seasons = if work.work_type == haven_domain::enums::WorkType::Series {
+            self.ports.local_season_numbers(work_id).await?
+        } else {
+            Default::default()
+        };
+        let page_key = |e: &haven_domain::entities::Edition| {
+            let mut key = edition_sort_key(e);
+            key.local_season = seasons.get(&e.id).copied();
+            key
+        };
+        editions.sort_by_key(page_key);
         let total = editions.len() as u64;
         let limit = request.limit.clamp(1, EDITION_MAX_LIMIT) as usize;
         let after = match request.cursor.as_deref() {
@@ -150,7 +160,7 @@ impl WorkService {
         let mut iter = editions.into_iter().peekable();
         if let Some(last) = after.as_ref() {
             while let Some(edition) = iter.peek() {
-                if edition_sort_key(edition) > *last {
+                if page_key(edition) > *last {
                     break;
                 }
                 iter.next();
@@ -160,7 +170,7 @@ impl WorkService {
         let has_more = iter.peek().is_some();
         let next_cursor = if has_more {
             page.last()
-                .map(|edition| encode_edition_cursor(&edition_sort_key(edition)))
+                .map(|edition| encode_edition_cursor(&page_key(edition)))
         } else {
             None
         };
@@ -704,6 +714,8 @@ fn invalid_cursor() -> AppError {
 /// 排序与键集跳过共用同一 key 函数，保证并发插入时不分页错位。
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 struct EditionCursorKey {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local_season: Option<u32>,
     edition_type: haven_domain::enums::MediaType,
     language: Option<String>,
     release_date: Option<String>,
@@ -713,6 +725,7 @@ struct EditionCursorKey {
 
 fn edition_sort_key(edition: &haven_domain::entities::Edition) -> EditionCursorKey {
     EditionCursorKey {
+        local_season: None,
         edition_type: edition.edition_type,
         language: edition.language.clone(),
         release_date: edition.release_date.clone(),

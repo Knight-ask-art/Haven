@@ -270,6 +270,8 @@ mod mapped_drive {
 
 /// 事务内可用的存储位置操作（P0-5：状态 + Resource 原子更新）。
 pub trait StorageTxPorts {
+    fn is_series_location(&self, id: StorageLocationId) -> Result<bool, AppError>;
+    fn mark_series_location(&self, id: StorageLocationId) -> Result<(), AppError>;
     fn load_location(&self, id: StorageLocationId) -> Result<Option<StorageLocation>, AppError>;
     fn load_all(&self) -> Result<Vec<StorageLocation>, AppError>;
     fn save_location(&self, location: &StorageLocation) -> Result<(), AppError>;
@@ -344,6 +346,32 @@ impl StorageLocationService {
         display_name: String,
         path: &Path,
     ) -> Result<StorageLocationId, AppError> {
+        self.add_local_with_series_mode(display_name, path, false)
+            .await
+    }
+
+    /// A mode is chosen only when registering a NEW root. Never reinterpret a library with user state.
+    pub async fn add_local_with_series_mode(
+        &self,
+        display_name: String,
+        path: &Path,
+        series: bool,
+    ) -> Result<StorageLocationId, AppError> {
+        let existing_id = |id: StorageLocationId| -> Result<StorageLocationId, AppError> {
+            self.uow.run(&|tx| {
+                if tx.is_series_location(id)? == series {
+                    Ok(())
+                } else {
+                    Err(AppError::new(
+                        "INVALID_ARGUMENT",
+                        haven_common::ErrorKind::Validation,
+                        "该目录已用另一种模式登记。请保留原有记录，选择一个尚未登记的目录。",
+                        false,
+                    ))
+                }
+            })?;
+            Ok(id)
+        };
         let normalized = validate_local_path(path)?;
         let normalized_str = normalized.to_string_lossy().into_owned();
 
@@ -353,7 +381,7 @@ impl StorageLocationService {
                 continue;
             }
             if local_paths_equivalent(&existing.root_ref, &normalized_str)? {
-                return Ok(existing.id);
+                return existing_id(existing.id);
             }
         }
 
@@ -361,7 +389,15 @@ impl StorageLocationService {
         let location = StorageLocation {
             id: StorageLocationId::new(),
             provider_type: StorageProviderType::Local,
-            display_name: if display_name.trim().is_empty() {
+            display_name: if series {
+                format!(
+                    "剧集 · {}",
+                    normalized
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("本地目录")
+                )
+            } else if display_name.trim().is_empty() {
                 normalized
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
@@ -377,6 +413,9 @@ impl StorageLocationService {
         };
         match self.uow.run(&|tx| {
             tx.save_location(&location)?;
+            if series {
+                tx.mark_series_location(location.id)?;
+            }
             Ok(())
         }) {
             Ok(()) => Ok(location.id),
@@ -389,7 +428,7 @@ impl StorageLocationService {
                     if existing.provider_type == StorageProviderType::Local
                         && local_paths_equivalent(&existing.root_ref, &normalized_str)?
                     {
-                        return Ok(existing.id);
+                        return existing_id(existing.id);
                     }
                 }
                 Err(original)

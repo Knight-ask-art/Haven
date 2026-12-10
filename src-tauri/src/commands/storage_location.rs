@@ -14,7 +14,7 @@ use tauri::{Emitter, Runtime, State};
 use haven_application::wire::{ErrorDto, LibraryChangedDto};
 use haven_domain::ids::StorageLocationId;
 
-use crate::ipc::{invalid_argument, run_blocking, to_error_dto, LIBRARY_CHANGED_TRANSPORT_EVENT};
+use crate::ipc::{LIBRARY_CHANGED_TRANSPORT_EVENT, invalid_argument, run_blocking, to_error_dto};
 
 /// displayName 长度上限（命令层不可信输入校验；审查 P2）。
 const MAX_DISPLAY_NAME_LEN: usize = 100;
@@ -98,6 +98,7 @@ fn parse_location_id(raw: &str) -> Result<StorageLocationId, ErrorDto> {
 async fn run_pick_local_directory(
     state: &AppState,
     display_name: String,
+    series: bool,
 ) -> Result<StorageLocationId, ErrorDto> {
     if display_name.trim().chars().count() > MAX_DISPLAY_NAME_LEN {
         return Err(invalid_argument("显示名称过长（不超过 100 字符）"));
@@ -116,7 +117,15 @@ async fn run_pick_local_directory(
             retryable: false,
         });
     };
-    run_register_local(state, display_name, path).await
+    if series {
+        state
+            .storage_location
+            .add_local_with_series_mode(display_name, &path, true)
+            .await
+            .map_err(|e| to_error_dto(&e))
+    } else {
+        run_register_local(state, display_name, path).await
+    }
 }
 
 /// Native 目录选择 + 重新绑定（用户取消 → OPERATION_CANCELLED）。
@@ -160,9 +169,13 @@ pub async fn storage_location_list(
 pub async fn storage_location_pick_local_directory(
     state: State<'_, AppState>,
     display_name: String,
+    series: Option<bool>,
 ) -> Result<StorageLocationId, ErrorDto> {
     let state = (*state.inner()).clone();
-    run_blocking(move || async move { run_pick_local_directory(&state, display_name).await }).await
+    run_blocking(move || async move {
+        run_pick_local_directory(&state, display_name, series.unwrap_or(false)).await
+    })
+    .await
 }
 
 #[tauri::command]
