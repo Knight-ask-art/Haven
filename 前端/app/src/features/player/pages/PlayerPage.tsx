@@ -86,7 +86,7 @@ export function PlayerPage() {
   const demoMode = runtimeState === "demo"
   const productionMode = runtimeState === "production"
   const { push } = useNotice()
-  const playbackSettings = usePlaybackSettings()
+  const playbackSettings = usePlaybackSettings(mediaItemId)
   const [sourceChoice, setSourceChoice] = useState<{ mediaItemId: string; resourceId?: string } | null>(null)
   const { state, retry, registerReleaseBarrier } = useMediaSession(mediaItemId, "playback", sourceChoice?.mediaItemId === mediaItemId ? sourceChoice?.resourceId : undefined)
   const sessionView = selectPlayerSessionView(state, mediaItemId)
@@ -236,6 +236,7 @@ export function PlayerPage() {
   const activePlaybackSourceRef = useRef<string | null>(sessionContentUri)
   const progressControllerRef = useRef<VideoProgressController | null>(null)
   const restoredProgressRef = useRef<string | null>(null)
+  const automaticResumeDecidedRef = useRef(false)
   const metadataReadyRef = useRef(false)
   const bookmarkOperationRef = useRef(0)
   const markerListRequestRef = useRef(0)
@@ -347,26 +348,35 @@ export function PlayerPage() {
     if (videoRef.current) videoRef.current.playbackRate = playbackSettings.defaultPlaybackRate
   }, [mediaItemId, playbackSettings.defaultPlaybackRate, playbackSettings.status])
 
-  // Settings 与媒体 metadata 是两个独立的异步来源。若视频先触发 metadata，
-  // 不能用 hook 的默认值（autoResume=true）提前恢复，避免用户关闭自动继续后仍跳回旧进度。
+  // Metadata and preferences arrive independently. A late opt-in may seek
+  // only while this source is still at its untouched startup position.
   const sessionForProgress = state.status === "ready" ? state.session : null
   const restoreProgressIfAllowed = useCallback(() => {
     const video = videoRef.current
     if (
       !video ||
       !metadataReadyRef.current ||
-      (!(sessionForProgress && initialPositionForSession(sessionForProgress, initialPosition))
-        && (playbackSettings.status === "loading" || !playbackSettings.autoResume)) ||
+      video.dataset.sessionSource !== activePlaybackSourceRef.current ||
       sessionView.status !== "ready" ||
       sessionForProgress === null ||
       readPlaybackTimeline(video).kind !== "vod"
     ) return
-    const timelineMatches = !switchedPosition || initialPosition !== switchedPosition
+    const explicit = initialPositionForSession(sessionForProgress, initialPosition)
+    const timelineMatches = !switchedPosition || explicit !== switchedPosition
       || comparableVideoDuration(sourceSwitchDuration(location.state) ?? NaN, video.duration)
-    // A matched episode is not a matched cut. Unknown/different duration uses
-    // the target’s own resume settings and never seeks to the prior version.
-    if (!timelineMatches && (playbackSettings.status === "loading" || !playbackSettings.autoResume)) return
-    restoreVideoProgress(video, sessionForProgress, restoredProgressRef, timelineMatches ? initialPosition : undefined)
+    if (explicit && timelineMatches) {
+      // Opening a bookmark or carrying a matched source's position is an
+      // explicit navigation, not permission to resume automatically.
+      automaticResumeDecidedRef.current = true
+      restoreVideoProgress(video, sessionForProgress, restoredProgressRef, explicit)
+      return
+    }
+    // An unmatched cut can only use this source's own persisted progress.
+    if (automaticResumeDecidedRef.current || playbackSettings.status === "loading") return
+    automaticResumeDecidedRef.current = true
+    if (playbackSettings.status === "ready" && playbackSettings.autoResume && video.currentTime === 0) {
+      restoreVideoProgress(video, sessionForProgress, restoredProgressRef)
+    }
   }, [initialPosition, switchedPosition, location.state, playbackSettings.autoResume, playbackSettings.status, readPlaybackTimeline, sessionForProgress, sessionView.status])
 
   useEffect(() => {
@@ -455,6 +465,7 @@ export function PlayerPage() {
     activePlaybackSourceRef.current = sessionContentUri
     metadataReadyRef.current = false
     restoredProgressRef.current = null
+    automaticResumeDecidedRef.current = false
     bookmarkOperationRef.current += 1
     markerListRequestRef.current += 1
     setIsBookmarked(false)
@@ -473,7 +484,7 @@ export function PlayerPage() {
     else if (video) hlsTimelines.current.delete(video)
     video?.pause()
     video?.load()
-  }, [mediaItemId, sessionContentUri, streamKind])
+  }, [activeSessionId, mediaItemId, sessionContentUri, streamKind])
 
   useEffect(() => {
     autoTriedItem.current = null
@@ -809,6 +820,7 @@ export function PlayerPage() {
   const togglePlay = () => {
     if (!videoRef.current || sessionView.status !== "ready") return
     cancelPendingAutoAdvance()
+    automaticResumeDecidedRef.current = true
     if (isPlaying) {
       videoRef.current.pause()
       setIsPlaying(false)
@@ -829,6 +841,7 @@ export function PlayerPage() {
     const nextTime = clampVideoSeek(time, actual.range)
     if (nextTime === null) return
     cancelPendingAutoAdvance()
+    automaticResumeDecidedRef.current = true
     video.currentTime = nextTime
     setCurrentTime(nextTime)
   }
@@ -966,9 +979,8 @@ export function PlayerPage() {
   }
 
   const advanceToNextEpisode = useCallback(() => {
-    // Settings 仍在加载时不能依据安全默认值误切集：先保持结束态，
-    // 避免已持久化的 autoNext=false 被异步读取前短暂绕过。
-    if (playbackSettings.status === "loading" || !playbackSettings.autoNext) return
+    // Only a successful settings read authorizes an automatic episode change.
+    if (playbackSettings.status !== "ready" || !playbackSettings.autoNext) return
     const nextEpisodeId = selectNextEpisodeId(drawerEpisodes, currentEpisodeId)
     if (!nextEpisodeId) return
 
@@ -988,6 +1000,7 @@ export function PlayerPage() {
   }, [currentEpisodeId, demoMode, drawerEpisodes, navigate, playbackSettings.autoNext, playbackSettings.status])
 
   const handleVideoEnded = useCallback(() => {
+    automaticResumeDecidedRef.current = true
     const generation = ++autoAdvanceGenerationRef.current
     const advanceIfCurrent = () => {
       if (autoAdvanceGenerationRef.current !== generation) return
@@ -1136,6 +1149,7 @@ export function PlayerPage() {
           onTimeUpdate={(event) => {
             const video = event.currentTarget
             if (metadataReadyRef.current && video.dataset.sessionSource === activePlaybackSourceRef.current) {
+              if (video.currentTime > 0) automaticResumeDecidedRef.current = true
               setCurrentTime(video.currentTime)
               if (video.duration === Infinity || hlsTimelines.current.has(video)) updateTimeline(video)
               const position = vodPosition(video)

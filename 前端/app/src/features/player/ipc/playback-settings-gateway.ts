@@ -3,6 +3,7 @@
 
 import type { PlaybackRateWire, PlaybackSettingsValue } from "@/lib/ipc/settings-wire"
 import { getHavenClient } from "@/lib/ipc/runtime"
+import { HavenError } from "@/lib/ipc/errors"
 
 export const DEFAULT_PLAYBACK_SETTINGS: PlaybackSettingsValue = {
   section: "playback",
@@ -13,7 +14,10 @@ export const DEFAULT_PLAYBACK_SETTINGS: PlaybackSettingsValue = {
 
 export async function getPlaybackSettings(): Promise<PlaybackSettingsValue> {
   const snapshot = await getHavenClient().settingsGet("playback")
-  return snapshot.value.section === "playback" ? snapshot.value : DEFAULT_PLAYBACK_SETTINGS
+  if (snapshot.value.section !== "playback") {
+    throw new HavenError({ code: "PLAYBACK_SETTINGS_INVALID", userMessage: "无法读取播放偏好", retryable: true })
+  }
+  return snapshot.value
 }
 
 export function playbackRateToNumber(rate: PlaybackRateWire): number {
