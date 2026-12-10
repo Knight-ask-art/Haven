@@ -575,6 +575,12 @@ mod tests {
         let edition_id = EditionId::new();
         let media_item_id = MediaItemId::new();
         let storage_id = haven_domain::ids::StorageLocationId::new();
+        let root = tempfile::Builder::new()
+            .prefix("private-media-")
+            .tempdir()
+            .unwrap();
+        let movie = root.path().join("movie.mkv");
+        std::fs::write(&movie, [0_u8; 42]).unwrap();
         repos
             .work
             .save(&Work {
@@ -641,7 +647,7 @@ mod tests {
                 id: storage_id,
                 provider_type: StorageProviderType::Local,
                 display_name: "电影库".into(),
-                root_ref: "C:\\private\\root".into(),
+                root_ref: root.path().to_str().unwrap().to_owned(),
                 credential_ref: None,
                 status: StorageStatus::Connected,
                 created_at: now,
@@ -658,7 +664,7 @@ mod tests {
                 source_id: None,
                 storage_location_id: Some(storage_id),
                 locator: ResourceLocator::LocalPath {
-                    path: "C:\\private\\root\\movie.mkv".into(),
+                    path: movie.to_str().unwrap().to_owned(),
                 },
                 mime_type: Some("video/x-matroska".into()),
                 size: Some(42),
@@ -674,7 +680,8 @@ mod tests {
             .await
             .unwrap();
 
-        let result = ResourceService::new(repos)
+        let service = ResourceService::new(repos);
+        let result = service
             .list_by_media_item(ResourceListByMediaItemRequest {
                 media_item_id: media_item_id.to_string(),
             })
@@ -693,6 +700,19 @@ mod tests {
         assert!(!json.contains("private"));
         assert!(!json.contains("locator"));
         assert!(!json.contains("movie.mkv"));
+
+        // The persisted row is still Available, but the file has disappeared.
+        // Listing it again must not advertise an open action based on stale state.
+        std::fs::remove_file(movie).unwrap();
+        let missing = service
+            .list_by_media_item(ResourceListByMediaItemRequest {
+                media_item_id: media_item_id.to_string(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(missing.items.len(), 1);
+        assert_eq!(missing.items[0].resource_id, result.items[0].resource_id);
+        assert!(!missing.items[0].can_online_read);
     }
 
     #[tokio::test]
