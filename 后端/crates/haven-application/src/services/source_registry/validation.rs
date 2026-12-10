@@ -157,13 +157,6 @@ impl SourceRegistryService {
             .map(str::to_owned)
             .or_else(|| payload.endpoints.get(source_id).cloned())
             .or_else(|| {
-                if row.is_none() && source_id == "cms10" {
-                    Some(DEFAULT_CMS10_ENDPOINT.into())
-                } else {
-                    None
-                }
-            })
-            .or_else(|| {
                 if row.is_none() {
                     default_opds_endpoints()
                         .into_iter()

@@ -44,7 +44,7 @@ function Cms10EndpointRow({
       await runMutation(async () => {
         setApplyingPreset(true)
         await applyVideoSourcePreset()
-        showNotice("已配置并启用内置影视源组，可前往搜索并选择片源")
+        showNotice("已检查内置影视源；您停用的来源及自填地址保持不变")
       })
     } catch (error) {
       showNotice(toHavenError(error).dto.userMessage)
@@ -100,7 +100,7 @@ function Cms10EndpointRow({
     <div className="flex flex-col gap-3 border-t border-[var(--haven-settings-border-subtle)] px-5 py-[16px]">
       {(
         <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-          <p className="text-xs text-[var(--haven-settings-muted)]">启用主源、爱坤、魔都、豪华、红牛、金鹰和光速；部分来源可能共用播放 CDN。已配置其他主源接口时会保留配置并提示，不会覆盖。</p>
+          <p className="text-xs text-[var(--haven-settings-muted)]">补齐尚未选择的内置影视来源，保留您停用过的来源及自填地址。部分来源可能共用播放线路。</p>
           <button type="button" disabled={busy}
             onClick={() => { void applyPreset() }}
             className="shrink-0 self-start rounded-full bg-[var(--haven-settings-primary)] px-4 py-2 text-xs font-semibold text-[var(--haven-settings-primary-foreground)] disabled:opacity-50">
@@ -367,7 +367,7 @@ export function SourcesSettings({ showNotice }: { showNotice: (message: string) 
   }
 
   const toggleSource = async (source: SourceDescriptorWire) => {
-    if (["cms10", "cms10_ikun", "cms10_modu", "cms10_haohua", "cms10_hongniu", "cms10_jinying", "cms10_guangsu"].includes(source.sourceId)) {
+    if (["cms10", "cms10_360", "cms10_ikun", "cms10_modu", "cms10_haohua", "cms10_hongniu", "cms10_jinying", "cms10_guangsu"].includes(source.sourceId)) {
       try {
         await runCms10Mutation(async () => {
           const result = await setSourceEnabled({ sourceId: source.sourceId, enabled: !source.enabled })
@@ -511,7 +511,7 @@ export function SourcesSettings({ showNotice }: { showNotice: (message: string) 
               <BuiltinSourceRow
                 key={source.sourceId}
                 source={source}
-                toggling={isLoading || loadError !== null || removingId !== null || togglingId === source.sourceId || (["cms10", "cms10_ikun", "cms10_modu", "cms10_haohua", "cms10_hongniu", "cms10_jinying", "cms10_guangsu"].includes(source.sourceId) && cms10Busy)}
+                toggling={isLoading || loadError !== null || removingId !== null || togglingId === source.sourceId || (["cms10", "cms10_360", "cms10_ikun", "cms10_modu", "cms10_haohua", "cms10_hongniu", "cms10_jinying", "cms10_guangsu"].includes(source.sourceId) && cms10Busy)}
                 runCms10Mutation={runCms10Mutation}
                 onToggle={() => toggleSource(source)}
                 onValidate={() => setSelectedValidationSource(source)}

@@ -195,7 +195,7 @@ describe("明确使用内置影视源", () => {
     })
     renderSourcesSettings(true)
     fireEvent.click(await screen.findByRole("button", { name: "使用内置影视源" }))
-    await screen.findByText("已配置并启用内置影视源组，可前往搜索并选择片源")
+    await screen.findByText("已检查内置影视源；您停用的来源及自填地址保持不变")
     await waitFor(() => expect((screen.getByRole("button", { name: "使用内置影视源" }) as HTMLButtonElement).disabled).toBe(false))
     expect(apply).toHaveBeenCalledOnce()
     expect(apply).toHaveBeenCalledWith()

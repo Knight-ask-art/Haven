@@ -3,6 +3,7 @@
 // / cancelled / error。本地结果不受来源失败影响。
 
 import { useEffect, useRef, useState } from "react"
+import { applyVideoSourcePreset } from "@/features/settings/ipc/sources-gateway"
 import { useNavigate } from "react-router"
 import { ChevronDown, ChevronRight, Download, Globe, Loader2, SearchX } from "lucide-react"
 
@@ -75,6 +76,9 @@ export function SourceCandidates({
   const [errorCode, setErrorCode] = useState<string | null>(null)
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
   const [warnings, setWarnings] = useState<SourceWarning[]>([])
+  const [noVideoSource, setNoVideoSource] = useState(false)
+  const [presetStatus, setPresetStatus] = useState<"idle" | "pending" | "applied" | "failed">("idle")
+  const presetPending = useRef(false)
   const [warningsOpen, setWarningsOpen] = useState(false)
   const [importingIndex, setImportingIndex] = useState<number | null>(null)
   const [importError, setImportError] = useState<string | null>(null)
@@ -141,6 +145,7 @@ export function SourceCandidates({
     setErrorCode(null)
     setErrorMessage(null)
     setWarnings([])
+    setNoVideoSource(false)
     setWarningsOpen(false)
     setImportError(null)
     setImportedWork(null)
@@ -172,6 +177,10 @@ export function SourceCandidates({
           setStatus("failed")
           break
         case "warning":
+          if (event.data.code === "NO_VIDEO_PLAYBACK_SOURCE" && !event.data.sourceId) {
+            setNoVideoSource(true)
+            break
+          }
           setWarnings((prev) => accumulateWarning(prev, event))
           break
         default:
@@ -391,7 +400,27 @@ export function SourceCandidates({
           </div>
         </div>
       )}
-      {visibleGroups.length === 0 && status === "done" && (
+      {noVideoSource && status === "done" && !stopped && (
+        <div className="search-results__notice" role="status">
+          <p>没有已启用且已配置的影视播放来源。换关键词不会增加片源。</p>
+          <button type="button" className="search-results__action" disabled={presetStatus === "pending"} onClick={async () => {
+            if (presetPending.current) return
+            const epoch = searchEpochRef.current
+            presetPending.current = true
+            setPresetStatus("pending")
+            try {
+              await applyVideoSourcePreset()
+              setPresetStatus("applied")
+              if (searchEpochRef.current === epoch) retrySourceSearch()
+            } catch { setPresetStatus("failed") }
+            finally { presetPending.current = false }
+          }}>启用未设置的内置影视源</button>
+          <button type="button" className="search-results__action" onClick={() => navigate("/settings/sources")}>管理影视来源</button>
+          {presetStatus === "applied" && <p>已保留您之前的停用选择；可在来源管理中逐个启用。</p>}
+          {presetStatus === "failed" && <p role="alert">未能启用影视源，请重试。已有配置未被替换。</p>}
+        </div>
+      )}
+      {visibleGroups.length === 0 && status === "done" && (!noVideoSource || metadataCount > 0 || otherMatchCount > 0) && (
         <div className="search-results__empty search-results__empty--source" role="status">
           <SearchX size={24} aria-hidden="true" />
           <div>

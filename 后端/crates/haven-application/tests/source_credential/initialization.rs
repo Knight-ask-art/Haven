@@ -10,8 +10,7 @@ use haven_application::wire::SourceRegistrySetRequest;
 use super::fixtures::{Harness, add_source, descriptor_of};
 
 /// 出厂默认启用的正文与影视来源。
-const FACTORY_ENABLED: [&str; 6] = [
-    "cms10",
+const FACTORY_ENABLED: [&str; 5] = [
     "opds_gutenberg",
     "mangadex",
     "arxiv",
@@ -29,6 +28,31 @@ async fn assert_factory_defaults_present(registry: &SourceRegistryService, excep
             "{source_id} 的出厂启用不取决于哪一次写入先到"
         );
     }
+}
+
+#[tokio::test]
+async fn upgrading_an_existing_profile_only_adds_untouched_fixed_presets_on_request() {
+    let harness = Harness::new();
+    harness
+        .overwrite_sources(&serde_json::json!({
+            "enabledSources":["cms10"], "endpoints":{"cms10":"https://example.invalid/my-library"},
+            "sourceRevisions":{"cms10_ikun":"legacy-explicit-toggle"}, "customSources":[]
+        }))
+        .await;
+    let old = harness.restart();
+    assert!(!descriptor_of(&old, "cms10_360").await.enabled);
+    old.apply_video_preset().await.unwrap();
+    let newer = harness.restart();
+    assert!(descriptor_of(&newer, "cms10_360").await.enabled);
+    assert!(!descriptor_of(&newer, "cms10_ikun").await.enabled);
+    assert!(descriptor_of(&newer, "cms10").await.enabled);
+    assert_eq!(
+        newer.endpoint("cms10").await.unwrap().as_deref(),
+        Some("https://example.invalid/my-library")
+    );
+    let before = harness.stored_sources().await;
+    newer.apply_video_preset().await.unwrap();
+    assert_eq!(before, harness.stored_sources().await);
 }
 
 #[tokio::test]
@@ -52,11 +76,12 @@ async fn explicit_video_preset_repairs_an_existing_profile_and_survives_restart(
 
     harness.registry.apply_video_preset().await.unwrap();
     let restarted = harness.restart();
-    let source = descriptor_of(&restarted, "cms10").await;
+    let source = descriptor_of(&restarted, "cms10_360").await;
+    assert!(!descriptor_of(&restarted, "cms10").await.enabled);
     assert!(source.enabled);
     assert!(source.endpoint_configured);
     assert_eq!(
-        restarted.endpoint("cms10").await.unwrap().as_deref(),
+        restarted.endpoint("cms10_360").await.unwrap().as_deref(),
         Some(haven_application::services::source_registry::DEFAULT_CMS10_ENDPOINT)
     );
     let before = harness.stored_sources().await;
@@ -104,8 +129,8 @@ async fn an_explicit_disable_before_the_first_list_survives_a_restart() {
     assert!(gutenberg.endpoint_configured);
     assert_factory_defaults_present(&restarted, &["opds_gutenberg"]).await;
     assert!(
-        descriptor_of(&restarted, "cms10").await.enabled,
-        "影视来源仍应按出厂默认启用"
+        !descriptor_of(&restarted, "cms10_360").await.enabled,
+        "未验收影视源必须显式启用"
     );
 }
 
@@ -157,7 +182,7 @@ async fn the_first_endpoint_write_seeds_the_same_factory_defaults() {
     let restarted = harness.restart();
     let cms10 = descriptor_of(&restarted, "cms10").await;
     assert!(cms10.endpoint_configured);
-    assert!(cms10.enabled, "首次写入应继承影视来源的出厂启用状态");
+    assert!(!cms10.enabled, "保存自填地址不应自动启用来源");
     assert_factory_defaults_present(&restarted, &[]).await;
 }
 

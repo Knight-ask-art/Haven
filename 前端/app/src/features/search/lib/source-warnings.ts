@@ -23,6 +23,7 @@ const SOURCE_DISPLAY_NAMES: Record<string, string> = {
   arxiv: "arXiv",
   crossref: "Crossref",
   openalex: "OpenAlex",
+  cms10_360: "360 影视",
   cms10: "CMS10",
   cms10_ikun: "爱坤影视",
   cms10_modu: "魔都影视",

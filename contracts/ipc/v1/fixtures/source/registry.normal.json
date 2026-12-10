@@ -1,19 +1,20 @@
 {
   "schemaVersion": 2,
   "sources": [
-    {"sourceId":"cms10_haohua","displayName":"豪华影视","kinds":["search","online_read","offline_download"],"categories":["video"],"mode":"single","notes":"HLS 片源，部分作品可能共用 CDN。","enabled":true,"health":"unknown","endpointConfigured":true,"credentialConfigured":false},
-    {"sourceId":"cms10_hongniu","displayName":"红牛影视","kinds":["search","online_read","offline_download"],"categories":["video"],"mode":"single","notes":"HLS 片源，部分作品可能共用 CDN。","enabled":true,"health":"unknown","endpointConfigured":true,"credentialConfigured":false},
-    {"sourceId":"cms10_jinying","displayName":"金鹰影视","kinds":["search","online_read","offline_download"],"categories":["video"],"mode":"single","notes":"HLS 片源，部分作品可能共用 CDN。","enabled":true,"health":"unknown","endpointConfigured":true,"credentialConfigured":false},
-    {"sourceId":"cms10_guangsu","displayName":"光速影视","kinds":["search","online_read","offline_download"],"categories":["video"],"mode":"single","notes":"HLS 片源，部分作品可能共用 CDN。","enabled":true,"health":"unknown","endpointConfigured":true,"credentialConfigured":false},
+    {"sourceId":"cms10_360","displayName":"360 影视","kinds":["search","online_read","offline_download"],"categories":["video"],"mode":"single","notes":"固定出厂来源；播放需按选集验证。","enabled":false,"health":"unknown","endpointConfigured":true,"credentialConfigured":false},
+    {"sourceId":"cms10_haohua","displayName":"豪华影视","kinds":["search","online_read","offline_download"],"categories":["video"],"mode":"single","notes":"HLS 片源，部分作品可能共用 CDN。","enabled":false,"health":"unknown","endpointConfigured":true,"credentialConfigured":false},
+    {"sourceId":"cms10_hongniu","displayName":"红牛影视","kinds":["search","online_read","offline_download"],"categories":["video"],"mode":"single","notes":"HLS 片源，部分作品可能共用 CDN。","enabled":false,"health":"unknown","endpointConfigured":true,"credentialConfigured":false},
+    {"sourceId":"cms10_jinying","displayName":"金鹰影视","kinds":["search","online_read","offline_download"],"categories":["video"],"mode":"single","notes":"HLS 片源，部分作品可能共用 CDN。","enabled":false,"health":"unknown","endpointConfigured":true,"credentialConfigured":false},
+    {"sourceId":"cms10_guangsu","displayName":"光速影视","kinds":["search","online_read","offline_download"],"categories":["video"],"mode":"single","notes":"HLS 片源，部分作品可能共用 CDN。","enabled":false,"health":"unknown","endpointConfigured":true,"credentialConfigured":false},
     {
       "sourceId": "cms10_ikun", "displayName": "爱坤影视", "kinds": ["search", "online_read", "offline_download"],
       "categories": ["video"], "mode": "single", "notes": "内置独立影视片源，支持选集和有限时长 HLS 下载。",
-      "enabled": true, "health": "unknown", "endpointConfigured": true, "credentialConfigured": false
+      "enabled": false, "health": "unknown", "endpointConfigured": true, "credentialConfigured": false
     },
     {
       "sourceId": "cms10_modu", "displayName": "魔都影视", "kinds": ["search", "online_read", "offline_download"],
       "categories": ["video"], "mode": "single", "notes": "内置独立影视片源，支持选集和有限时长 HLS 下载。",
-      "enabled": true, "health": "unknown", "endpointConfigured": true, "credentialConfigured": false
+      "enabled": false, "health": "unknown", "endpointConfigured": true, "credentialConfigured": false
     },
     {
       "sourceId": "cms10_uku", "displayName": "U酷影视（可选）", "kinds": ["search", "online_read", "offline_download"],

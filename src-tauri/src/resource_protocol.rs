@@ -1903,7 +1903,7 @@ async fn serve_stream_with_resolution(
         inner.facts.is_hls,
     )?;
     let bytes = read_stream_body_bounded(response, MAX_STREAM_BYTES).await?;
-    if bytes.is_empty() {
+    if bytes.is_empty() || (inner.facts.is_hls && is_html_stream_placeholder(&bytes)) {
         return Err(resource_unavailable());
     }
     if is_partial {
@@ -1937,6 +1937,32 @@ async fn serve_stream_with_resolution(
         builder = builder.header(*name, value.as_str());
     }
     Ok(builder.body(bytes.to_vec()).expect("静态响应头合法"))
+}
+
+/// Some media endpoints return an HTML error document with video/octet MIME
+/// and HTTP 200. Inspect only a bounded prefix of this already-authorized
+/// selected-episode transfer, before forwarding any bytes to the decoder.
+fn is_html_stream_placeholder(bytes: &[u8]) -> bool {
+    // AES-128 HLS key bytes are opaque, never classify them by their contents.
+    if bytes.len() == 16 {
+        return false;
+    }
+    let prefix = &bytes[..bytes.len().min(256)];
+    let prefix = prefix.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(prefix);
+    let prefix = prefix.trim_ascii_start();
+    [
+        b"<!doctype html".as_slice(),
+        b"<html>",
+        b"<html ",
+        b"<head>",
+        b"<body>",
+    ]
+    .iter()
+    .any(|tag| {
+        prefix
+            .get(..tag.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(tag))
+    })
 }
 
 fn is_hls_manifest_url(raw_url: &str) -> bool {
@@ -2708,6 +2734,21 @@ mod tests {
             return;
         }
         panic!("no media playlist reached");
+    }
+
+    #[test]
+    fn hls_media_200_must_not_forward_an_html_placeholder_to_the_decoder() {
+        assert!(is_html_stream_placeholder(
+            b"  <!DOCTYPE html><html>unavailable</html>"
+        ));
+        assert!(is_html_stream_placeholder(
+            b"\xef\xbb\xbf<HTML lang='en'>try again</html>"
+        ));
+        assert!(!is_html_stream_placeholder(
+            b"WEBVTT\n\n00:00:00.000 --> 00:00:01.000"
+        ));
+        assert!(!is_html_stream_placeholder(b"<html>0123456789"));
+        assert!(!is_html_stream_placeholder(&[0x47; 188]));
     }
 
     #[test]

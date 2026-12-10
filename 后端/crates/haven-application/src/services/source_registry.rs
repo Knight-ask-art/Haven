@@ -519,9 +519,11 @@ pub fn default_opds_endpoints() -> Vec<(&'static str, &'static str)> {
 /// 新安装使用的公开影视采集接口。只在首次初始化时写入，已有端点、启用选择
 /// 和显式清空的配置都由持久化记录决定。
 pub const DEFAULT_CMS10_ENDPOINT: &str = "https://360zy.com/api.php/provide/vod/";
+pub const FIXED_360_ID: &str = "cms10_360";
 pub const IKUN_SOURCE_ID: &str = "cms10_ikun";
 pub const IKUN_ENDPOINT: &str = "https://ikunzyapi.com/api.php/provide/vod/";
-pub const BUILTIN_VIDEO_ENDPOINTS: [(&str, &str); 8] = [
+pub const BUILTIN_VIDEO_ENDPOINTS: [(&str, &str); 9] = [
+    (FIXED_360_ID, DEFAULT_CMS10_ENDPOINT),
     (IKUN_SOURCE_ID, IKUN_ENDPOINT),
     (
         "cms10_modu",
@@ -547,8 +549,11 @@ pub const BUILTIN_VIDEO_ENDPOINTS: [(&str, &str); 8] = [
     ),
 ];
 
-pub const DEFAULT_VIDEO_SOURCE_IDS: [&str; 7] = [
-    "cms10",
+// Only graduate entries with release-matched, native Windows playback evidence.
+// Empty on purpose: search/manifest/segment responses are not decoder evidence.
+pub const VERIFIED_FACTORY_VIDEO_SOURCE_IDS: [&str; 0] = [];
+pub const SUGGESTED_VIDEO_SOURCE_IDS: [&str; 7] = [
+    FIXED_360_ID,
     IKUN_SOURCE_ID,
     "cms10_modu",
     "cms10_haohua",
@@ -573,7 +578,7 @@ fn factory_enabled_sources() -> impl Iterator<Item = &'static str> {
     default_opds_endpoints()
         .into_iter()
         .map(|(source_id, _)| source_id)
-        .chain(DEFAULT_VIDEO_SOURCE_IDS)
+        .chain(VERIFIED_FACTORY_VIDEO_SOURCE_IDS)
         .chain(["arxiv", "europepmc", "wikisource", "guwendao", "archive"])
         .chain(crate::services::source_import::PUBLIC_COMIC_SOURCE_KEYS)
 }
@@ -622,17 +627,8 @@ fn seed_factory_enabled(payload: &mut SourcesPayload) -> bool {
 /// 打开。反过来，已有设置行时永不播种，用户的选择不会被覆盖。
 fn initialize_factory_defaults(payload: &mut SourcesPayload) -> bool {
     let endpoints = seed_factory_endpoints(payload);
-    let video_endpoint = if payload.endpoints.contains_key("cms10") {
-        false
-    } else {
-        payload
-            .endpoints
-            .insert("cms10".to_owned(), DEFAULT_CMS10_ENDPOINT.to_owned());
-        bump_source_revision(payload, "cms10");
-        true
-    };
     let enabled = seed_factory_enabled(payload);
-    endpoints || video_endpoint || enabled
+    endpoints || enabled
 }
 
 impl SourceRegistryService {
@@ -910,6 +906,13 @@ impl SourceRegistryService {
                 current.remove(&source_id)
             };
             if !changed {
+                if !enabling
+                    && SUGGESTED_VIDEO_SOURCE_IDS.contains(&source_id.as_str())
+                    && !payload.source_revisions.contains_key(&source_id)
+                {
+                    bump_source_toggle_revision(payload, &source_id);
+                    return Ok(SourcesMutation::Changed(()));
+                }
                 return Ok(SourcesMutation::Unchanged(()));
             }
             let mut sorted: Vec<String> = current.into_iter().collect();
@@ -929,48 +932,38 @@ impl SourceRegistryService {
     /// 重复选择已启用的同一预设不写库、不刷新 revision。
     pub async fn apply_video_preset(&self) -> Result<SourceRegistrySetResult, AppError> {
         self.mutate_sources(|payload, _persisted| {
-            if payload
-                .endpoints
-                .get("cms10")
-                .is_some_and(|endpoint| endpoint != DEFAULT_CMS10_ENDPOINT)
-            {
-                return Err(AppError::new(
-                    "REVISION_CONFLICT",
-                    ErrorKind::Conflict,
-                    "影视源已配置其他接口，请重新加载后查看现有配置",
-                    false,
-                ));
-            }
-            let endpoint_changed = !payload.endpoints.contains_key("cms10");
-            let enabled_changed = DEFAULT_VIDEO_SOURCE_IDS
-                .iter()
-                .any(|id| !payload.enabled_sources.iter().any(|enabled| enabled == id));
-            if !endpoint_changed && !enabled_changed {
-                return Ok(SourcesMutation::Unchanged(()));
-            }
-            if endpoint_changed {
-                payload
-                    .endpoints
-                    .insert("cms10".into(), DEFAULT_CMS10_ENDPOINT.into());
-                bump_source_revision(payload, "cms10");
-            }
-            if enabled_changed {
-                for source_id in DEFAULT_VIDEO_SOURCE_IDS {
-                    if !payload.enabled_sources.iter().any(|id| id == source_id) {
-                        payload.enabled_sources.push(source_id.into());
-                        if source_id != "cms10" || !endpoint_changed {
-                            bump_source_toggle_revision(payload, source_id);
-                        }
-                    }
+            let mut changed = false;
+            for id in SUGGESTED_VIDEO_SOURCE_IDS {
+                // For these immutable presets a previous revision on a disabled
+                // item means an explicit user choice. Never undo that choice.
+                // An old configurable 360 preset is kept under its original ID:
+                // no duplicate source, content identity migration or URL write.
+                if payload.enabled_sources.iter().any(|s| s == id)
+                    || payload.source_revisions.contains_key(id)
+                    || (id == FIXED_360_ID
+                        && payload
+                            .endpoints
+                            .get("cms10")
+                            .is_some_and(|url| url == DEFAULT_CMS10_ENDPOINT))
+                {
+                    continue;
                 }
-                payload.enabled_sources.sort();
+                payload.enabled_sources.push(id.into());
+                bump_source_toggle_revision(payload, id);
+                changed = true;
             }
-            Ok(SourcesMutation::Changed(()))
+            let fixed_enabled = payload.enabled_sources.iter().any(|s| s == FIXED_360_ID);
+            if changed {
+                payload.enabled_sources.sort();
+                Ok(SourcesMutation::Changed(fixed_enabled))
+            } else {
+                Ok(SourcesMutation::Unchanged(fixed_enabled))
+            }
         })
-        .await?;
-        Ok(SourceRegistrySetResult {
-            source_id: "cms10".into(),
-            enabled: true,
+        .await
+        .map(|enabled| SourceRegistrySetResult {
+            source_id: FIXED_360_ID.into(),
+            enabled,
         })
     }
 
@@ -1957,11 +1950,9 @@ mod tests {
             .unwrap()
             .unwrap();
         let payload = decode_payload(&row.data_json).unwrap();
-        assert_eq!(
-            payload.endpoints.get("cms10").map(String::as_str),
-            Some(DEFAULT_CMS10_ENDPOINT)
-        );
-        assert!(payload.enabled_sources.iter().any(|id| id == "cms10"));
+        assert!(!payload.endpoints.contains_key("cms10"));
+        assert!(!payload.enabled_sources.iter().any(|id| id == "cms10"));
+        assert!(payload.enabled_sources.iter().any(|id| id == FIXED_360_ID));
         let source_revision = payload.source_revisions.get("cms10").cloned();
         service.apply_video_preset().await.unwrap();
         let repeated =
@@ -1996,20 +1987,50 @@ mod tests {
             })
             .await
             .unwrap();
-        let before =
-            SettingsRepository::get(service.settings.as_settings(), SOURCES_SETTINGS_SECTION)
-                .await
+        service.apply_video_preset().await.unwrap();
+        assert_eq!(
+            service.endpoint("cms10").await.unwrap().as_deref(),
+            Some("https://video.example.invalid/api.php/provide/vod/")
+        );
+        assert!(!service.is_enabled("cms10").await.unwrap());
+        assert!(service.is_enabled(FIXED_360_ID).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn applying_presets_never_revives_a_disabled_fixed_source_or_overwrites_custom_endpoint()
+    {
+        let svc = service_from_memory();
+        svc.set_endpoint("cms10", "https://example.invalid/custom/")
+            .await
+            .unwrap();
+        svc.set(SourceRegistrySetRequest {
+            source_id: "cms10_modu".into(),
+            enabled: false,
+        })
+        .await
+        .unwrap();
+        svc.apply_video_preset().await.unwrap();
+        let registry = svc.list().await.unwrap();
+        assert!(
+            !registry
+                .sources
+                .iter()
+                .find(|s| s.source_id == "cms10_modu")
                 .unwrap()
-                .unwrap();
-        let error = service.apply_video_preset().await.unwrap_err();
-        assert_eq!(error.code().as_str(), "REVISION_CONFLICT");
-        let after =
-            SettingsRepository::get(service.settings.as_settings(), SOURCES_SETTINGS_SECTION)
-                .await
+                .enabled
+        );
+        assert!(
+            registry
+                .sources
+                .iter()
+                .find(|s| s.source_id == FIXED_360_ID)
                 .unwrap()
-                .unwrap();
-        assert_eq!(before.revision, after.revision);
-        assert_eq!(before.data_json, after.data_json);
+                .enabled
+        );
+        assert_eq!(
+            svc.endpoint("cms10").await.unwrap().as_deref(),
+            Some("https://example.invalid/custom/")
+        );
     }
 
     #[test]
@@ -2142,19 +2163,25 @@ mod tests {
         let registry = service.list().await.unwrap();
         assert_eq!(registry.schema_version, 2);
         assert!(registry.sources.len() >= 8, "内置目录必须完整");
-        // 首次安装直接具备影视搜索和播放地址，健康状态仍须来自真实运行观测。
+        // 首次安装预置地址但不默认启用尚未验收的片源。
         let cms10 = registry
+            .sources
+            .iter()
+            .find(|s| s.source_id == FIXED_360_ID)
+            .unwrap();
+        assert!(!cms10.enabled, "未实播验收的固定来源不能出厂启用");
+        assert!(cms10.endpoint_configured, "cms10 出厂应配置可用端点");
+        assert_eq!(
+            service.endpoint(FIXED_360_ID).await.unwrap().as_deref(),
+            Some(DEFAULT_CMS10_ENDPOINT)
+        );
+        assert_eq!(cms10.health, SourceHealthDto::Unknown);
+        let custom = registry
             .sources
             .iter()
             .find(|s| s.source_id == "cms10")
             .unwrap();
-        assert!(cms10.enabled, "cms10 出厂应启用");
-        assert!(cms10.endpoint_configured, "cms10 出厂应配置可用端点");
-        assert_eq!(
-            service.endpoint("cms10").await.unwrap().as_deref(),
-            Some(DEFAULT_CMS10_ENDPOINT)
-        );
-        assert_eq!(cms10.health, SourceHealthDto::Unknown);
+        assert!(!custom.enabled && !custom.endpoint_configured);
         let gutenberg = registry
             .sources
             .iter()
@@ -2296,7 +2323,7 @@ mod tests {
             .iter()
             .find(|source| source.source_id == "cms10")
             .unwrap();
-        assert!(cms10.enabled, "首次写入应继承出厂影视来源的启用状态");
+        assert!(!cms10.enabled, "写入个人端点不等于启用");
         assert!(cms10.endpoint_configured);
     }
 
@@ -2353,7 +2380,7 @@ mod tests {
             .find(|s| s.source_id == "cms10")
             .unwrap();
         assert!(cms10.enabled);
-        assert!(cms10.endpoint_configured, "首次初始化应持久化影视出厂端点");
+        assert!(!cms10.endpoint_configured, "个人 CMS10 地址不能隐式填充");
 
         // 幂等：重复设置同值不报错且结果同值。
         let repeat = second
