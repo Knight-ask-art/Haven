@@ -1,10 +1,20 @@
 import { useState } from "react"
-import type { useStorageLocations } from "../lib/useStorageLocations"
+import type { StorageScanState, useStorageLocations } from "../lib/useStorageLocations"
 import { ManagementSection } from "./StorageSettingsLayout"
 
 const STATUS_LABELS: Record<string, string> = {
   connected: "可用", read_only: "只读", disconnected: "已断开", missing: "需要重新绑定",
   unavailable: "不可用", auth_expired: "需要重新授权", error: "错误", disabled: "已停用",
+}
+
+function describeScanCounts(scan: StorageScanState): string {
+  if (scan.phaseCode === "failed" && !scan.countsFinal) return "正在等候最终统计"
+  if (scan.incompleteFailureCounts) {
+    const { newItem, updated } = scan.incompleteFailureCounts
+    const writes = [newItem > 0 ? `新增 ${newItem}` : "", updated > 0 ? `更新 ${updated}` : ""].filter(Boolean)
+    return writes.length ? `未取得最终统计 · 中断前已报告${writes.join("、")}` : "未取得最终统计"
+  }
+  return `已见 ${scan.filesSeen} · 新增 ${scan.newItem}${scan.updated > 0 ? ` · 更新 ${scan.updated}` : ""}${scan.skipped > 0 ? ` · 跳过 ${scan.skipped}` : ""}`
 }
 
 /** 本地目录的大列表；只保留已有扫描、重绑、移除能力。 */
@@ -21,7 +31,7 @@ export function LocalStorageLocations({ storage }: { storage: ReturnType<typeof 
         const scan = storage.scans[location.locationId]
         const running = scan && !scan.terminal
         const errorSummary = scan && scan.errors > 0 ? `${scan.errors} 个条目未能索引` : ""
-        return <tr key={location.locationId}><td><strong>{location.displayName}</strong>{scan && <span className="storage-detail" role="status">{scan.phase} · 已见 {scan.filesSeen} · 新增 {scan.newItem}{scan.updated > 0 ? ` · 更新 ${scan.updated}` : ""}{scan.skipped > 0 ? ` · 跳过 ${scan.skipped}` : ""}{errorSummary ? ` · ${errorSummary}` : ""}{scan.message && scan.message !== errorSummary ? ` · ${scan.message}` : ""}{scan.warning && scan.warning !== scan.message ? ` · 最近警告：${scan.warning}` : ""}</span>}</td>
+        return <tr key={location.locationId}><td><strong>{location.displayName}</strong>{scan && <span className="storage-detail" role="status">{scan.phase} · {describeScanCounts(scan)}{errorSummary ? ` · ${errorSummary}` : ""}{scan.message && scan.message !== errorSummary ? ` · ${scan.message}` : ""}{scan.warning && scan.warning !== scan.message ? ` · 最近警告：${scan.warning}` : ""}</span>}</td>
           <td>本地目录</td><td>{STATUS_LABELS[location.status] ?? location.status}</td><td><div className="storage-actions">
             {running ? <button type="button" className="storage-action" disabled={storage.busy || !scan.taskId || scan.cancelling} onClick={() => void storage.cancelDirectoryScan(location, scan)}>{scan.cancelling ? "正在取消…" : "取消扫描"}</button>
               : <button type="button" className="storage-action" disabled={storage.busy || location.status !== "connected"} onClick={() => void storage.scanDirectory(location)}>扫描</button>}

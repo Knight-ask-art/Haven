@@ -19,6 +19,7 @@ type Message = { index: number; message: LibraryScanEvent }
 const callbacks = new Map<number, (message: Message) => void>()
 const channels: Array<{ id: number; index: number; taskId: string }> = []
 let alreadyTerminal: boolean
+let acknowledgementPhase: "completed" | "failed"
 let requestedTasks: string[]
 const invoke = vi.fn(async (command: string, payload?: { request?: { storageLocationId: string }; taskId?: string; onEvent?: { id: number } }) => {
   if (command === "storage_location_list") return [location]
@@ -31,7 +32,7 @@ const invoke = vi.fn(async (command: string, payload?: { request?: { storageLoca
     return { schemaVersion: 1, taskId, operationId: taskId, alreadyRunning: false }
   }
   if (command === "scan_cancel" && payload?.taskId && payload.taskId === channels.at(-1)?.taskId) {
-    return { taskId: payload.taskId, alreadyTerminal, phase: alreadyTerminal ? "completed" : "cancelled" }
+    return { taskId: payload.taskId, alreadyTerminal, phase: alreadyTerminal ? acknowledgementPhase : "cancelled" }
   }
   return unexpected(command)
 })
@@ -72,6 +73,7 @@ beforeEach(() => {
   channels.length = 0
   callbacks.clear()
   alreadyTerminal = false
+  acknowledgementPhase = "completed"
   vi.clearAllMocks()
   vi.stubGlobal("fetch", forbiddenFetch)
   vi.stubGlobal("__TAURI_INTERNALS__", {
@@ -159,13 +161,74 @@ it("keeps count-bearing notifications and all Channel terminal counts authoritat
   expect(screen.getByText("future-stage · 已见 0 · 新增 0")).toBeTruthy()
   send("item_indexed", 5, { filesSeen: 4, recognized: 2, new: 1 })
   send("failed", 6, { message: "合成扫描失败" })
-  expect(screen.getByText(/扫描失败 · 已见 0 · 新增 0 · 合成扫描失败/)).toBeTruthy()
+  expect(screen.getByText(/扫描失败 · 未取得最终统计 · 中断前已报告新增 1 · 合成扫描失败/)).toBeTruthy()
   expect(counts()).toEqual({ filesSeen: 0, recognized: 0, new: 0, updated: 0, skipped: 0, errors: 0, final: true })
   send("warning", 7, { filesSeen: 999 })
-  expect(screen.getByText(/扫描失败 · 已见 0/)).toBeTruthy()
+  expect(screen.getByText(/扫描失败 · 未取得最终统计/)).toBeTruthy()
 
   await start()
   send("completed", 1)
   expect(screen.getByText("扫描完成 · 已见 0 · 新增 0")).toBeTruthy()
   expect(counts().final).toBe(true)
+})
+
+
+it("reports previously published writes without presenting the all-zero failure packet as final statistics", async () => {
+  render(<SettingsStorageList />)
+  await start()
+  send("item_indexed", 3, { filesSeen: 7, recognized: 4, new: 1 })
+  send("warning", 5, { filesSeen: 8, recognized: 4, new: 1, updated: 2, errors: 1, message: "合成文件警告" })
+  send("indexing", 6)
+  expect(screen.getByText(/写入索引 · 已见 8 · 新增 1 · 更新 2/)).toBeTruthy()
+  send("failed", 8, { message: "DATABASE_ERROR" })
+  const line = screen.getByText(/扫描失败 · 未取得最终统计 · 中断前已报告新增 1、更新 2/).textContent
+  expect(line).toContain("DATABASE_ERROR")
+  expect(line).toContain("最近警告：合成文件警告")
+  expect(line).not.toMatch(/已见 0|新增 0|扫描完成/)
+  expect(counts()).toMatchObject({ filesSeen: 0, new: 0, final: true })
+  expect(screen.getByRole("button", { name: "扫描" })).toBeTruthy()
+  expect(invoke.mock.calls.filter(([command]) => command === "library_scan_start")).toHaveLength(1)
+})
+
+it("does not claim any writes for a failed scan when only detection or a phase was reported", async () => {
+  render(<SettingsStorageList />)
+  await start()
+  send("item_indexed", 2, { filesSeen: 3, recognized: 2 })
+  send("indexing", 3, { filesSeen: 3, new: 50 }) // A phase marker is not proof of a completed write.
+  send("failed", 4, { message: "SCAN_ROOT_MISSING" })
+  const line = screen.getByText(/扫描失败 · 未取得最终统计 · SCAN_ROOT_MISSING/).textContent
+  expect(line).not.toMatch(/中断前|新增|更新/)
+  expect(screen.getByRole("button", { name: "扫描" })).toBeTruthy()
+})
+
+it("still waits for a real failed terminal packet after cancel, and does not carry its statistics into the next scan", async () => {
+  render(<SettingsStorageList />)
+  await start()
+  const first = channels[0]
+  send("item_indexed", 2, { filesSeen: 5, recognized: 3, updated: 2 })
+  alreadyTerminal = true
+  acknowledgementPhase = "failed"
+  fireEvent.click(screen.getByRole("button", { name: "取消扫描" }))
+  const awaiting = await screen.findByText("扫描失败 · 正在等候最终统计")
+  expect(awaiting.textContent).not.toMatch(/中断前|新增|更新/)
+  expect(counts().final).toBe(false)
+
+  send("failed", 3, { message: "DATABASE_ERROR" })
+  expect(screen.getByText(/扫描失败 · 未取得最终统计 · 中断前已报告更新 2/)).toBeTruthy()
+  expect(counts().final).toBe(true)
+
+  await start()
+  send("failed", 12, { message: "不应重复的旧诊断" }, first)
+  send("cancelled", 2)
+  expect(screen.getByText("已取消 · 已见 0 · 新增 0")).toBeTruthy()
+  expect(screen.queryByText(/中断前|不应重复的旧诊断|未取得最终统计/)).toBeNull()
+})
+
+it("honors non-empty terminal statistics without mixing old reported writes into them", async () => {
+  render(<SettingsStorageList />)
+  await start()
+  send("item_indexed", 2, { filesSeen: 6, recognized: 4, new: 3, updated: 1 })
+  send("failed", 4, { filesSeen: 7, recognized: 4, new: 1, errors: 2, message: "DATABASE_ERROR" })
+  const line = screen.getByText(/扫描失败 · 已见 7 · 新增 1 · 2 个条目未能索引/).textContent
+  expect(line).not.toMatch(/未取得最终统计|中断前|更新/)
 })

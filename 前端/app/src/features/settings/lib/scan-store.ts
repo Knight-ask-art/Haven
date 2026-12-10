@@ -15,6 +15,8 @@ export interface StorageScanState {
   errors: number
   /** 取消响应可能先于终态 Channel 事件：计数仅在收到后者时才是最终值。 */
   countsFinal: boolean
+  /** A failed all-zero report has no final statistics. These are only previously reported writes. */
+  incompleteFailureCounts?: { newItem: number; updated: number }
   message: string | null
   warning: string | null
   terminal: boolean
@@ -71,6 +73,7 @@ export function startTrackedScan(locationId: string): Promise<void> {
 
   const request = Promise.resolve().then(async () => {
     let latestSequence = -1
+    let lastReportedWrites = { newItem: 0, updated: 0 }
     try {
       if (routes.get(locationId) !== route) return
       const result = await startLibraryScan(locationId, (event) => {
@@ -85,15 +88,20 @@ export function startTrackedScan(locationId: string): Promise<void> {
         const reported = { filesSeen, recognized, newItem, updated, skipped, errors }
         // Preserve only a known phase marker's placeholder counts, not genuine
         // zeroes in a progress/warning/terminal snapshot or in a different task.
-        const keepCounts = PHASE_MARKERS.has(event.kind) && Object.values(reported).every((value) => value === 0)
+        const emptyReport = Object.values(reported).every((value) => value === 0)
+        const keepCounts = PHASE_MARKERS.has(event.kind) && emptyReport
         const stats = keepCounts ? current : reported
+        if (event.kind === "item_indexed" || event.kind === "warning") lastReportedWrites = { newItem, updated }
+        // A scanner Err or panic currently sends ScanReport::default(). Keep its
+        // failure state, not an assertion that nothing was written.
+        const incompleteFailureCounts = event.kind === "failed" && emptyReport ? lastReportedWrites : undefined
         if (terminal) routes.delete(locationId)
         publish(locationId, {
           taskId: event.data.taskId, phaseCode: event.kind,
           phase: cancelling ? "正在取消" : (SCAN_PHASE_LABELS[event.kind] ?? event.kind),
           filesSeen: stats.filesSeen, recognized: stats.recognized, newItem: stats.newItem,
           updated: stats.updated, skipped: stats.skipped, errors: stats.errors,
-          countsFinal: terminal, terminal, cancelling,
+          countsFinal: terminal, incompleteFailureCounts, terminal, cancelling,
           message: terminal ? event.data.message : null,
           warning: event.kind === "warning" ? (boundedWarning(event.data.message) ?? current.warning) : current.warning,
           startError: null,
