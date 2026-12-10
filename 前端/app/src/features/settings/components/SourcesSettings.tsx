@@ -342,7 +342,9 @@ export function SourcesSettings({ showNotice }: { showNotice: (message: string) 
       if (!addMenuRef.current?.contains(event.target as Node)) setAddMenuOpen(false)
     }
     const closeOnEscape = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setAddMenuOpen(false)
+      if (!canDismissSourceMenu(event)) return
+      restoreOwnedMenuFocus(addMenuRef.current)
+      setAddMenuOpen(false)
     }
     document.addEventListener("pointerdown", close)
     document.addEventListener("keydown", closeOnEscape)
@@ -724,6 +726,17 @@ function BuiltinSourceRow({
   )
 }
 
+function canDismissSourceMenu(event: KeyboardEvent) {
+  // Let editors and the IME consume Escape before an open background menu.
+  return event.key === "Escape" && !event.defaultPrevented && !event.isComposing && event.keyCode !== 229
+}
+
+function restoreOwnedMenuFocus(wrapper: HTMLDivElement | null) {
+  if (wrapper?.contains(document.activeElement)) {
+    wrapper.querySelector<HTMLButtonElement>("button")?.focus()
+  }
+}
+
 function SourceActionMenu({
   source,
   detailsOpen,
@@ -762,10 +775,9 @@ function SourceActionMenu({
       if (!menuRef.current?.contains(event.target as Node)) setOpen(false)
     }
     const escape = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        setOpen(false)
-        menuRef.current?.querySelector<HTMLButtonElement>("button")?.focus()
-      }
+      if (!canDismissSourceMenu(event)) return
+      restoreOwnedMenuFocus(menuRef.current)
+      setOpen(false)
     }
     document.addEventListener("pointerdown", close)
     document.addEventListener("keydown", escape)
