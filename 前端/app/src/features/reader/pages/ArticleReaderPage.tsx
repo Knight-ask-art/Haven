@@ -57,6 +57,7 @@ import { READING_FONT_CLASSES, READING_THEME_PRESENTATION, resolveReadingCustomA
 import { articleMarkerLocator, createMarker, deleteMarker, listMarkers } from "@/features/markers/ipc/marker-gateway"
 import type { MarkerDto, TextAnchorDto } from "@/lib/ipc/generated/wire"
 import {
+  ARTICLE_TEXT_ANCHOR_MAX_EXACT,
   buildArticleTextAnchor,
   buildArticleTextAnchorAtOffset,
   findParagraphText,
@@ -280,8 +281,10 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
   const [progress, setProgress] = useState(0)
   const [chromeDimmed, setChromeDimmed] = useState(false)
   const [selectedText, setSelectedText] = useState("")
-  const [selectedBlockId, setSelectedBlockId] = useState<string | null>(null)
-  const [selectedTextAnchor, setSelectedTextAnchor] = useState<TextAnchorDto | null>(null)
+  type HighlightSelection = { blockId: string; text: string; anchor: TextAnchorDto }
+  const [highlightSelection, setHighlightSelection] = useState<HighlightSelection | null>(null)
+  const highlightSelectionRef = useRef<HighlightSelection | null>(null)
+  const selectionToolbarRef = useRef<HTMLDivElement>(null)
   const [selectionPosition, setSelectionPosition] = useState<{ x: number; y: number } | null>(null)
   const [selectionError, setSelectionError] = useState<string | null>(null)
   const [markerError, setMarkerError] = useState<string | null>(null)
@@ -419,9 +422,11 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
     setMarkersLoaded(false)
     setHighlights(loadDemoArticleReaderValue(clientMode, () => readHighlights(storageId), []))
     setNotes(loadDemoArticleReaderValue(clientMode, () => readNotes(storageId), []))
+    highlightSelectionRef.current = null
+    setHighlightSelection(null)
     setSelectedText("")
-    setSelectedBlockId(null)
     setSelectionPosition(null)
+    setSelectionError(null)
     setHighlightListOpen(false)
     setConfirmHighlightId(null)
     setShowTranslations(false)
@@ -829,14 +834,40 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
     setOutlineOpen(false)
   }
 
+  const hideSelectionToolbar = (keepNativeSelection = false) => {
+    const article = articleRef.current
+    if (article && selectionToolbarRef.current?.contains(document.activeElement)) {
+      const selection = keepNativeSelection ? window.getSelection() : null
+      const anchor = selection?.anchorNode
+      const end = selection?.focusNode
+      const anchorOffset = selection?.anchorOffset ?? 0
+      const endOffset = selection?.focusOffset ?? 0
+      const restoreRange = selection && !selection.isCollapsed && anchor && end
+        && article.contains(anchor) && article.contains(end)
+      article.focus({ preventScroll: true })
+      // Focusing an element may collapse a native selection. Restore only
+      // the original live range, including its direction, if focus changed it.
+      if (restoreRange && selection.isCollapsed && articleRef.current === article && article.isConnected
+        && article.contains(anchor) && article.contains(end)) {
+        selection.setBaseAndExtent(anchor, anchorOffset, end, endOffset)
+      }
+    }
+    setSelectedText("")
+    setSelectionPosition(null)
+  }
+
   const handleSelection = () => {
+    // Revoke the previous anchor synchronously, before React hides its button.
+    highlightSelectionRef.current = null
+    setHighlightSelection(null)
+    if (markerRetryKind === "highlight") {
+      setMarkerError(null)
+      setMarkerRetryKind(null)
+    }
     const selection = window.getSelection()
     const text = selection?.toString().trim() || ""
     if (!text || !selection?.rangeCount) {
-      setSelectedText("")
-      setSelectedBlockId(null)
-      setSelectedTextAnchor(null)
-      setSelectionPosition(null)
+      hideSelectionToolbar()
       setSelectionError(null)
       return
     }
@@ -847,10 +878,13 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
     if (!startBlock || startBlock !== endBlock || !blockId) {
       const rect = range.getBoundingClientRect()
       setSelectedText(text)
-      setSelectedBlockId(null)
-      setSelectedTextAnchor(null)
       setSelectionPosition({ x: Math.min(window.innerWidth - 120, Math.max(120, rect.left + rect.width / 2)), y: Math.max(84, rect.top - 12) })
       setSelectionError("当前选择跨越多个段落，请分段选择后再划线。原选择已保留")
+      return
+    }
+    if (text.length > ARTICLE_TEXT_ANCHOR_MAX_EXACT) {
+      hideSelectionToolbar(true)
+      setSelectionError(`选区超过划线上限（${ARTICLE_TEXT_ANCHOR_MAX_EXACT} 个字符，部分表情计为多个字符）。请缩短选区再试。`)
       return
     }
     const blockText = startBlock.textContent ?? ""
@@ -865,14 +899,16 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
       beforeSelection.toString().length + leadingWhitespace,
     )
     if (!textAnchor) {
+      hideSelectionToolbar(true)
       setSelectionError("无法定位当前选择，请重新选择正文中的一段文字")
       return
     }
     const rect = range.getBoundingClientRect()
+    const snapshot = { blockId, text, anchor: textAnchor }
+    highlightSelectionRef.current = snapshot
+    setHighlightSelection(snapshot)
     setSelectedText(text)
     setSelectionError(null)
-    setSelectedBlockId(blockId)
-    setSelectedTextAnchor(textAnchor)
     setSelectionPosition({
       x: Math.min(window.innerWidth - 120, Math.max(120, rect.left + rect.width / 2)),
       y: Math.max(84, rect.top - 12),
@@ -880,11 +916,10 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
   }
 
   const addHighlight = () => {
-    if (isHighlightPending || !selectedText || !selectedBlockId || (tauriRuntime && !markersLoaded)) return
-    const blockId = selectedBlockId
-    const text = selectedText
+    const snapshot = highlightSelection
+    if (isHighlightPending || !snapshot || snapshot !== highlightSelectionRef.current || (tauriRuntime && !markersLoaded)) return
+    const { blockId, text, anchor: textAnchor } = snapshot
     if (tauriRuntime && mediaItemId) {
-      const textAnchor = selectedTextAnchor
       const locator = articleMarkerLocator(blockId, Math.max(0, Math.min(1, progress / 100)), textAnchor)
       const already = sessionMarkers.some(
         (marker) =>
@@ -921,14 +956,21 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
         .then((marker) => {
           if (!requestIsCurrent()) return
           setSessionMarkers((current) => [...current.filter((item) => item.markerId !== marker.markerId), marker])
-          setMarkerError(null)
-          setMarkerRetryKind(null)
-          dismissSelection()
+          if (highlightSelectionRef.current === snapshot) {
+            setMarkerError(null)
+            setMarkerRetryKind(null)
+            dismissSelection()
+          }
         })
         .catch(() => {
           if (!requestIsCurrent()) return
-          setMarkerRetryKind("highlight")
-          setMarkerError("划线保存失败，请重试；当前选择仍保留")
+          if (highlightSelectionRef.current === snapshot) {
+            setMarkerRetryKind("highlight")
+            setMarkerError("划线保存失败，请重试；当前选择仍保留")
+          } else {
+            setMarkerRetryKind(null)
+            setMarkerError("上一处划线未保存；如需再试，请重新选择那段文字。")
+          }
         })
         .finally(() => {
           if (requestIsCurrent()) setIsHighlightPending(false)
@@ -938,9 +980,9 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
     const markerId = crypto.randomUUID()
     setHighlights((current) => current.some((highlight) => (
       highlight.blockId === blockId
-      && highlight.textAnchor?.prefix === selectedTextAnchor?.prefix
-      && highlight.textAnchor?.suffix === selectedTextAnchor?.suffix
-    )) ? current : [...current, { blockId, text, markerId, textAnchor: selectedTextAnchor }])
+      && highlight.textAnchor?.prefix === textAnchor.prefix
+      && highlight.textAnchor?.suffix === textAnchor.suffix
+    )) ? current : [...current, { blockId, text, markerId, textAnchor }])
     setNotes((current) => [
       { id: Date.now().toString(), blockId, text, time: "刚刚" },
       ...current,
@@ -993,10 +1035,9 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
   }
 
   const dismissSelection = () => {
-    setSelectedText("")
-    setSelectedBlockId(null)
-    setSelectedTextAnchor(null)
-    setSelectionPosition(null)
+    highlightSelectionRef.current = null
+    setHighlightSelection(null)
+    hideSelectionToolbar()
     setSelectionError(null)
     window.getSelection()?.removeAllRanges()
   }
@@ -1230,7 +1271,7 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
           pdfProgressControllerRef.current?.locatorChange(locator)
         }} onLocatorInvalidated={() => pdfProgressControllerRef.current?.invalidateRetryView()} />}
         {contentReady && articleDocument && (
-          <article ref={articleRef} onMouseUp={handleSelection} onTouchEnd={handleSelection} className={cn("mx-auto w-full select-text", bodyFont)} style={bodyStyle}>
+          <article ref={articleRef} tabIndex={-1} onMouseUp={handleSelection} onTouchEnd={handleSelection} className={cn("mx-auto w-full select-text", bodyFont)} style={bodyStyle}>
             <header className="border-b border-current/15 pb-[48px]">
               <p className="text-xs font-semibold uppercase tracking-[0.22em] text-primary">
                 {tauriRuntime ? "LOCAL ARTICLE" : "《Torto 架构专栏》 · 2026.08"}
@@ -1403,16 +1444,20 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
       )}
 
       {selectionPosition && (
-        <div style={{ left: selectionPosition.x, top: selectionPosition.y }} className="fixed z-[70] flex -translate-x-1/2 -translate-y-full items-center gap-1 rounded-full border border-white/15 bg-[#1c1c1e]/95 px-[8px] py-1.5 text-xs font-semibold text-white shadow-2xl backdrop-blur-xl">
-          <button type="button" onClick={addHighlight} disabled={isHighlightPending || !selectedBlockId || (tauriRuntime && !markersLoaded)} className="flex items-center gap-1 rounded-full px-[10px] py-1.5 hover:bg-white/15 disabled:cursor-not-allowed disabled:opacity-45"><Highlighter className="h-3.5 w-3.5 text-amber-300" />{isHighlightPending ? "保存中" : tauriRuntime && !markersLoaded ? "加载划线中" : "划线"}</button>
+        <div ref={selectionToolbarRef} style={{ left: selectionPosition.x, top: selectionPosition.y }} className="fixed z-[70] flex -translate-x-1/2 -translate-y-full items-center gap-1 rounded-full border border-white/15 bg-[#1c1c1e]/95 px-[8px] py-1.5 text-xs font-semibold text-white shadow-2xl backdrop-blur-xl">
+          <button type="button" onClick={addHighlight} disabled={isHighlightPending || !highlightSelection || (tauriRuntime && !markersLoaded)} className="flex items-center gap-1 rounded-full px-[10px] py-1.5 hover:bg-white/15 disabled:cursor-not-allowed disabled:opacity-45"><Highlighter className="h-3.5 w-3.5 text-amber-300" />{isHighlightPending ? "保存中" : tauriRuntime && !markersLoaded ? "加载划线中" : "划线"}</button>
           {demoRuntime && <button type="button" onClick={askAboutSelection} className="flex items-center gap-1 rounded-full px-[10px] py-1.5 text-amber-200 hover:bg-white/15"><Sparkles className="h-3.5 w-3.5" />问 AI</button>}
         </div>
       )}
 
       {(selectionError || markerError || anchorError) && (
         <div className="fixed inset-x-4 bottom-7 z-[65] mx-auto flex max-w-xl items-center justify-between gap-3 rounded-xl border border-amber-500/30 bg-[#1c1c1e]/95 px-4 py-3 text-xs text-white shadow-2xl backdrop-blur-xl" role="status">
-          <span>{selectionError || markerError || anchorError}</span>
-          {markerError?.includes("重试") && (
+          <div className="space-y-1">
+            {selectionError && <p>{selectionError}</p>}
+            {markerError && <p>{markerError}</p>}
+            {anchorError && <p>{anchorError}</p>}
+          </div>
+          {markerError?.includes("重试") && (markerRetryKind !== "highlight" || highlightSelection) && (
             <button type="button" onClick={() => {
               if (markerRetryKind === "highlight") addHighlight()
               else if (markerRetryKind === "migration") {
