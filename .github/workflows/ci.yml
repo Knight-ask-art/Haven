@@ -262,6 +262,9 @@ jobs:
             foreach ($case in $result.cases) { $lines += "- $($case.id): $($case.result) $($case.error)" }
             if ($result.fatal) { $lines += $result.fatal }
             if ($result.visibleApplicationWindows) { $lines += ($result.visibleApplicationWindows | ConvertTo-Json -Depth 3) }
+            if ($result.fallbackTransport) { $lines += $result.fallbackTransport }
+            if ($result.uiaWindowSizes) { $lines += ($result.uiaWindowSizes | ConvertTo-Json -Depth 4) }
+            if ($result.fallbackError) { $lines += $result.fallbackError }
             if ($result.nativeProcesses) { $lines += $result.nativeProcesses }
             if ($result.applicationLogTail) { $lines += $result.applicationLogTail }
             if ($result.driverLogTail) { $lines += $result.driverLogTail }

@@ -46,3 +46,10 @@ These checks **do not** close all audit rows. Real Chinese IME,
 external players, removable-disk/reparse-point behavior, actual provider faults,
 installation on the supported Windows 10/11 OS versions and unpublished patches
 need their own evidence. The runtime/release film-TV matrix is also separate.
+
+When hosted WebView2 does not expose its debugger, a bounded Windows UI
+Automation fallback checks actual rendered controls, first-dialog containment
+and real Tab/Shift+Tab, folder cancellation against the actual read-only SQLite
+database, and actual sample PDF raster/page-entry behavior. Remaining WebDriver
+scenarios stay blocked and the overall result stays unsuccessful. UIA window
+measurements record requested outer dimensions and actual native/document bounds.

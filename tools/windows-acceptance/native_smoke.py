@@ -245,6 +245,90 @@ def main():
             click(button('打开入门指引'))
         dialog()
 
+    def accessibility_fallback():
+        """Bounded real Windows UIA evidence when the CDP transport is unavailable."""
+        import ctypes
+        from PIL import ImageStat
+        native = Desktop(backend='uia').window(process=application_process.pid, title='栖阅 Haven')
+        native.wait('visible', timeout=15)
+        native.set_focus()
+        report['fallbackTransport'] = 'Windows UI Automation and native keyboard/mouse input'
+
+        def control(name, kind=None):
+            return wait(lambda: next((e for e in native.descendants()
+                if e.window_text() == name and e.is_visible()
+                and (kind is None or e.element_info.control_type == kind)), None), 15)
+
+        def press(name):
+            control(name, 'Button').click_input()
+
+        def guide():
+            return control('打开第一份内容', 'Window')
+
+        def boot():
+            control('app', 'Document')
+            control('用示例 PDF 试读', 'Button')
+        case('WIN-NATIVE-BOOT', boot)
+        case('WIN-FIRST-DIALOG', guide)
+
+        def geometry():
+            for width, height in [(1280,720), (1024,640)]:
+                assert_true(ctypes.windll.user32.MoveWindow(native.handle,0,0,width,height,True), 'MoveWindow failed')
+                def contained():
+                    document=control('app','Document').rectangle()
+                    modal=guide().rectangle()
+                    return (modal.left>=document.left-1 and modal.top>=document.top-1
+                        and modal.right<=document.right+1 and modal.bottom<=document.bottom+1)
+                wait(contained,10)
+                report.setdefault('uiaWindowSizes',[]).append({'requestedOuter':[width,height],
+                    'actualOuter':str(native.rectangle()),'document':str(control('app','Document').rectangle())})
+                control('添加本地文件夹','Button').set_focus()
+                for key, count in [('{TAB}',18),('+{TAB}',12)]:
+                    for _ in range(count):
+                        native.type_keys(key, pause=0.01)
+                        wait(lambda: any(e.has_keyboard_focus() for e in guide().descendants()),5)
+                native.capture_as_image().save(args.output / f'UIA-first-run-{width}x{height}.png')
+        case('WIN-FIRST-GEOMETRY-KEYBOARD',geometry)
+
+        def cancelled():
+            press('添加本地文件夹')
+            native_folder(cancel=True)
+            guide()
+            paths=[Path(os.environ[key])/'com.haven.reader'/'haven.db' for key in ('APPDATA','LOCALAPPDATA')]
+            databases=[p for p in paths if p.is_file()]
+            assert_true(len(databases)==1,'Expected one actual application database')
+            with sqlite3.connect(databases[0].resolve().as_uri()+'?mode=ro',uri=True) as db:
+                assert_true(db.execute('SELECT COUNT(*) FROM storage_locations').fetchone()[0]==0,
+                            'Cancelled native picker registered a folder')
+        case('WIN-NATIVE-FOLDER-CANCEL',cancelled)
+
+        def page_image(page):
+            element=next((e for e in native.descendants()
+                         if e.window_text()==f'PDF 第 {page} 页' and e.is_visible()),None)
+            if element is None:
+                return None
+            raster=element.capture_as_image().convert('RGB')
+            return raster if max(ImageStat.Stat(raster).stddev)>2 else None
+
+        def sample_pdf():
+            press('用示例 PDF 试读')
+            first=wait(lambda:page_image(1),60)
+            digest=hashlib.sha256(first.tobytes()).hexdigest()
+            press('下一页')
+            second=wait(lambda:page_image(2),60)
+            wait(lambda:hashlib.sha256(page_image(2).tobytes()).hexdigest()!=digest,15)
+            edit=control('跳转到指定页','Edit')
+            edit.type_keys('^a999{ENTER}',pause=0.05)
+            wait(lambda:edit.get_value()=='2',10)
+            second.save(args.output/'UIA-native-sample-page2.png')
+            press('返回入门指引')
+            guide()
+            wait(lambda:control('用示例 PDF 试读','Button').has_keyboard_focus(),10)
+        case('WIN-PDF-SAMPLE-C04-BOUNDS',sample_pdf)
+        for item in report['cases']:
+            if item['result']=='not-run':
+                item.update(result='blocked',error='WebDriver transport unavailable; UIA fallback covers first-content baseline only')
+
     write_report()
     try:
         embedded = json.loads(subprocess.check_output([str(args.application), "--verify-bundle"],
@@ -466,6 +550,11 @@ def main():
             ImageGrab.grab().save(args.output / "native-desktop-at-failure.png")
         except Exception as snapshot_error:
             report["desktopCaptureError"] = str(snapshot_error)[:1000]
+        if driver is None and application_process is not None and application_process.poll() is None:
+            try:
+                accessibility_fallback()
+            except Exception as fallback_error:
+                report['fallbackError']=type(fallback_error).__name__+': '+str(fallback_error)[:2000]
         raise
     finally:
         if driver:
