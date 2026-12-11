@@ -55,6 +55,7 @@ jobs:
         run: |
           python3 - <<'PY'
           import json,os,re,subprocess,tempfile
+          from pathlib import Path
           run=os.environ['DIAGNOSTIC_RUN_ID']
           repo=os.environ['TARGET_REPOSITORY']
           if not re.fullmatch(r'[0-9]+',run):
@@ -65,6 +66,13 @@ jobs:
           lines=result.stdout.splitlines()
           important=[line for line in lines if re.search(r'diff --git|error|failed|Built |Finished |Exception:',line,re.I)]
           tail='\n'.join(important[-100:]+lines[-25:])
+          evidence=tempfile.mkdtemp(prefix='haven-native-diagnostic-')
+          artifact=subprocess.run(['gh','run','download',run,'--repo',repo,'--name',f'pr75-windows-native-{run}','--dir',evidence],capture_output=True,text=True)
+          if artifact.returncode == 0:
+              for filename in ['tauri-driver.log','native-acceptance.json']:
+                  path=Path(evidence)/filename
+                  if path.is_file():
+                      tail+='\n'+filename+'\n'+path.read_text(encoding='utf-8',errors='replace')[-18000:]
           # Remove signed URL query strings if a dependency failure printed one.
           tail=re.sub(r'(https://[^\s?]+)\?[^\s]+',r'\1?[query redacted]',tail)
           payload={'name':'PR 75 Windows acceptance build diagnostics',
