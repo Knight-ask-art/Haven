@@ -50,6 +50,10 @@ need their own evidence. The runtime/release film-TV matrix is also separate.
 When hosted WebView2 does not expose its debugger, a bounded Windows UI
 Automation fallback checks actual rendered controls, first-dialog containment
 and real Tab/Shift+Tab, folder cancellation against the actual read-only SQLite
-database, and actual sample PDF raster/page-entry behavior. Remaining WebDriver
-scenarios stay blocked and the overall result stays unsuccessful. UIA window
+database, and actual sample PDF raster/page-entry behavior. The same UIA path also exercises Ctrl+K, settings draft navigation and confirmed
+summaries, filter collapse, real PDF import, and resume. These operate on actual
+Windows controls and verify persisted settings/progress through a read-only
+connection to the disposable application database. A failed prerequisite keeps
+its dependent scenario blocked. Successful UIA recovery is recorded separately
+from the unavailable WebDriver transport. UIA window
 measurements record requested outer dimensions and actual native/document bounds.

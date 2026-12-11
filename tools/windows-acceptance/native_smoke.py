@@ -269,7 +269,11 @@ def main():
                 and (kind is None or e.element_info.control_type == kind)), None), 15)
 
         def press(name):
-            control(name, 'Button').click_input()
+            native.set_focus()
+            target=control(name, 'Button')
+            wait(lambda:target.is_enabled(),15)
+            target.set_focus()
+            target.invoke()
 
         def guide():
             return control('打开第一份内容', 'Window')
@@ -326,7 +330,9 @@ def main():
             press('下一页')
             second=wait(lambda:page_image(2),60)
             wait(lambda:hashlib.sha256(page_image(2).tobytes()).hexdigest()!=digest,15)
-            edit=control('跳转到指定页')
+            # Chromium exposes this native number input as Spinner named by its value.
+            edit=wait(lambda:next((e for e in native.descendants(control_type='Spinner')
+                                  if e.is_visible()),None),15)
             edit.type_keys('^a999{ENTER}',pause=0.05)
             def bounded_value():
                 try:
@@ -344,7 +350,7 @@ def main():
             returns=[e for e in native.descendants(control_type='Button')
                      if e.window_text()=='返回入门指引' and e.is_visible()]
             if returns:
-                returns[0].click_input()
+                returns[0].invoke()
             press('稍后再说')
             native.type_keys('^k',pause=0.05)
             def focused_search():
@@ -359,9 +365,183 @@ def main():
             assert_true(current.element_info.runtime_id==identity,'Native Ctrl+K replaced the search field')
             native.capture_as_image().save(args.output/'UIA-D14-native-ctrl-k.png')
         case('WIN-D14-NATIVE-CTRL-K',ctrl_k)
+
+        def database_rows(query):
+            paths=[Path(os.environ[key])/'com.haven.reader'/'haven.db' for key in ('APPDATA','LOCALAPPDATA')]
+            databases=[p for p in paths if p.is_file()]
+            assert_true(len(databases)==1,'Expected the actual application database')
+            with sqlite3.connect(databases[0].resolve().as_uri()+'?mode=ro',uri=True) as db:
+                return db.execute(query).fetchall()
+
+        def saved_settings():
+            return database_rows('SELECT section,schema_version,revision,data_json,updated_at FROM settings ORDER BY section')
+
+        def navigate_library():
+            control('媒体库','Hyperlink').invoke()
+
+        def navigate_settings():
+            press('更多')
+            control('设置','Hyperlink').invoke()
+
+        def section(prefix):
+            target=wait(lambda:next((e for e in native.descendants(control_type='Button')
+                       if e.window_text().strip().startswith(prefix)),None),15)
+            target.invoke()
+
+        def clean_form():
+            control('所有设置已保存','Text')
+
+        def library_radio():
+            return wait(lambda:next((e for e in native.descendants(control_type='RadioButton')
+                        if e.window_text().startswith('媒体库')),None),15)
+
+        def draft_library():
+            clean_form()
+            library_radio().select()
+            wait(lambda:library_radio().is_selected(),10)
+            control('有未保存的修改','Text')
+
+        def draft_guard():
+            navigate_settings()
+            section('通用')
+            clean_form()
+            before=saved_settings()
+            draft_library()
+            navigate_library()
+            wait(lambda:control('继续编辑','Button').has_keyboard_focus(),10)
+            press('继续编辑')
+            assert_true(library_radio().is_selected(),'Continue editing lost the actual native draft')
+            navigate_library()
+            press('放弃并离开')
+            wait(lambda:not any(e.window_text().startswith('通用') for e in native.descendants(control_type='Button')),10)
+            assert_true(saved_settings()==before,'Discarding native settings unexpectedly wrote the database')
+            native.capture_as_image().save(args.output/'UIA-D17-native-draft-guard.png')
+        case('WIN-D17-NATIVE-DRAFT-GUARD',draft_guard)
+
+        def preferences():
+            result={}
+            for name in ('当前主题','阅读字体','启动页','默认播放倍速'):
+                item=next((e for e in native.descendants(control_type='Button')
+                           if e.window_text().startswith(name)),None)
+                if item is None or any(s in item.window_text() for s in ('读取','不可用','未确认')):
+                    return None
+                result[name]=item.window_text()
+            return result
+
+        def summaries():
+            navigate_settings()
+            section('总览')
+            baseline=wait(preferences,20)
+            before=saved_settings()
+            section('通用')
+            draft_library()
+            section('总览')
+            assert_true(wait(preferences)==baseline,'General draft leaked into confirmed native summaries')
+            section('外观')
+            clean_form()
+            press('深色')
+            control('有未保存的修改','Text')
+            section('总览')
+            assert_true(wait(preferences)==baseline,'Appearance draft leaked into confirmed native summaries')
+            section('阅读')
+            clean_form()
+            press('默认字体')
+            control('系统无衬线').click_input()
+            control('有未保存的修改','Text')
+            section('总览')
+            assert_true(wait(preferences)==baseline,'Reading draft leaked into confirmed native summaries')
+            section('播放')
+            clean_form()
+            press('1.5x')
+            control('有未保存的修改','Text')
+            section('总览')
+            assert_true(wait(preferences)==baseline,'Playback draft leaked into confirmed native summaries')
+            assert_true(saved_settings()==before,'Unsaved native preferences wrote backend settings')
+            native.capture_as_image().save(args.output/'UIA-D23-native-confirmed-summaries.png')
+            navigate_library()
+            press('放弃并离开')
+        case('WIN-D23-NATIVE-CONFIRMED-SUMMARIES',summaries)
+
+        def filters():
+            navigate_library()
+            more=wait(lambda:[e for e in native.descendants(control_type='Button') if e.window_text()=='查看更多'],15)
+            assert_true(len(more)>=2,'Book shelf browse entry is unavailable')
+            more[1].invoke()
+            press('展开更多筛选')
+            year=control('自定义年份','Edit')
+            year.type_keys('2024',pause=0.05)
+            press('筛选年份')
+            def active_filter():
+                import re
+                text=' '.join(e.window_text() for e in native.descendants(control_type='Text') if e.is_visible())
+                return bool(re.search(r'已选\s*1\s*项',text))
+            wait(active_filter,10)
+            year=control('自定义年份','Edit')
+            year.type_keys('^a2023',pause=0.05)
+            identity=year.element_info.runtime_id
+            press('收起更多筛选')
+            assert_true(not any(e.element_info.runtime_id==identity and e.is_visible()
+                        for e in native.descendants(control_type='Edit')),'Collapsed native year input remains visible')
+            for _ in range(18):
+                native.type_keys('{TAB}',pause=0.01)
+                assert_true(not any(e.element_info.runtime_id==identity and e.has_keyboard_focus()
+                            for e in native.descendants(control_type='Edit')),'Tab entered a collapsed year input')
+            assert_true(active_filter(),'Collapse removed the applied native filter')
+            press('展开更多筛选')
+            assert_true(control('自定义年份','Edit').get_value()=='2023','Collapse lost the native year draft')
+            native.capture_as_image().save(args.output/'UIA-D01-native-filters.png')
+        case('WIN-D01-NATIVE-FILTER-COLLAPSE',filters)
+
+        def open_native_fixture():
+            entry=wait(lambda:next((e for e in native.descendants(control_type='Button')
+                       if 'Haven Windows Fixture' in e.window_text()),None),60)
+            entry.invoke()
+            primary=wait(lambda:next((e for e in native.descendants(control_type='Button')
+                         if e.window_text() in ('开始','继续','打开') and e.is_enabled()),None),60)
+            primary.invoke()
+
+        def real_pdf():
+            control('首页','Hyperlink').invoke()
+            press('打开入门指引')
+            press('添加本地文件夹')
+            native_folder()
+            press('查看媒体库')
+            open_native_fixture()
+            wait(lambda:page_image(1),60)
+            press('下一页')
+            wait(lambda:page_image(2),60)
+            def saved_page_two():
+                rows=database_rows('SELECT locator_json FROM progress')
+                return any((v:=json.loads(row[0])).get('kind')=='pdf'
+                           and v.get('data',{}).get('page_index')==1 for row in rows)
+            wait(saved_page_two,20)
+            report['nativeSavedProgress']=json.loads(database_rows('SELECT locator_json FROM progress')[0][0])
+            native.capture_as_image().save(args.output/'UIA-native-import-page2.png')
+        imported=case('WIN-REAL-PDF-IMPORT',real_pdf)
+
+        def resume():
+            nonlocal native, application_process
+            native.close()
+            assert_true(application_process.wait(timeout=30)==0,'Normal native close did not exit cleanly')
+            application_process=subprocess.Popen([str(args.application)],env=env,
+                                                stdout=application_log,stderr=subprocess.STDOUT)
+            native=Desktop(backend='uia').window(process=application_process.pid,title='栖阅 Haven')
+            native.wait('visible',timeout=30)
+            control('app','Document')
+            assert_true(not any(e.window_text()=='打开第一份内容' for e in native.descendants(control_type='Window')),
+                        'Populated library reopened the first-content dialog')
+            navigate_library()
+            open_native_fixture()
+            wait(lambda:page_image(2),60)
+            native.capture_as_image().save(args.output/'UIA-native-restart-resume-page2.png')
+        if imported:
+            case('WIN-REAL-PDF-RESTART-RESUME',resume)
+        else:
+            next(c for c in report['cases'] if c['id']=='WIN-REAL-PDF-RESTART-RESUME').update(
+                result='blocked',error='A successfully rendered and persisted real PDF page two is required')
         for item in report['cases']:
             if item['result']=='not-run':
-                item.update(result='blocked',error='WebDriver transport unavailable; UIA fallback covers first-content baseline only')
+                item.update(result='blocked',error='WebDriver transport unavailable; the UIA path did not establish this scenario prerequisite')
 
     write_report()
     try:
@@ -584,12 +764,16 @@ def main():
             ImageGrab.grab().save(args.output / "native-desktop-at-failure.png")
         except Exception as snapshot_error:
             report["desktopCaptureError"] = str(snapshot_error)[:1000]
+        recovered=False
         if driver is None and application_process is not None and application_process.poll() is None:
             try:
                 accessibility_fallback()
+                report['webDriverUnavailable']=report.pop('fatal')
+                recovered=True
             except Exception as fallback_error:
                 report['fallbackError']=type(fallback_error).__name__+': '+str(fallback_error)[:2000]
-        raise
+        if not recovered:
+            raise
     finally:
         if driver:
             try:
