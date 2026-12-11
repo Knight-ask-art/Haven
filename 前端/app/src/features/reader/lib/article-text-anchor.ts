@@ -1,6 +1,7 @@
 import type { TextAnchorDto } from "@/lib/ipc/generated/wire"
 
-const MAX_EXACT = 240
+// Matches the existing JS string-length/DOM offset limit (UTF-16 units).
+export const ARTICLE_TEXT_ANCHOR_MAX_EXACT = 240
 const MAX_CONTEXT = 120
 
 function clean(value: string | null | undefined, max: number): string | null {
@@ -17,7 +18,7 @@ function cleanContext(value: string | null | undefined): string | null {
 /** 复用 pdf-progress-controller 的 sanitize 语义，保持 TextAnchor 上限一致。 */
 export function sanitizeArticleTextAnchor(anchor: TextAnchorDto | null | undefined): TextAnchorDto | null {
   if (!anchor || typeof anchor !== "object") return null
-  const exact = clean(anchor.exact, MAX_EXACT)
+  const exact = clean(anchor.exact, ARTICLE_TEXT_ANCHOR_MAX_EXACT)
   if (!exact) return null
   return {
     exact,
@@ -32,7 +33,7 @@ export function sanitizeArticleTextAnchor(anchor: TextAnchorDto | null | undefin
  * 若选中文本不在段落内，仍返回仅含 exact 的锚点（前端检索的 exact 12..240 语义由调用方保证）。
  */
 export function buildArticleTextAnchor(paragraphText: string, selectedText: string): TextAnchorDto | null {
-  const exact = selectedText.trim().slice(0, MAX_EXACT)
+  const exact = selectedText.trim().slice(0, ARTICLE_TEXT_ANCHOR_MAX_EXACT)
   if (!exact) return null
   const offset = paragraphText.indexOf(exact)
   if (offset === -1) {
@@ -50,7 +51,7 @@ export function buildArticleTextAnchorAtOffset(
   startOffset: number,
 ): TextAnchorDto | null {
   const exact = selectedText.trim()
-  if (!exact || exact.length > MAX_EXACT) return null
+  if (!exact || exact.length > ARTICLE_TEXT_ANCHOR_MAX_EXACT) return null
   const start = Math.max(0, Math.min(startOffset, blockText.length))
   if (blockText.slice(start, start + exact.length) !== exact) return null
   return sanitizeArticleTextAnchor({

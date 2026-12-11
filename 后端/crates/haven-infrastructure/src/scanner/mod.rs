@@ -22,5 +22,6 @@
 pub mod detect;
 pub mod fingerprint;
 pub mod local_scanner;
+pub(crate) mod series;
 
 pub use local_scanner::{IndexOutcome, LocalLibraryScanner, ScanReport};

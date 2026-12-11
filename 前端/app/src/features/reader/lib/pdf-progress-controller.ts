@@ -14,6 +14,7 @@ export interface PdfProgressLocator {
 }
 
 const ANCHOR_EXACT_MAX = 240
+const PDF_SAVE_RETRY_DELAY_MS = 1000
 
 /** Keep only well-formed bounded strings; malformed anchors degrade to null. */
 export function sanitizeTextAnchor(anchor: TextAnchorDto | null | undefined): TextAnchorDto | null {
@@ -43,6 +44,7 @@ export interface PdfProgressControllerOptions {
 export interface PdfProgressController {
   readonly identity: string
   locatorChange(locator: PdfProgressLocator): void
+  invalidateRetryView(): void
   flush(): Promise<void>
   flushStrict(): Promise<void>
   cleanup(): Promise<void>
@@ -55,24 +57,40 @@ export function createPdfProgressController(options: PdfProgressControllerOption
   const identity = `${session.sessionId}:${session.mediaItemId}:${session.contentUri}`
   let revision = session.progress?.revision ?? null
   let completed = session.progress?.completion === "completed"
-  let latest: PdfProgressLocator | undefined
+  let viewGeneration = 0
+  let latest: { locator: PdfProgressLocator; generation: number; failed: boolean } | undefined
   let timer: ReturnType<typeof setTimeout> | undefined
+  let retryTimer: ReturnType<typeof setTimeout> | undefined
   let drainPromise: Promise<boolean> | undefined
+  let cleanupPromise: Promise<void> | undefined
+  let closing = false
   let stopped = false
   let lastFailure: unknown
   let conflictNotified = false
 
-  const clearTimer = () => {
-    if (timer) clearTimeout(timer)
+  const clearRetryTimer = () => {
+    if (retryTimer !== undefined) clearTimeout(retryTimer)
+    retryTimer = undefined
+  }
+
+  const clearTimers = () => {
+    if (timer !== undefined) clearTimeout(timer)
     timer = undefined
+    clearRetryTimer()
+  }
+
+  const invalidateRetryView = () => {
+    ++viewGeneration
+    clearRetryTimer()
+    if (latest?.failed) latest = undefined
   }
 
   const handleConflict = (error: unknown) => {
     if (!(error instanceof HavenError) || error.code !== "REVISION_CONFLICT") return false
     stopped = true
     latest = undefined
-    clearTimer()
-    if (!conflictNotified) {
+    clearTimers()
+    if (!closing && !conflictNotified) {
       conflictNotified = true
       options.onRevisionConflict?.()
       options.retry?.()
@@ -80,23 +98,41 @@ export function createPdfProgressController(options: PdfProgressControllerOption
     return true
   }
 
-  const drain = (): Promise<boolean> => {
+  const scheduleThrottle = () => {
+    if (timer !== undefined || retryTimer !== undefined || closing || stopped) return
+    timer = setTimeout(() => {
+      timer = undefined
+      void drain(true)
+    }, throttleMs)
+  }
+
+  const scheduleRetry = () => {
+    const generation = viewGeneration
+    retryTimer = setTimeout(() => {
+      retryTimer = undefined
+      if (closing || stopped || generation !== viewGeneration || latest?.generation !== generation) return
+      void drain(false)
+    }, PDF_SAVE_RETRY_DELAY_MS)
+  }
+
+  const drain = (allowAutomaticRetry: boolean): Promise<boolean> => {
     if (drainPromise) return drainPromise
     const work = (async (): Promise<boolean> => {
       while (!stopped && latest !== undefined) {
         const entry = latest
         latest = undefined
+        const { locator } = entry
         const request: ProgressSaveRequest = {
           mediaItemId: session.mediaItemId,
           locator: {
             version: 1,
             kind: "pdf",
             data: {
-              pageIndex: entry.pageIndex,
+              pageIndex: locator.pageIndex,
               x: null,
               y: null,
-              zoom: entry.zoom,
-              textAnchor: sanitizeTextAnchor(entry.textAnchor),
+              zoom: locator.zoom,
+              textAnchor: sanitizeTextAnchor(locator.textAnchor),
             },
           },
           completion: completed ? "completed" : "in_progress",
@@ -108,7 +144,16 @@ export function createPdfProgressController(options: PdfProgressControllerOption
           lastFailure = undefined
         } catch (error: unknown) {
           lastFailure = error
-          if (!handleConflict(error) && !stopped) latest = latest ?? entry
+          if (handleConflict(error) || closing || stopped) return true
+          if (entry.generation === viewGeneration) latest ??= { ...entry, failed: true }
+          if (latest?.generation === viewGeneration) {
+            if (!latest.failed) {
+              // A newly rendered view replaces the failed one in the queue.
+              scheduleThrottle()
+            } else if (allowAutomaticRetry && error instanceof HavenError && error.retryable) {
+              scheduleRetry()
+            }
+          }
           return true
         }
       }
@@ -121,17 +166,17 @@ export function createPdfProgressController(options: PdfProgressControllerOption
   }
 
   const flush = async () => {
-    clearTimer()
+    clearTimers()
     let failed = false
     do {
       if (!drainPromise && latest === undefined) return
-      failed = await drain()
-      clearTimer()
+      failed = await drain(false)
+      clearTimers()
     } while (!stopped && !failed && latest !== undefined)
   }
 
   const locatorChange = (locator: PdfProgressLocator) => {
-    if (stopped
+    if (closing || stopped
       || !Number.isInteger(locator.pageCount)
       || locator.pageCount <= 0
       || !Number.isInteger(locator.pageIndex)
@@ -140,24 +185,32 @@ export function createPdfProgressController(options: PdfProgressControllerOption
       return
     }
     if (locator.pageIndex === locator.pageCount - 1) completed = true
-    latest = { ...locator, zoom: clampPdfZoom(locator.zoom) }
-    if (!drainPromise && !timer) {
-      timer = setTimeout(() => {
-        timer = undefined
-        void drain()
-      }, throttleMs)
+    latest = {
+      locator: { ...locator, zoom: clampPdfZoom(locator.zoom) },
+      generation: viewGeneration,
+      failed: false,
     }
+    if (!drainPromise) scheduleThrottle()
   }
 
   return {
     identity,
     locatorChange,
+    invalidateRetryView,
     flush,
     flushStrict: async () => {
       await flush()
       if (stopped || lastFailure !== undefined) throw lastFailure ?? new Error("进度保存已停止")
     },
-    cleanup: async () => { await flush() },
+    cleanup: () => {
+      if (cleanupPromise) return cleanupPromise
+      closing = true
+      // Flush ordinary unsaved progress once, but don't replay a previously
+      // failed write from a reader that is no longer active.
+      invalidateRetryView()
+      cleanupPromise = flush()
+      return cleanupPromise
+    },
   }
 }
 

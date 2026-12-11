@@ -27,13 +27,16 @@ export function LibraryPage() {
   const [isLoading, setIsLoading] = useState(true)
   const [loadError, setLoadError] = useState<HavenError | null>(null)
   const loadRequestRef = useRef(0)
+  const [completeReadId, setCompleteReadId] = useState<number | null>(null)
   // 10-foot TV UI 核心焦点：当前选中的媒体原信息展示（数据到达前为 null，隐藏 Hero 与背景图）
   const [focusedItem, setFocusedItem] = useState<LibraryMediaItemData | null>(null)
   const [selectionMode, setSelectionMode] = useState(false)
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set())
   const [batchSaving, setBatchSaving] = useState(false)
   const [batchMessage, setBatchMessage] = useState<string | null>(null)
-  const [confirmRemoval, setConfirmRemoval] = useState(false)
+  const [removalConfirmation, setRemovalConfirmation] = useState<{
+    requestId: number; category: string; selection: ReadonlySet<string>
+  } | null>(null)
   const hoverTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const cancelHoverSpotlight = useCallback(() => {
     if (hoverTimerRef.current !== null) clearTimeout(hoverTimerRef.current)
@@ -43,6 +46,7 @@ export function LibraryPage() {
   const pageStream = useRef({ cursor: null as string | null, seen: new Set<string>(), items: [] as LibraryMediaItemData[] })
   const loadLibrary = useCallback(async (resume = false) => {
     const requestId = ++loadRequestRef.current
+    setRemovalConfirmation(null)
     setIsLoading(true)
     setLoadError(null)
     const stream = resume ? pageStream.current : { cursor: null, seen: new Set<string>(), items: [] as LibraryMediaItemData[] }
@@ -62,7 +66,10 @@ export function LibraryPage() {
           setLibraryItems(stream.items)
         },
       })
-      if (loadRequestRef.current === requestId && !streamed) setLibraryItems(items)
+      if (loadRequestRef.current === requestId) {
+        if (!streamed) setLibraryItems(items)
+        setCompleteReadId(requestId)
+      }
     } catch (error) {
       if (loadRequestRef.current === requestId) setLoadError(toHavenError(error))
     } finally {
@@ -78,15 +85,16 @@ export function LibraryPage() {
   }, [loadLibrary])
 
   useEffect(() => {
+    // Absence from a streamed prefix (or a failed snapshot) is not a removal.
+    if (isLoading || loadError || completeReadId !== loadRequestRef.current) return
+    const available = new Set(filterLibraryItemsByCategory(libraryItems, activeCategory).map((item) => item.id))
     setSelectedIds((current) => {
-      const available = new Set(libraryItems
-        .map((item) => item.id))
       const next = new Set([...current].filter((id) => available.has(id)))
       return next.size === current.size ? current : next
     })
-  }, [libraryItems])
+  }, [activeCategory, completeReadId, isLoading, libraryItems, loadError])
 
-  useEffect(() => { setConfirmRemoval(false) }, [selectedIds, selectionMode, activeCategory])
+  useEffect(() => { setRemovalConfirmation(null) }, [selectedIds, selectionMode, activeCategory])
 
   // library-changed → 重新拉取（SLICE-SCAN-001：扫描终态后库内容刷新，无需重启；
   // 仅 Tauri 环境；浏览器演示目录不经此路径）。
@@ -194,10 +202,17 @@ export function LibraryPage() {
     })
   }, [batchSaving])
 
+  const selectedItems = useMemo(() => filterLibraryItemsByCategory(libraryItems, activeCategory)
+    .filter((item) => selectedIds.has(item.id)), [activeCategory, libraryItems, selectedIds])
+  const incompleteRead = isLoading || loadError !== null
+  const canBatchAct = !batchSaving && !incompleteRead
+    && selectedIds.size > 0 && selectedItems.length === selectedIds.size
+  const confirmRemoval = canBatchAct && removalConfirmation?.category === activeCategory
+    && removalConfirmation.selection === selectedIds
+
   const handleBatchComplete = useCallback(async () => {
-    if (batchSaving || selectedIds.size === 0) return
-    const selected = filterLibraryItemsByCategory(libraryItems, activeCategory)
-      .filter((item) => selectedIds.has(item.id) && item.progressMediaItemId && item.progressLocator)
+    if (!canBatchAct || completeReadId !== loadRequestRef.current) return
+    const selected = selectedItems.filter((item) => item.progressMediaItemId && item.progressLocator)
     if (selected.length === 0) return
     const skipped = [...selectedIds].filter((id) => !selected.some((item) => item.id === id))
     setBatchSaving(true)
@@ -223,13 +238,19 @@ export function LibraryPage() {
     } finally {
       setBatchSaving(false)
     }
-  }, [activeCategory, batchSaving, libraryItems, loadLibrary, selectedIds])
+  }, [canBatchAct, completeReadId, loadLibrary, selectedIds, selectedItems])
 
   const handleBatchRemove = async () => {
-    if (batchSaving || selectedIds.size === 0) return
-    const selected = filterLibraryItemsByCategory(libraryItems, activeCategory).filter((item) => selectedIds.has(item.id))
+    const requestId = loadRequestRef.current
+    if (!canBatchAct || completeReadId !== requestId) return
+    if (!confirmRemoval || removalConfirmation?.requestId !== requestId) {
+      // An older confirmation cannot approve work from a newly read snapshot.
+      setRemovalConfirmation({ requestId, category: activeCategory, selection: selectedIds })
+      return
+    }
+    const selected = selectedItems
     setBatchSaving(true)
-    setConfirmRemoval(false)
+    setRemovalConfirmation(null)
     try {
       const failed = new Set<string>()
       const reasons: string[] = []
@@ -313,11 +334,14 @@ export function LibraryPage() {
           <div className="absolute top-0 inset-x-0 z-20 flex items-center justify-between bg-black/80 px-6 py-3 text-white backdrop-blur-md">
             <span className="text-sm font-semibold">已选 {selectedIds.size} 项</span>
             <div className="flex items-center gap-2">
+              {selectedIds.size > 0 && incompleteRead && <span role="status" className="max-w-[240px] text-xs text-white/80">
+                {isLoading ? "正在更新媒体库，已保留选择。" : "媒体库未读完，已保留选择。加载完成后可继续。"}
+              </span>}
               <button type="button" disabled={batchSaving} onClick={() => { setSelectedIds(new Set()); setSelectionMode(false) }} className="rounded-full bg-white/10 px-3 py-1.5 text-xs font-semibold hover:bg-white/20 disabled:opacity-40">取消</button>
-              <button type="button" onClick={() => void handleBatchComplete()} disabled={batchSaving || !libraryItems.some((item) => selectedIds.has(item.id) && item.progressMediaItemId && item.progressLocator)} className="rounded-full bg-white px-3 py-1.5 text-xs font-bold text-black disabled:opacity-40">
+              <button type="button" onClick={() => void handleBatchComplete()} disabled={!canBatchAct || !selectedItems.some((item) => item.progressMediaItemId && item.progressLocator)} className="rounded-full bg-white px-3 py-1.5 text-xs font-bold text-black disabled:opacity-40">
                 {batchSaving ? "标记中…" : "标记已看"}
               </button>
-              <button type="button" disabled={batchSaving || selectedIds.size === 0} onClick={() => confirmRemoval ? void handleBatchRemove() : setConfirmRemoval(true)} className="rounded-full bg-red-600 px-3 py-1.5 text-xs font-bold text-white disabled:opacity-40">
+              <button type="button" disabled={!canBatchAct} onClick={() => void handleBatchRemove()} className="rounded-full bg-red-600 px-3 py-1.5 text-xs font-bold text-white disabled:opacity-40">
                 {confirmRemoval ? `确认移出 ${selectedIds.size} 项` : "移出媒体库"}
               </button>
               {confirmRemoval && <p role="alert" className="text-xs text-white/90">将移除作品、进度、书签和历史记录，保留磁盘文件（不会删除原文件）；有 Haven 管理的离线副本时，会保留作品与管理入口，请先单独处理副本。</p>}

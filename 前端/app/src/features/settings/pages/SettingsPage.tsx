@@ -28,6 +28,7 @@ import { DownloadSettings } from "../components/DownloadSettings"
 import { SettingsToggle as Toggle } from "../components/SettingsToggle"
 import { SourcesSettings } from "../components/SourcesSettings"
 import { SettingsDialog } from "../components/SettingsDialog"
+import { SettingsLeaveGuard } from "../components/SettingsLeaveGuard"
 import { AiSetupGuide } from "../components/AiSetupGuide"
 import "../components/ai-settings.css"
 import { SettingsNavigation, type SettingsNavId } from "../components/SettingsNavigation"
@@ -35,7 +36,7 @@ import { AboutSettings, GeneralSettings, UpdateSettings } from "../components/Sy
 import { SystemSettingsRow, SystemSettingsSection } from "../components/SystemSettingsLayout"
 import { toHavenError } from "@/lib/ipc/errors"
 import { getHavenClientMode } from "@/lib/ipc/runtime"
-import type { AppearanceAssetKindWire, AppearanceAssetWire, ComicSettingsValue, GeneralSettingsValue, AppearanceSettingsValue, PlaybackSettingsValue, PreferenceComicPatchWire, PreferenceGetResult, PreferenceReadingPatchWire, PreferenceTargetWire, PrivacySettingsValue, ReadingFontFamilyWire, ReadingPatchWire, ReadingSettingsValue, SettingsSectionWire, SettingsValue, ThemeWire, UiFontPresetWire, WallpaperSelection } from "@/lib/ipc/settings-wire"
+import type { AppearanceAssetKindWire, AppearanceAssetWire, ComicSettingsValue, AppearanceSettingsValue, PlaybackSettingsValue, PreferenceComicPatchWire, PreferenceGetResult, PreferenceReadingPatchWire, PreferenceTargetWire, PrivacySettingsValue, ReadingFontFamilyWire, ReadingPatchWire, ReadingSettingsValue, SettingsSectionWire, SettingsValue, ThemeWire, UiFontPresetWire, WallpaperSelection } from "@/lib/ipc/settings-wire"
 import type { SettingsFormController } from "@/features/settings/lib/useSettingsForm"
 import { useSettingsForm } from "@/features/settings/lib/useSettingsForm"
 import { useAiProviderSettings, type AiProviderSettingsController } from "@/features/settings/lib/useAiProviderSettings"
@@ -244,11 +245,11 @@ function parseResourcePreferenceContext(searchParams: URLSearchParams): Resource
   }
 }
 
-export function SettingsPage() {
+export function SettingsPage({ protectRouteLeave = false }: { protectRouteLeave?: boolean } = {}) {
   if (getHavenClientMode() === "unavailable") {
     return <SettingsUnavailableState />
   }
-  return <SettingsContent />
+  return <SettingsContent protectRouteLeave={protectRouteLeave} />
 }
 
 function SettingsUnavailableState() {
@@ -309,7 +310,7 @@ export function SettingsRuntimeStatusNotice({
   )
 }
 
-function SettingsContent() {
+function SettingsContent({ protectRouteLeave }: { protectRouteLeave: boolean }) {
   const navigate = useNavigate()
   const { section: sectionParam } = useParams<{ section?: string }>()
   const [searchParams] = useSearchParams()
@@ -448,6 +449,9 @@ function SettingsContent() {
   const downloadsForm = useSettingsForm("downloads", settingsGateway, onFormSaved)
   const privacyForm = useSettingsForm("privacy", settingsGateway, onFormSaved)
   const forms = { general: generalForm, appearance: appearanceForm, playback: playbackForm, reading: readingForm, comic: comicForm, downloads: downloadsForm, privacy: privacyForm }
+  // Only these explicit CAS forms belong to the route guard. AI, layout,
+  // assets and immediate operations retain their existing ownership.
+  const ordinaryForms = Object.values(forms)
   /**
    * 栖伴成功写入后的失效通知：只按分区名回源读取 authoritative 快照，
    * 不把回执里的 before/after 当成已保存值写进表单。保留本地草稿：Hook 会用
@@ -596,7 +600,10 @@ function SettingsContent() {
           </section>
         </div>
       </main>
-
+      {protectRouteLeave && <SettingsLeaveGuard
+        dirty={ordinaryForms.some((form) => form.isDirty && !form.isSaving)}
+        saving={ordinaryForms.some((form) => form.isSaving)}
+      />}
     </div>
   )
 }
@@ -619,6 +626,13 @@ const OVERVIEW_UNAVAILABLE_VALUE = "不可用"
 const OVERVIEW_ERROR_TITLE = "统计暂时不可用"
 const OVERVIEW_ERROR_HINT = "读取失败，请重试。"
 
+/** A current preference needs a same-section saved snapshot, not the form's draft or default fallback. */
+function overviewSavedPreference(form: SettingsFormController, label: (saved: SettingsValue) => string | null): string {
+  const { state } = form
+  if (state.status === "loading") return "正在读取…"
+  return ("saved" in state ? label(state.saved) : null) ?? "未能读取"
+}
+
 /**
  * 总览渲染器：页头 + 按**已保存布局**排列的模块。
  *
@@ -638,15 +652,15 @@ export function SettingsOverview({ state, forms, layout, onSelectSection, onRetr
   const hasData = state.status === "ready" && hasReadingOverviewData(stats)
   const isLoading = state.status === "loading"
   const isError = state.status === "error"
-  const appearance = appearanceDisplayValue(forms.appearance)
-  const reading = readingDisplayValue(forms.reading)
-  const general = generalDisplayValue(forms.general)
-  const playback = playbackDisplayValue(forms.playback)
   const preferences = [
-    { label: "当前主题", value: optionLabel(THEME_OPTIONS, appearance.theme), section: "appearance" as const },
-    { label: "阅读字体", value: readingFontLabel(reading.fontFamily), section: "reading" as const },
-    { label: "启动页", value: optionLabel(LAUNCH_PAGE_OPTIONS, general.launchPage), section: "general" as const },
-    { label: "默认播放倍速", value: optionLabel(PLAYBACK_RATE_OPTIONS, playback.defaultPlaybackRate), section: "playback" as const },
+    { label: "当前主题", value: overviewSavedPreference(forms.appearance, (saved) =>
+      saved.section === "appearance" ? optionLabel(THEME_OPTIONS, saved.theme) : null), section: "appearance" as const },
+    { label: "阅读字体", value: overviewSavedPreference(forms.reading, (saved) =>
+      saved.section === "reading" ? readingFontLabel(saved.fontFamily) : null), section: "reading" as const },
+    { label: "启动页", value: overviewSavedPreference(forms.general, (saved) =>
+      saved.section === "general" ? optionLabel(LAUNCH_PAGE_OPTIONS, saved.launchPage) : null), section: "general" as const },
+    { label: "默认播放倍速", value: overviewSavedPreference(forms.playback, (saved) =>
+      saved.section === "playback" ? optionLabel(PLAYBACK_RATE_OPTIONS, saved.defaultPlaybackRate) : null), section: "playback" as const },
   ]
   // 四种状态各自的取值/脚注：loading 说在读、error 说读不到、ready 有数据才下结论、
   // empty 才是真正的「暂无记录」。
@@ -1151,12 +1165,6 @@ function SettingRow({ title, description, children, icon, danger = false }: { ti
       <div className="shrink-0 sm:ml-8">{children}</div>
     </div>
   )
-}
-
-function generalDisplayValue(form: SettingsFormController): GeneralSettingsValue {
-  const value = form.displayValue
-  if (value.section === "general") return value
-  return { section: "general", launchPage: "home", restoreSession: false, language: "zh_cn", notifications: true }
 }
 
 function appearanceDisplayValue(form: SettingsFormController): AppearanceSettingsValue {

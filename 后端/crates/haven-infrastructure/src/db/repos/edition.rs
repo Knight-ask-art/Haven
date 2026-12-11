@@ -63,6 +63,22 @@ const SELECT_COLUMNS: &str = "id, work_id, title, subtitle, edition_type, releas
 
 #[async_trait]
 impl EditionRepository for SqliteEditionRepository {
+    async fn local_season_numbers(
+        &self,
+        work: WorkId,
+    ) -> Result<std::collections::HashMap<EditionId, u32>, AppError> {
+        let conn = self.db.lock();
+        let mut q = conn
+            .prepare("SELECT edition_id,season FROM local_series_seasons WHERE work_id=?")
+            .map_err(map_db_error("查询季号失败"))?;
+        q.query_map([work.to_string()], |r| {
+            Ok((id_from_row(r.get(0)?)?, r.get(1)?))
+        })
+        .map_err(map_db_error("查询季号失败"))?
+        .collect::<Result<_, _>>()
+        .map_err(map_db_error("读取季号失败"))
+    }
+
     async fn source_reference(&self, id: EditionId) -> Result<Option<(String, String)>, AppError> {
         use rusqlite::OptionalExtension;
         let conn = self.db.lock();
@@ -95,7 +111,7 @@ impl EditionRepository for SqliteEditionRepository {
         let conn = self.db.lock();
         let mut stmt = conn
             .prepare(&format!(
-                "SELECT {SELECT_COLUMNS} FROM editions WHERE work_id = ?1 ORDER BY created_at"
+                "SELECT {SELECT_COLUMNS} FROM editions WHERE work_id = ?1 ORDER BY (SELECT season FROM local_series_seasons WHERE edition_id=editions.id), created_at"
             ))
             .map_err(map_db_error("查询版本列表失败"))?;
         let rows = stmt
@@ -112,7 +128,7 @@ impl EditionRepository for SqliteEditionRepository {
         let conn = self.db.lock();
         let placeholders: Vec<String> = (1..=work_ids.len()).map(|i| format!("?{i}")).collect();
         let sql = format!(
-            "SELECT {SELECT_COLUMNS} FROM editions WHERE work_id IN ({}) ORDER BY created_at",
+            "SELECT {SELECT_COLUMNS} FROM editions WHERE work_id IN ({}) ORDER BY (SELECT season FROM local_series_seasons WHERE edition_id=editions.id), created_at",
             placeholders.join(",")
         );
         let mut stmt = conn

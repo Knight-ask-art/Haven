@@ -1,5 +1,6 @@
 import { HavenError } from "@/lib/ipc/errors"
 import DOMPurify, { type Config } from "dompurify"
+import { trackMarkdownFences } from "./markdown-fence"
 
 export const MAX_ARTICLE_TEXT_BYTES = 8 * 1024 * 1024
 
@@ -137,16 +138,19 @@ export function parseArticleText(text: string, format: "text" | "markdown" = "te
   const firstContentIndex = lines.findIndex((line) => line.trim().length > 0)
   if (firstContentIndex < 0) return null
 
-  const firstLine = lines[firstContentIndex].trim()
+  const markdownFence = format === "markdown" ? trackMarkdownFences() : undefined
+  const firstRawLine = lines[firstContentIndex]
+  const firstLine = firstRawLine.trim()
+  const beginsWithCode = markdownFence?.(firstRawLine) === "open"
   const firstHeading = heading(firstLine)
-  const title = firstHeading?.title ?? firstLine
+  const title = firstHeading?.title ?? (beginsWithCode ? "全文" : firstLine)
   const rawSections: RawArticleSection[] = []
   let current: RawArticleSection | null = {
     level: firstHeading?.level ?? 1,
     title,
     paragraphs: [],
   }
-  let paragraphLines: string[] = []
+  let paragraphLines = beginsWithCode ? [firstRawLine] : []
 
   const ensureCurrent = (): RawArticleSection => {
     if (current === null) {
@@ -166,6 +170,13 @@ export function parseArticleText(text: string, format: "text" | "markdown" = "te
   }
 
   for (const rawLine of lines.slice(firstContentIndex + 1)) {
+    const fenced = markdownFence?.(rawLine)
+    if (fenced) {
+      if (fenced === "open") flushParagraph()
+      paragraphLines.push(rawLine)
+      if (fenced === "close") flushParagraph()
+      continue
+    }
     const line = rawLine.trim()
     if (!line) {
       flushParagraph()

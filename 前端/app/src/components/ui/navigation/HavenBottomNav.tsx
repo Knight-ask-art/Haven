@@ -1,5 +1,5 @@
 import { useState, useRef, useEffect } from "react"
-import { NavLink, useNavigate, useLocation } from "react-router"
+import { NavLink, useLocation } from "react-router"
 import { HavenIcon } from "@/components/ui/haven/HavenIcon"
 import { Ellipsis } from "lucide-react"
 import { cn } from "@/lib/utils"
@@ -36,7 +36,7 @@ const mainTabs: NavItemDef[] = [
   { to: "/footprints", icon: "history", label: "足迹" }
 ]
 
-export function HavenBottomNav() {
+export function HavenBottomNav({ onSearch }: { onSearch: () => void }) {
   return (
     <nav
       aria-label="全局浮动导航栏"
@@ -59,7 +59,7 @@ export function HavenBottomNav() {
 
       {/* 右侧独立圆形按钮组 (只有搜索) */}
       <div className="flex items-center shrink-0">
-        <SearchActionItem />
+        <SearchActionItem onSearch={onSearch} />
       </div>
     </nav>
   )
@@ -184,30 +184,13 @@ function DockMoreMenu() {
   )
 }
 
-function SearchActionItem() {
-  const navigate = useNavigate()
-  const location = useLocation()
-  const isSearchActive = location.pathname === "/search"
-  const isSettingsPage = location.pathname.startsWith("/settings")
-
-  // 全局 Ctrl+K / Cmd+K 打开搜索
-  useEffect(() => {
-    const handleKeyDown = (event: KeyboardEvent) => {
-      // 设置页把同一快捷键交给本页的设置导航搜索，避免跳出设置工作台。
-      if (isSettingsPage) return
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
-        event.preventDefault()
-        navigate("/search")
-      }
-    }
-    window.addEventListener("keydown", handleKeyDown)
-    return () => window.removeEventListener("keydown", handleKeyDown)
-  }, [isSettingsPage, navigate])
+function SearchActionItem({ onSearch }: { onSearch: () => void }) {
+  const isSearchActive = useLocation().pathname === "/search"
 
   return (
     <button
       type="button"
-      onClick={() => navigate("/search")}
+      onClick={onSearch}
       title="全局搜索 (Ctrl+K)"
       aria-label="搜索页"
       className={cn(

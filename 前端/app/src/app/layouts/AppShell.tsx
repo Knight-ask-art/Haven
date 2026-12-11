@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useRef } from "react"
-import { Outlet, useLocation } from "react-router"
+import { useCallback, useEffect, useRef, type RefObject } from "react"
+import { Outlet, useLocation, useMatch, useNavigate } from "react-router"
 import { HavenBottomNav } from "@/components/ui/navigation/HavenBottomNav"
 import {
   reportHomeWallpaperUnavailable,
@@ -68,8 +68,34 @@ export function AppearanceWallpaperLayer({
   )
 }
 
+export type ShellSearchOutlet = { searchInputRef: RefObject<HTMLInputElement | null> }
+
+function focusSearch(input: HTMLInputElement | null) {
+  if (!input || input.disabled) return
+  input.focus()
+  input.select()
+}
+
 export function AppShell() {
   const location = useLocation()
+  const navigate = useNavigate()
+  const onSearchPage = useMatch("/search") !== null
+  const searchInputRef = useRef<HTMLInputElement>(null)
+  const focusAfterNavigation = useRef(false)
+  const openSearch = useCallback(() => {
+    if (onSearchPage) {
+      // 不重新导航：保留已提交参数、未提交的草稿和后退栈。
+      focusSearch(searchInputRef.current)
+    } else {
+      focusAfterNavigation.current = true
+      navigate("/search")
+    }
+  }, [navigate, onSearchPage])
+
+  useEffect(() => {
+    if (focusAfterNavigation.current && onSearchPage) focusSearch(searchInputRef.current)
+    focusAfterNavigation.current = false
+  }, [location.key, onSearchPage])
   // 壳层只**读**运行时投影：读盘、外观投影与首屏跳转都在根布局（AppRoot）里做一次。
   // 壳层自己不再挂外观投影——它是被导航切走的那一层，投影挂在它身上就会在进入
   // player / reader / comic / article 时被一起清掉。
@@ -120,6 +146,19 @@ export function AppShell() {
   const isImmersivePage = ["/reader/", "/comic/", "/article/"].some((prefix) => location.pathname.startsWith(prefix))
   const isSettingsPage = location.pathname.startsWith("/settings")
   const isAIWorkbenchPreview = location.pathname.startsWith("/dev/ai-workbench-preview")
+  useEffect(() => {
+    if (isSettingsPage || isAIWorkbenchPreview) return
+    function handleShortcut(event: KeyboardEvent) {
+      if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey || event.key.toLowerCase() !== "k") return
+      if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return
+      if (document.querySelector('dialog[open], [aria-modal="true"]')) return
+      event.preventDefault()
+      openSearch()
+    }
+    window.addEventListener("keydown", handleShortcut)
+    return () => window.removeEventListener("keydown", handleShortcut)
+  }, [isSettingsPage, isAIWorkbenchPreview, openSearch])
+
   // 设置页也保留全局透明 Dock，用户可以随时回到首页、媒体库、足迹或更多菜单。
   // 首页、详情页和沉浸式阅读器继续由页面自管导航，避免出现两个底部导航。
   const hasBottomNav = !isDetailPage && !isHomePage && !isImmersivePage
@@ -174,11 +213,11 @@ export function AppShell() {
 
       {/* Main Content Area with padding for bottom nav when present */}
       <main className={`min-h-0 flex-1 haven-scroll ${isSettingsPage || isHomePage ? 'overflow-hidden' : 'overflow-y-auto'} ${mainBottomInsetClass} ${shellSidebarClass}`}>
-        <Outlet />
+        <Outlet context={{ searchInputRef } satisfies ShellSearchOutlet} />
       </main>
 
       {/* Floating Bottom Center Navigation - Hidden on Detail Pages */}
-      {hasBottomNav && <HavenBottomNav />}
+      {hasBottomNav && <HavenBottomNav onSearch={openSearch} />}
     </div>
   )
 }

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react"
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { ChevronLeft, ChevronRight, Minus, Plus, Search, X } from "lucide-react"
 import { cn } from "@/lib/utils"
 import { PdfNavigation } from "./PdfNavigation"
@@ -8,9 +8,11 @@ import { TextLayer } from "pdfjs-dist/legacy/build/pdf.mjs"
 import type {
   PDFDocumentProxy,
   PDFPageProxy,
+  PageViewport,
   RenderTask,
   TextLayer as PdfTextLayer,
 } from "pdfjs-dist/legacy/build/pdf.mjs"
+import type { PdfOutlinePoint } from "../lib/pdf-outline"
 type TextContent = Awaited<ReturnType<PDFPageProxy["getTextContent"]>>
 import { destroyPdfDocument, loadPdfDocument, PdfReaderError, type PdfDocumentSource } from "../lib/pdf-document"
 import {
@@ -50,7 +52,30 @@ interface PdfReaderProps {
   source?: PdfDocumentSource
   restoreLocator?: (pageCount: number) => PdfInitialLocator | null
   onLocatorChange?: (locator: PdfReaderLocator) => void
+  /** Cancel a failed write retry before a new page, zoom, or source is rendered. */
+  onLocatorInvalidated?: () => void
   className?: string
+}
+
+interface PdfViewRequest {
+  page: number
+  zoom: number
+}
+
+interface PdfRenderedLayout {
+  requestId: number
+  document: PDFDocumentProxy
+  view: PdfViewRequest
+  stage: HTMLDivElement
+  viewport: PageViewport
+}
+
+interface PdfOutlinePlacement {
+  requestId: number
+  document: PDFDocumentProxy
+  view: PdfViewRequest
+  point: PdfOutlinePoint
+  consumed: boolean
 }
 
 type PdfState =
@@ -62,7 +87,7 @@ type PdfSearchUiState =
   | { status: "idle" }
   | { status: "scanning"; scanned: number }
   | { status: "error"; message: string }
-  | { status: "done"; query: string; hits: PdfSearchHit[]; flat: Array<{ pageNumber: number; occurrence: number }>; totalMatches: number; activeIndex: number }
+  | { status: "done"; query: string; hits: PdfSearchHit[]; flat: Array<{ pageNumber: number; occurrence: number }>; totalMatches: number; activeIndex: number; outlineIntent: number }
 
 const MAX_CANVAS_PIXELS = 16_000_000
 const MAX_CANVAS_SIDE = 8_192
@@ -74,6 +99,25 @@ function pdfScrollContainer(stage: HTMLElement): HTMLElement {
     parent = parent.parentElement
   }
   return (document.scrollingElement ?? document.documentElement) as HTMLElement
+}
+
+/** Apply a PDF-space point using the same rotated/cropped viewport as the canvas. */
+function placePdfOutlinePoint(stage: HTMLDivElement, horizontal: HTMLDivElement, viewport: PageViewport, point: PdfOutlinePoint) {
+  const vertical = pdfScrollContainer(stage)
+  const stageRect = stage.getBoundingClientRect()
+  const horizontalRect = horizontal.getBoundingClientRect()
+  const verticalRect = vertical.getBoundingClientRect()
+  if (!(stageRect.width > 0 && stageRect.height > 0 && horizontal.clientWidth > 0
+    && vertical.clientHeight > 0 && viewport.width > 0 && viewport.height > 0)) return
+  const [x, y] = viewport.convertToViewportPoint(point.x, point.y)
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return
+  const left = horizontal.scrollLeft + stageRect.left - horizontalRect.left
+    + Math.max(0, Math.min(1, x / viewport.width)) * stageRect.width
+  const top = vertical.scrollTop + stageRect.top - verticalRect.top
+    + Math.max(0, Math.min(1, y / viewport.height)) * stageRect.height
+  if (!Number.isFinite(left) || !Number.isFinite(top)) return
+  horizontal.scrollLeft = Math.max(0, left)
+  vertical.scrollTop = Math.max(0, top)
 }
 
 /**
@@ -162,12 +206,13 @@ function readablePdfError(error: unknown, fallback: string): HavenErrorType {
  * or raster memory. The text layer and per-page text cache are rebuilt per
  * document and bounded the same way.
  */
-export function PdfReader({ bytes, source, mediaItemId, restoreLocator, onLocatorChange, className }: PdfReaderProps) {
+export function PdfReader({ bytes, source, mediaItemId, restoreLocator, onLocatorChange, onLocatorInvalidated, className }: PdfReaderProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const stageRef = useRef<HTMLDivElement>(null)
   const pageScrollRef = useRef<HTMLDivElement>(null)
   const textLayerRef = useRef<HTMLDivElement>(null)
   const renderedTextRef = useRef<{
+    requestId: number
     page: number
     layer: PdfTextLayer
     index: PdfPageTextIndex
@@ -179,6 +224,11 @@ export function PdfReader({ bytes, source, mediaItemId, restoreLocator, onLocato
   const requestRef = useRef(0)
   const restoreLocatorRef = useRef(restoreLocator)
   const locatorChangeRef = useRef(onLocatorChange)
+  const locatorInvalidatedRef = useRef(onLocatorInvalidated)
+  const requestedViewRef = useRef<PdfViewRequest | null>(null)
+  const renderedLayoutRef = useRef<PdfRenderedLayout | null>(null)
+  const outlinePlacementRef = useRef<PdfOutlinePlacement | null>(null)
+  const outlineIntentRef = useRef(0)
   const pageTextCacheRef = useRef(new Map<number, string>())
   const searchAbortRef = useRef<AbortController | null>(null)
   const [zoom, setZoom] = useState(1)
@@ -190,13 +240,38 @@ export function PdfReader({ bytes, source, mediaItemId, restoreLocator, onLocato
   const [textLayerVersion, setTextLayerVersion] = useState(0)
   const [searchRects, setSearchRects] = useState<Array<{ left: number; top: number; width: number; height: number }>>([])
 
+  const applyOutlinePlacement = useCallback(() => {
+    const target = outlinePlacementRef.current
+    const layout = renderedLayoutRef.current
+    const horizontal = pageScrollRef.current
+    if (!target || target.consumed || !layout || !horizontal || !horizontal.contains(layout.stage)
+      || stageRef.current !== layout.stage || target.view !== layout.view || target.view !== requestedViewRef.current
+      || target.document !== layout.document || target.document !== documentRef.current
+      || target.requestId !== layout.requestId || target.requestId !== requestRef.current) return
+    // A failed measurement falls back to page top; do not retry on later resizes
+    // or scrolls that may belong to the reader's next action.
+    target.consumed = true
+    placePdfOutlinePoint(layout.stage, horizontal, layout.viewport, target.point)
+  }, [])
+
   useEffect(() => {
     restoreLocatorRef.current = restoreLocator
   }, [restoreLocator])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     locatorChangeRef.current = onLocatorChange
-  }, [onLocatorChange])
+    locatorInvalidatedRef.current = onLocatorInvalidated
+  }, [onLocatorChange, onLocatorInvalidated])
+
+  useLayoutEffect(() => () => {
+    // Revoke the old search as soon as the source changes or the reader closes.
+    searchAbortRef.current?.abort()
+    searchAbortRef.current = null
+    requestedViewRef.current = null
+    renderedLayoutRef.current = null
+    outlinePlacementRef.current = null
+    locatorInvalidatedRef.current?.()
+  }, [bytes, source, mediaItemId])
 
   useEffect(() => {
     if (state.status !== "ready") return
@@ -223,9 +298,8 @@ export function PdfReader({ bytes, source, mediaItemId, restoreLocator, onLocato
     setSearchQuery("")
     setSearchState({ status: "idle" })
     setPageDraft("1")
-    pageTextCacheRef.current.clear()
-    searchAbortRef.current?.abort()
-    searchAbortRef.current = null
+    // The new document must never share a cache with an in-flight text request.
+    pageTextCacheRef.current = new Map()
 
     const abortController = new AbortController()
     let active = true
@@ -242,8 +316,10 @@ export function PdfReader({ bytes, source, mediaItemId, restoreLocator, onLocato
           document.numPages,
           restoreLocatorRef.current?.(document.numPages),
         )
-        setZoom(initialView?.zoom ?? 1)
-        setState({ status: "ready", document, page: initialView?.page ?? 1, numPages: document.numPages })
+        const view = { page: initialView?.page ?? 1, zoom: initialView?.zoom ?? 1 }
+        requestedViewRef.current = view
+        setZoom(view.zoom)
+        setState({ status: "ready", document, page: view.page, numPages: document.numPages })
       })
       .catch((error: unknown) => {
         if (!active || requestRef.current !== requestId) return
@@ -258,15 +334,13 @@ export function PdfReader({ bytes, source, mediaItemId, restoreLocator, onLocato
       textLayerTaskRef.current = null
       // 文档即将销毁：这是唯一有权按"当前任务"清理共享句柄的地方；页面级清理只碰
       // 本轮自己持有的任务，不会误清下一代任务。
-      searchAbortRef.current?.abort()
-      searchAbortRef.current = null
       const document = loadedDocument
       loadedDocument = null
       documentRef.current = null
       abortController.abort()
       void destroyPdfDocument(document)
     }
-  }, [bytes, source])
+  }, [bytes, source, mediaItemId])
 
   useEffect(() => {
     if (state.status !== "ready") return
@@ -274,6 +348,8 @@ export function PdfReader({ bytes, source, mediaItemId, restoreLocator, onLocato
     const stage = stageRef.current
     if (!canvas || !stage) return
     const requestId = requestRef.current
+    const requestedView = requestedViewRef.current
+    renderedLayoutRef.current = null
     let cancelled = false
     let page: PDFPageProxy | null = null
     // 本轮渲染自己持有的 PDF.js 任务。共享 ref 只用于"取消**当前**这一轮"：
@@ -312,7 +388,7 @@ export function PdfReader({ bytes, source, mediaItemId, restoreLocator, onLocato
         // every code unit came from, so no DOM geometry is read back here.
         const items = indexablePdfItems(textContent.items)
         const index = indexPdfPageText(items)
-        renderedTextRef.current = { page: state.page, layer: textLayer, index, items }
+        renderedTextRef.current = { requestId, page: state.page, layer: textLayer, index, items }
         setTextLayerVersion((version) => version + 1)
         return boundPdfPageText(index.text)
       } catch {
@@ -360,15 +436,28 @@ export function PdfReader({ bytes, source, mediaItemId, restoreLocator, onLocato
         // 没人能清掉这个已完成的全局句柄，而共享 ref 之后的清理也不该由旧一轮代劳。
         if (renderTaskRef.current === renderTask) renderTaskRef.current = null
         ownedRenderTask = null
-        // 文本提取属于这一段渲染：只有仍然是当前文档与当前请求时才继续。
-        const textContent = await page.getTextContent()
-        if (cancelled || requestRef.current !== requestId) return
-        const pageText = await buildTextLayer(viewport, textContent)
+        if (!cancelled && requestRef.current === requestId && requestedViewRef.current === requestedView
+          && requestedView?.page === state.page && requestedView.zoom === zoom) {
+          renderedLayoutRef.current = { requestId, document: state.document, view: requestedView, stage, viewport }
+          applyOutlinePlacement()
+        }
+        // The page is already readable. Text extraction/selection is optional:
+        // a text-worker rejection must not replace the rendered page with an
+        // error or prevent its page/zoom from being saved.
+        let pageText: string | null = null
+        try {
+          const textContent = await page.getTextContent()
+          if (cancelled || requestRef.current !== requestId) return
+          pageText = await buildTextLayer(viewport, textContent)
+        } catch {
+          // Keep the canvas and report a locator without a text anchor.
+        }
         let textAnchor: TextAnchorDto | null = null
         if (pageText && pageText.length >= 12) {
           textAnchor = { exact: pageText.slice(0, 200), prefix: null, suffix: null }
         }
-        if (!cancelled && requestRef.current === requestId) {
+        if (!cancelled && requestRef.current === requestId && requestedViewRef.current === requestedView
+          && requestedView?.page === state.page && requestedView.zoom === zoom) {
           locatorChangeRef.current?.({
             pageIndex: state.page - 1,
             pageCount: state.numPages,
@@ -403,13 +492,14 @@ export function PdfReader({ bytes, source, mediaItemId, restoreLocator, onLocato
       ownedTextLayer = null
       page = null
     }
-  }, [state, zoom])
+  }, [applyOutlinePlacement, state, zoom])
 
   useEffect(() => {
     setSearchRects([])
     const rendered = renderedTextRef.current
     const stage = stageRef.current
-    if (state.status !== "ready" || searchState.status !== "done" || !rendered || !stage) return
+    if (state.status !== "ready" || searchState.status !== "done"
+      || !rendered || rendered.requestId !== requestRef.current || !stage) return
     const hit = searchState.flat[searchState.activeIndex]
     if (!hit || hit.pageNumber !== state.page || rendered.page !== state.page) return
     const layer = rendered.layer
@@ -436,7 +526,9 @@ export function PdfReader({ bytes, source, mediaItemId, restoreLocator, onLocato
       width: rect.width,
       height: rect.height,
     })))
-    if (rectangles[0]) {
+    // Keep displaying the active match, but its late text layer must not
+    // scroll away from a newer explicit outline selection.
+    if (rectangles[0] && searchState.outlineIntent === outlineIntentRef.current) {
       const pageScroll = pageScrollRef.current
       if (pageScroll) {
         const pageScrollRect = pageScroll.getBoundingClientRect()
@@ -455,55 +547,92 @@ export function PdfReader({ bytes, source, mediaItemId, restoreLocator, onLocato
     return <div className={cn("flex min-h-[240px] items-center justify-center px-6 text-center text-sm", className)}>{state.error.message}</div>
   }
 
-  const setPage = (page: number, targetZoom?: number | null) => {
-    if (targetZoom != null) setZoom(clampPdfZoom(targetZoom))
+  const requestLocatorView = (page: number, zoom: number) => {
+    const previous = requestedViewRef.current
+    if (previous?.page === page && previous.zoom === zoom) return
+    requestedViewRef.current = { page, zoom }
+    locatorInvalidatedRef.current?.()
+  }
+
+  const adjustZoom = (delta: number) => {
+    const current = requestedViewRef.current
+    if (!current) return
+    const nextZoom = clampPdfZoom(Number((current.zoom + delta).toFixed(2)))
+    outlinePlacementRef.current = null
+    requestLocatorView(current.page, nextZoom)
+    setZoom(nextZoom)
+  }
+
+  const setPage = (page: number, targetZoom?: number | null, outlinePoint?: PdfOutlinePoint | null) => {
+    const current = requestedViewRef.current
+    if (!current || documentRef.current !== state.document) return
+    const requestedPage = clampPdfPage(page, state.numPages)
+    const requestedZoom = targetZoom != null ? clampPdfZoom(targetZoom) : current.zoom
+    requestLocatorView(requestedPage, requestedZoom)
+    const view = requestedViewRef.current
+    outlinePlacementRef.current = outlinePoint && view
+      ? { requestId: requestRef.current, document: state.document, view, point: outlinePoint, consumed: false }
+      : null
+    // null represents an explicit outline destination that uses page top.
+    if (outlinePoint !== undefined) outlineIntentRef.current += 1
+    if (targetZoom != null) setZoom(requestedZoom)
     const stage = stageRef.current
     if (stage) {
       pdfScrollContainer(stage).scrollTop = 0
       stage.scrollTop = 0
     }
     if (pageScrollRef.current) pageScrollRef.current.scrollLeft = 0
-    setState((current) => current.status === "ready"
-      ? clampPdfPage(page, current.numPages) === current.page ? current : { ...current, page: clampPdfPage(page, current.numPages) }
+    applyOutlinePlacement()
+    setState((current) => current.status === "ready" && current.document === state.document && requestedPage !== current.page
+      ? { ...current, page: requestedPage }
       : current)
+    return requestedPage
   }
 
   const commitPageDraft = () => {
     const parsed = Number.parseInt(pageDraft, 10)
-    if (Number.isFinite(parsed) && parsed >= 1) {
-      setPage(parsed)
-    } else {
-      setPageDraft(String(state.page))
-    }
-  }
-
-  const getTextForPage = async (pageNumber: number): Promise<string> => {
-    // The rendered page is indexed from the text items its text layer was
-    // built from, so the highlight can map matches straight onto textDivs.
-    const rendered = renderedTextRef.current
-    if (pageNumber === state.page && rendered?.page === pageNumber) {
-      return rendered.index.text
-    }
-    const cached = pageTextCacheRef.current.get(pageNumber)
-    if (cached !== undefined) return cached
-    const page = await state.document.getPage(pageNumber)
-    try {
-      const content = await page.getTextContent()
-      const index = indexPdfPageText(indexablePdfItems(content.items))
-      const text = boundPdfPageText(index.text)
-      pageTextCacheRef.current.set(pageNumber, text)
-      return text
-    } finally {
-      page.cleanup()
-    }
+    const page = Number.isFinite(parsed) && parsed >= 1 ? setPage(parsed) : state.page
+    // A clamped jump may leave state.page unchanged; still replace the draft.
+    if (page !== undefined) setPageDraft(String(page))
   }
 
   const runSearch = async () => {
     const query = searchQuery.trim()
-    if (!query) return
+    const document = state.document
+    if (!query || documentRef.current !== document) return
+    outlinePlacementRef.current = null
+    const outlineIntent = outlineIntentRef.current
     searchAbortRef.current?.abort()
     const controller = new AbortController()
     searchAbortRef.current = controller
+    const cache = pageTextCacheRef.current
+    const isCurrentSearch = () => !controller.signal.aborted && searchAbortRef.current === controller
+      && documentRef.current === document && pageTextCacheRef.current === cache
+
+    const getTextForPage = async (pageNumber: number): Promise<string> => {
+      if (!isCurrentSearch()) return ""
+      // The rendered page is indexed from its own text layer so highlights can
+      // map matches straight onto textDivs.
+      const rendered = renderedTextRef.current
+      if (pageNumber === state.page && rendered?.page === pageNumber && rendered.requestId === requestRef.current) {
+        return rendered.index.text
+      }
+      const cached = cache.get(pageNumber)
+      if (cached !== undefined) return cached
+      const page = await document.getPage(pageNumber)
+      try {
+        if (!isCurrentSearch()) return ""
+        const content = await page.getTextContent()
+        if (!isCurrentSearch()) return ""
+        const index = indexPdfPageText(indexablePdfItems(content.items))
+        const text = boundPdfPageText(index.text)
+        cache.set(pageNumber, text)
+        return text
+      } finally {
+        page.cleanup()
+      }
+    }
+
     setSearchState({ status: "scanning", scanned: 0 })
     try {
       const hits = await searchPdfPages({
@@ -512,15 +641,16 @@ export function PdfReader({ bytes, source, mediaItemId, restoreLocator, onLocato
         getPageText: getTextForPage,
         signal: controller.signal,
         onProgress: (scanned) => {
+          if (!isCurrentSearch()) return
           setSearchState((current) => current.status === "scanning" ? { ...current, scanned } : current)
         },
       })
-      if (controller.signal.aborted) return
+      if (!isCurrentSearch()) return
       const flat = flattenPdfSearchHits(hits)
-      setSearchState({ status: "done", query: normalizePdfQuery(query), hits, flat, totalMatches: flat.length, activeIndex: 0 })
-      if (flat[0]) setPage(flat[0].pageNumber)
+      setSearchState({ status: "done", query: normalizePdfQuery(query), hits, flat, totalMatches: flat.length, activeIndex: 0, outlineIntent })
+      if (flat[0] && outlineIntentRef.current === outlineIntent) setPage(flat[0].pageNumber)
     } catch {
-      if (!controller.signal.aborted) {
+      if (isCurrentSearch()) {
         setSearchState({ status: "error", message: "页面文本读取失败，请重新搜索。" })
       }
     }
@@ -529,7 +659,7 @@ export function PdfReader({ bytes, source, mediaItemId, restoreLocator, onLocato
   const jumpSearchHit = (delta: number) => {
     if (searchState.status !== "done" || searchState.flat.length === 0) return
     const nextIndex = (searchState.activeIndex + delta + searchState.flat.length) % searchState.flat.length
-    setSearchState({ ...searchState, activeIndex: nextIndex })
+    setSearchState({ ...searchState, activeIndex: nextIndex, outlineIntent: outlineIntentRef.current })
     setPage(searchState.flat[nextIndex].pageNumber)
   }
 
@@ -565,10 +695,11 @@ export function PdfReader({ bytes, source, mediaItemId, restoreLocator, onLocato
           onChange={(event) => setPageDraft(event.target.value)}
           onBlur={commitPageDraft}
           onKeyDown={(event) => {
-            if (event.key === "Enter") {
-              event.currentTarget.blur()
-              commitPageDraft()
-            }
+            const { isComposing, keyCode } = event.nativeEvent
+            if (event.key !== "Enter" || isComposing || keyCode === 229) return
+            event.preventDefault()
+            // Blur is the single commit path for both keyboard and pointer input.
+            event.currentTarget.blur()
           }}
           aria-label="跳转到指定页"
           className="w-[54px] rounded-md border border-current/15 bg-transparent px-1 py-0.5 text-center tabular-nums outline-none focus:border-primary/50"
@@ -576,13 +707,16 @@ export function PdfReader({ bytes, source, mediaItemId, restoreLocator, onLocato
         <span className="opacity-60">/ {state.numPages} 页</span>
         <button type="button" onClick={() => setPage(Math.min(state.numPages, state.page + 1))} disabled={state.page >= state.numPages} aria-label="下一页" className="rounded-full p-1.5 transition-colors hover:bg-current/10 disabled:opacity-30"><ChevronRight className="h-4 w-4" /></button>
         <span className="mx-1 h-4 w-px bg-current/15" aria-hidden="true" />
-        <button type="button" onClick={() => setZoom((value) => clampPdfZoom(Number((value - PDF_ZOOM_STEP).toFixed(2))))} disabled={zoom <= MIN_PDF_ZOOM} aria-label="缩小 PDF" className="rounded-full p-1.5 transition-colors hover:bg-current/10 disabled:opacity-30"><Minus className="h-4 w-4" /></button>
+        <button type="button" onClick={() => adjustZoom(-PDF_ZOOM_STEP)} disabled={zoom <= MIN_PDF_ZOOM} aria-label="缩小 PDF" className="rounded-full p-1.5 transition-colors hover:bg-current/10 disabled:opacity-30"><Minus className="h-4 w-4" /></button>
         <span className="min-w-[42px] text-center tabular-nums">{Math.round(zoom * 100)}%</span>
-        <button type="button" onClick={() => setZoom((value) => clampPdfZoom(Number((value + PDF_ZOOM_STEP).toFixed(2))))} disabled={zoom >= MAX_PDF_ZOOM} aria-label="放大 PDF" className="rounded-full p-1.5 transition-colors hover:bg-current/10 disabled:opacity-30"><Plus className="h-4 w-4" /></button>
+        <button type="button" onClick={() => adjustZoom(PDF_ZOOM_STEP)} disabled={zoom >= MAX_PDF_ZOOM} aria-label="放大 PDF" className="rounded-full p-1.5 transition-colors hover:bg-current/10 disabled:opacity-30"><Plus className="h-4 w-4" /></button>
         <span className="mx-1 h-4 w-px bg-current/15" aria-hidden="true" />
         <button
           type="button"
-          onClick={() => setSearchOpen((open) => !open)}
+          onClick={() => {
+            if (searchOpen) clearSearch()
+            setSearchOpen(!searchOpen)
+          }}
           aria-label={searchOpen ? "关闭全文搜索" : "打开全文搜索"}
           aria-expanded={searchOpen}
           className={cn(

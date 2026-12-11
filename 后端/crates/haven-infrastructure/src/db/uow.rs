@@ -1999,6 +1999,25 @@ struct SqliteStorageTx<'a> {
 }
 
 impl haven_application::services::storage_location::StorageTxPorts for SqliteStorageTx<'_> {
+    fn is_series_location(
+        &self,
+        id: haven_domain::ids::StorageLocationId,
+    ) -> Result<bool, AppError> {
+        crate::scanner::series::is_series_location(self.tx, id)
+    }
+    fn mark_series_location(
+        &self,
+        id: haven_domain::ids::StorageLocationId,
+    ) -> Result<(), AppError> {
+        self.tx
+            .execute(
+                "INSERT INTO local_series_locations(location_id) VALUES(?1)",
+                [id.to_string()],
+            )
+            .map_err(|e| tx_err("登记剧集目录失败", e))?;
+        Ok(())
+    }
+
     fn load_location(
         &self,
         id: haven_domain::ids::StorageLocationId,
@@ -2156,8 +2175,13 @@ impl haven_application::services::storage_location::StorageTxPorts for SqliteSto
     fn purge_location_content(
         &self,
         storage_location_id: haven_domain::ids::StorageLocationId,
+        forget_legacy_hls_records: bool,
     ) -> Result<(), AppError> {
-        crate::db::storage_content::purge_location_content(self.tx, storage_location_id)
+        crate::db::storage_content::purge_location_content(
+            self.tx,
+            storage_location_id,
+            forget_legacy_hls_records,
+        )
     }
 
     fn delete_location(&self, id: haven_domain::ids::StorageLocationId) -> Result<bool, AppError> {

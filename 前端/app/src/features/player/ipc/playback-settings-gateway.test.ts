@@ -10,7 +10,7 @@ describe("playback settings gateway", () => {
     expect(playbackRateToNumber("two")).toBe(2)
   })
 
-  it("keeps automatic next enabled in the safe default", () => {
+  it("keeps automatic next enabled in the confirmed initial default", () => {
     expect(DEFAULT_PLAYBACK_SETTINGS.autoNext).toBe(true)
   })
 })

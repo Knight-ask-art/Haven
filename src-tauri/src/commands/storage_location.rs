@@ -77,11 +77,12 @@ pub async fn run_storage_location_disconnect(
 pub async fn run_storage_location_remove(
     state: &AppState,
     storage_location_id: String,
+    forget_legacy_hls_records: bool,
 ) -> Result<(), ErrorDto> {
     let id = parse_location_id(&storage_location_id)?;
     state
         .storage_location
-        .remove(id)
+        .remove_with_legacy_hls_confirmation(id, forget_legacy_hls_records)
         .await
         .map_err(|e| to_error_dto(&e))
 }
@@ -98,6 +99,7 @@ fn parse_location_id(raw: &str) -> Result<StorageLocationId, ErrorDto> {
 async fn run_pick_local_directory(
     state: &AppState,
     display_name: String,
+    series: bool,
 ) -> Result<StorageLocationId, ErrorDto> {
     if display_name.trim().chars().count() > MAX_DISPLAY_NAME_LEN {
         return Err(invalid_argument("显示名称过长（不超过 100 字符）"));
@@ -116,7 +118,15 @@ async fn run_pick_local_directory(
             retryable: false,
         });
     };
-    run_register_local(state, display_name, path).await
+    if series {
+        state
+            .storage_location
+            .add_local_with_series_mode(display_name, &path, true)
+            .await
+            .map_err(|e| to_error_dto(&e))
+    } else {
+        run_register_local(state, display_name, path).await
+    }
 }
 
 /// Native 目录选择 + 重新绑定（用户取消 → OPERATION_CANCELLED）。
@@ -160,9 +170,13 @@ pub async fn storage_location_list(
 pub async fn storage_location_pick_local_directory(
     state: State<'_, AppState>,
     display_name: String,
+    series: Option<bool>,
 ) -> Result<StorageLocationId, ErrorDto> {
     let state = (*state.inner()).clone();
-    run_blocking(move || async move { run_pick_local_directory(&state, display_name).await }).await
+    run_blocking(move || async move {
+        run_pick_local_directory(&state, display_name, series.unwrap_or(false)).await
+    })
+    .await
 }
 
 #[tauri::command]
@@ -194,11 +208,17 @@ pub async fn storage_location_remove<R: Runtime>(
     app: tauri::AppHandle<R>,
     state: State<'_, AppState>,
     storage_location_id: String,
+    forget_legacy_hls_records: Option<bool>,
 ) -> Result<(), ErrorDto> {
     let state = (*state.inner()).clone();
-    run_blocking(
-        move || async move { run_storage_location_remove(&state, storage_location_id).await },
-    )
+    run_blocking(move || async move {
+        run_storage_location_remove(
+            &state,
+            storage_location_id,
+            forget_legacy_hls_records.unwrap_or(false),
+        )
+        .await
+    })
     .await?;
 
     // Removal is a successful library mutation even when no scan task exists.

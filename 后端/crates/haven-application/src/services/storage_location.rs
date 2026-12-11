@@ -270,6 +270,8 @@ mod mapped_drive {
 
 /// 事务内可用的存储位置操作（P0-5：状态 + Resource 原子更新）。
 pub trait StorageTxPorts {
+    fn is_series_location(&self, id: StorageLocationId) -> Result<bool, AppError>;
+    fn mark_series_location(&self, id: StorageLocationId) -> Result<(), AppError>;
     fn load_location(&self, id: StorageLocationId) -> Result<Option<StorageLocation>, AppError>;
     fn load_all(&self) -> Result<Vec<StorageLocation>, AppError>;
     fn save_location(&self, location: &StorageLocation) -> Result<(), AppError>;
@@ -297,6 +299,7 @@ pub trait StorageTxPorts {
     fn purge_location_content(
         &self,
         storage_location_id: StorageLocationId,
+        forget_legacy_hls_records: bool,
     ) -> Result<(), AppError>;
     fn delete_location(&self, id: StorageLocationId) -> Result<bool, AppError>;
 }
@@ -344,6 +347,32 @@ impl StorageLocationService {
         display_name: String,
         path: &Path,
     ) -> Result<StorageLocationId, AppError> {
+        self.add_local_with_series_mode(display_name, path, false)
+            .await
+    }
+
+    /// A mode is chosen only when registering a NEW root. Never reinterpret a library with user state.
+    pub async fn add_local_with_series_mode(
+        &self,
+        display_name: String,
+        path: &Path,
+        series: bool,
+    ) -> Result<StorageLocationId, AppError> {
+        let existing_id = |id: StorageLocationId| -> Result<StorageLocationId, AppError> {
+            self.uow.run(&|tx| {
+                if tx.is_series_location(id)? == series {
+                    Ok(())
+                } else {
+                    Err(AppError::new(
+                        "INVALID_ARGUMENT",
+                        haven_common::ErrorKind::Validation,
+                        "该目录已用另一种模式登记。请保留原有记录，选择一个尚未登记的目录。",
+                        false,
+                    ))
+                }
+            })?;
+            Ok(id)
+        };
         let normalized = validate_local_path(path)?;
         let normalized_str = normalized.to_string_lossy().into_owned();
 
@@ -353,7 +382,7 @@ impl StorageLocationService {
                 continue;
             }
             if local_paths_equivalent(&existing.root_ref, &normalized_str)? {
-                return Ok(existing.id);
+                return existing_id(existing.id);
             }
         }
 
@@ -361,7 +390,15 @@ impl StorageLocationService {
         let location = StorageLocation {
             id: StorageLocationId::new(),
             provider_type: StorageProviderType::Local,
-            display_name: if display_name.trim().is_empty() {
+            display_name: if series {
+                format!(
+                    "剧集 · {}",
+                    normalized
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("本地目录")
+                )
+            } else if display_name.trim().is_empty() {
                 normalized
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
@@ -377,6 +414,9 @@ impl StorageLocationService {
         };
         match self.uow.run(&|tx| {
             tx.save_location(&location)?;
+            if series {
+                tx.mark_series_location(location.id)?;
+            }
             Ok(())
         }) {
             Ok(()) => Ok(location.id),
@@ -389,7 +429,7 @@ impl StorageLocationService {
                     if existing.provider_type == StorageProviderType::Local
                         && local_paths_equivalent(&existing.root_ref, &normalized_str)?
                     {
-                        return Ok(existing.id);
+                        return existing_id(existing.id);
                     }
                 }
                 Err(original)
@@ -501,11 +541,23 @@ impl StorageLocationService {
     /// 移除位置：删除应用内绑定与**全部派生索引**（资源 + 仅由该位置派生的孤儿内容链
     /// + 关联用户状态，**同一事务**，P0-5）；不触碰用户原始文件（选错目录可整体撤销）。
     pub async fn remove(&self, id: StorageLocationId) -> Result<(), AppError> {
+        self.remove_with_legacy_hls_confirmation(id, false).await
+    }
+
+    /// A second, explicit confirmation may discard the index of old HLS copies
+    /// whose task was previously removed. It never authorizes any disk action.
+    pub async fn remove_with_legacy_hls_confirmation(
+        &self,
+        id: StorageLocationId,
+        forget_legacy_hls_records: bool,
+    ) -> Result<(), AppError> {
         self.uow.run(&|tx| {
-            let Some(_) = tx.load_location(id)? else {
+            let Some(location) = tx.load_location(id)? else {
                 return Err(not_found());
             };
-            tx.purge_location_content(id)?;
+            let forget =
+                forget_legacy_hls_records && location.provider_type == StorageProviderType::Local;
+            tx.purge_location_content(id, forget)?;
             tx.delete_location(id)?;
             Ok(())
         })

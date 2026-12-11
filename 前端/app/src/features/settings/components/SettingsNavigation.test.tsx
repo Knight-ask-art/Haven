@@ -63,3 +63,59 @@ describe("设置导航与真实能力搜索", () => {
     expect(screen.queryByRole("button", { name: /收起|隐藏侧栏/ })).toBeNull()
   })
 })
+
+describe("D09：输入法拥有选词期间的 Enter 和 Escape", () => {
+  it.each([
+    ["React composition", true, {}],
+    ["native isComposing", false, { isComposing: true }],
+    ["Windows IME keyCode 229", false, { keyCode: 229 }],
+  ] as const)("%s：确认候选不会定位设置，普通回车仍定位", (_signal, composition, flags) => {
+    const selectSection = vi.fn()
+    const selectFeature = vi.fn()
+    render(<SettingsNavigation activeId="sources" onSelectSection={selectSection} onSelectFeature={selectFeature} />)
+    const input = screen.getByRole<HTMLInputElement>("textbox", { name: "搜索设置" })
+    input.focus()
+    if (composition) fireEvent.compositionStart(input)
+    fireEvent.change(input, { target: { value: "字号" } })
+
+    const notPrevented = fireEvent.keyDown(input, { key: "Enter", ...flags })
+    expect(selectFeature).not.toHaveBeenCalled()
+    expect(selectSection).not.toHaveBeenCalled()
+    expect(input.value).toBe("字号")
+    expect(document.activeElement).toBe(input)
+    expect(notPrevented).toBe(true)
+
+    if (composition) fireEvent.compositionEnd(input, { data: "字号" })
+    expect(fireEvent.keyDown(input, { key: "Enter" })).toBe(false)
+    expect(selectFeature).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      section: "reading", featureId: "reading.typography",
+    }))
+    expect(input.value).toBe("")
+  })
+
+  it.each([
+    ["React composition", true, {}],
+    ["native isComposing", false, { isComposing: true }],
+    ["Windows IME keyCode 229", false, { keyCode: 229 }],
+  ] as const)("%s：取消候选不清空、不失焦，普通 Escape 仍清空", (_signal, composition, flags) => {
+    const selectSection = vi.fn()
+    const selectFeature = vi.fn()
+    render(<SettingsNavigation activeId="sources" onSelectSection={selectSection} onSelectFeature={selectFeature} />)
+    const input = screen.getByRole<HTMLInputElement>("textbox", { name: "搜索设置" })
+    input.focus()
+    if (composition) fireEvent.compositionStart(input)
+    fireEvent.change(input, { target: { value: "字号" } })
+
+    const notPrevented = fireEvent.keyDown(input, { key: "Escape", ...flags })
+    expect(selectFeature).not.toHaveBeenCalled()
+    expect(selectSection).not.toHaveBeenCalled()
+    expect(input.value).toBe("字号")
+    expect(document.activeElement).toBe(input)
+    expect(notPrevented).toBe(true)
+
+    if (composition) fireEvent.compositionEnd(input)
+    expect(fireEvent.keyDown(input, { key: "Escape" })).toBe(false)
+    expect(input.value).toBe("")
+    expect(document.activeElement).not.toBe(input)
+  })
+})

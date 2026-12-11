@@ -117,15 +117,14 @@ impl HistoryService {
     }
 
     async fn playback_history_enabled(&self) -> bool {
-        let Ok(snapshot) = self.settings.get(SettingsSection::Privacy).await else {
-            // 设置读取失败时保持升级前行为，避免静默丢失用户的历史记录；下一次
-            // Session 打开仍会重试读取设置。
-            return true;
-        };
-        match snapshot.value {
-            SettingsValue::Privacy(value) => value.playback_history,
-            _ => true,
-        }
+        // 读取失败或分区异常时无法确认用户是否关闭了历史，不写入；
+        // 下次打开会重新读取。正常读取返回的默认值和旧格式仍按设置契约处理。
+        self.settings
+            .get(SettingsSection::Privacy)
+            .await
+            .is_ok_and(|snapshot| {
+                matches!(snapshot.value, SettingsValue::Privacy(value) if value.playback_history)
+            })
     }
 
     /// 标记完成（Session 结束时调用）。

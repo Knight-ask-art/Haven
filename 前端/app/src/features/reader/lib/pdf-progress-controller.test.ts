@@ -135,6 +135,123 @@ describe("pdf-progress-controller", () => {
     ))).toEqual([1, 1])
   })
 
+  it("automatically retries one transient save while the PDF stays on the same page", async () => {
+    vi.useFakeTimers()
+    try {
+      const save = vi.fn<(request: ProgressSaveRequest) => Promise<ProgressSaveResult>>()
+        .mockRejectedValueOnce(new HavenError({ code: "DATABASE_ERROR", userMessage: "temporary write failure", retryable: true }))
+        .mockResolvedValueOnce({ revision: "recovered" })
+      const controller = createPdfProgressController({ session: fakeSession(), save, throttleMs: 100 })
+      controller.locatorChange({ pageIndex: 3, pageCount: 10, zoom: 1.25 })
+      await vi.advanceTimersByTimeAsync(100)
+      expect(save).toHaveBeenCalledTimes(1)
+      await vi.advanceTimersByTimeAsync(1500)
+      expect(save).toHaveBeenCalledTimes(2)
+      expect(save.mock.calls[1][0]).toEqual(save.mock.calls[0][0])
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(save).toHaveBeenCalledTimes(2)
+      await controller.cleanup()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("does not retry indefinitely, bypass a revision, or retry a non-retryable error", async () => {
+    vi.useFakeTimers()
+    try {
+      const transient = new HavenError({ code: "DATABASE_ERROR", userMessage: "temporary write failure", retryable: true })
+      const permanent = new HavenError({ code: "INVALID_ARGUMENT", userMessage: "invalid locator", retryable: false })
+      const save = vi.fn<(request: ProgressSaveRequest) => Promise<ProgressSaveResult>>()
+        .mockRejectedValueOnce(transient).mockRejectedValueOnce(transient).mockRejectedValueOnce(permanent)
+      const controller = createPdfProgressController({ session: withProgress(pdfLocator(1, 1)), save, throttleMs: 100 })
+      controller.locatorChange({ pageIndex: 3, pageCount: 10, zoom: 1.25 })
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(save).toHaveBeenCalledTimes(2)
+      expect(save.mock.calls.map(([request]) => request.expectedRevision)).toEqual(["progress-rev-1", "progress-rev-1"])
+
+      controller.invalidateRetryView()
+      controller.locatorChange({ pageIndex: 5, pageCount: 10, zoom: 1.4 })
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(save).toHaveBeenCalledTimes(3)
+      expect(save.mock.calls[2][0].locator).toEqual(pdfLocator(5, 1.4))
+      await controller.cleanup()
+      expect(save).toHaveBeenCalledTimes(3)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("uses the newest queued locator rather than replaying the failed one", async () => {
+    vi.useFakeTimers()
+    try {
+      const save = vi.fn<(request: ProgressSaveRequest) => Promise<ProgressSaveResult>>()
+        .mockRejectedValueOnce(new HavenError({ code: "DATABASE_ERROR", userMessage: "temporary write failure", retryable: true }))
+        .mockResolvedValueOnce({ revision: "recovered" })
+        .mockResolvedValueOnce({ revision: "latest" })
+      const controller = createPdfProgressController({ session: withProgress(pdfLocator(1, 1)), save, throttleMs: 100 })
+      controller.locatorChange({ pageIndex: 3, pageCount: 10, zoom: 1.25 })
+      await vi.advanceTimersByTimeAsync(100)
+      controller.locatorChange({ pageIndex: 5, pageCount: 10, zoom: 1.4 })
+      await vi.advanceTimersByTimeAsync(1_500)
+      controller.locatorChange({ pageIndex: 6, pageCount: 10, zoom: 1.6 })
+      await controller.flushStrict()
+      expect(save.mock.calls.map(([request]) => [request.locator, request.expectedRevision])).toEqual([
+        [pdfLocator(3, 1.25), "progress-rev-1"],
+        [pdfLocator(5, 1.4), "progress-rev-1"],
+        [pdfLocator(6, 1.6), "recovered"],
+      ])
+      await controller.cleanup()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("cancels a scheduled retry at session close and ignores stale locator callbacks", async () => {
+    vi.useFakeTimers()
+    try {
+      const save = vi.fn<(request: ProgressSaveRequest) => Promise<ProgressSaveResult>>()
+        .mockRejectedValue(new HavenError({ code: "DATABASE_ERROR", userMessage: "temporary write failure", retryable: true }))
+      const controller = createPdfProgressController({ session: fakeSession(), save, throttleMs: 100 })
+      controller.locatorChange({ pageIndex: 3, pageCount: 10, zoom: 1.25 })
+      await vi.advanceTimersByTimeAsync(100)
+      await Promise.all([controller.cleanup(), controller.cleanup()])
+      controller.locatorChange({ pageIndex: 5, pageCount: 10, zoom: 1.4 })
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(save).toHaveBeenCalledTimes(1)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("drops a late failed request after replacement without triggering a stale refresh", async () => {
+    vi.useFakeTimers()
+    try {
+      let reject!: (error: HavenError) => void
+      const save = vi.fn((): Promise<ProgressSaveResult> => new Promise((_, rejectSave) => { reject = rejectSave }))
+      const retry = vi.fn()
+      const controller = createPdfProgressController({ session: fakeSession(), save, retry, throttleMs: 100 })
+      controller.locatorChange({ pageIndex: 3, pageCount: 10, zoom: 1.25 })
+      await vi.advanceTimersByTimeAsync(100)
+      const closing = controller.cleanup()
+      const replacementSave = vi.fn(async () => ({ revision: "replacement" }))
+      const replacement = createPdfProgressController({
+        session: { ...fakeSession("replacement"), mediaItemId: "other-item" },
+        save: replacementSave,
+        throttleMs: 100,
+      })
+      replacement.locatorChange({ pageIndex: 0, pageCount: 2, zoom: 1 })
+      reject(new HavenError({ code: "REVISION_CONFLICT", userMessage: "conflict", retryable: false }))
+      await closing
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(save).toHaveBeenCalledTimes(1)
+      expect(retry).not.toHaveBeenCalled()
+      expect(replacementSave).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ mediaItemId: "other-item" }))
+      await replacement.cleanup()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it("stops after a revision conflict and invokes retry once", async () => {
     const save = vi.fn(async (): Promise<ProgressSaveResult> => {
       throw new HavenError({ code: "REVISION_CONFLICT", userMessage: "conflict", retryable: false })

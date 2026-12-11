@@ -39,6 +39,7 @@ const CHUNK_SIZE: usize = 1024 * 1024;
 const DISK_SPACE_RESERVE_BYTES: u64 = 16 * 1024 * 1024;
 const SPACE_RECHECK_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_WORKER_RETRIES: u8 = 2;
+const HLS_DOWNLOAD_DIRECTORY: &str = "videos";
 /// 远端获取期间「最新进度」的落库与事件发布间隔（同时是取消/暂停状态轮询间隔）。
 /// 每块网络读取只更新内存里的最新值，不做每块数据库写入。
 const REMOTE_PROGRESS_FLUSH_INTERVAL: Duration = Duration::from_millis(100);
@@ -312,8 +313,105 @@ pub struct LocalDownloadRunner {
     remote: Arc<dyn RemoteAcquisitionPort>,
 }
 
-#[derive(Clone, Default)]
-pub struct LocalOfflineResourceFiles;
+#[derive(Clone)]
+pub struct LocalOfflineResourceFiles {
+    repos: Arc<SqliteRepositories>,
+}
+
+impl LocalOfflineResourceFiles {
+    pub fn new(repos: Arc<SqliteRepositories>) -> Self {
+        Self { repos }
+    }
+
+    async fn registered_path(
+        &self,
+        storage: &haven_domain::entities::StorageLocation,
+        resource: &Resource,
+    ) -> Result<PathBuf, AppError> {
+        if resource.mime_type.as_deref() != Some(haven_common::hls::PACKAGE_MIME) {
+            return registered_offline_path(storage, resource).await;
+        }
+        if storage.provider_type != StorageProviderType::Local
+            || resource.storage_location_id != Some(storage.id)
+            || resource.availability != Availability::OfflineAvailable
+            || resource.resource_type != haven_domain::enums::ResourceType::LocalFile
+        {
+            return Err(invalid_offline_path());
+        }
+        let ResourceLocator::LocalPath { path } = &resource.locator else {
+            return Err(invalid_offline_path());
+        };
+        let raw_path = Path::new(path);
+        let name = raw_path
+            .file_name()
+            .and_then(|value| value.to_str())
+            .ok_or_else(invalid_offline_path)?;
+        let task_id: DownloadTaskId = name
+            .strip_suffix(".hls.zip")
+            .and_then(|value| value.parse().ok())
+            .ok_or_else(invalid_offline_path)?;
+        let task = self
+            .repos
+            .download
+            .get(task_id)
+            .await?
+            .ok_or_else(invalid_offline_path)?;
+        if task.state != DownloadState::Completed
+            || task.target_storage_id != storage.id
+            || task.media_item_id != Some(resource.media_item_id)
+            || task.offline_resource_id != Some(resource.id)
+        {
+            return Err(invalid_offline_path());
+        }
+        let source = self
+            .repos
+            .resource
+            .get(task.source_resource_id)
+            .await?
+            .ok_or_else(invalid_offline_path)?;
+        if source.resource_type != haven_domain::enums::ResourceType::HlsStream
+            || source.media_item_id != resource.media_item_id
+            || !matches!(source.locator, ResourceLocator::Http { .. })
+        {
+            return Err(invalid_offline_path());
+        }
+        let root = Path::new(&storage.root_ref);
+        let derived = hls_output_path(root, task_id);
+        if !same_registered_path(raw_path, &derived) {
+            return Err(invalid_offline_path());
+        }
+        let canonical_root = fs::canonicalize(root)
+            .await
+            .map_err(|_| invalid_offline_path())?;
+        let canonical_file = canonicalize_offline_file(&derived).await?;
+        let expected = hls_output_path(&canonical_root, task_id);
+        if !same_registered_path(&canonical_file, &expected) {
+            return Err(invalid_offline_path());
+        }
+        if !fs::metadata(&canonical_file)
+            .await
+            .is_ok_and(|metadata| metadata.is_file())
+        {
+            return Err(invalid_offline_path());
+        }
+        Ok(canonical_file)
+    }
+}
+
+fn same_registered_path(left: &Path, right: &Path) -> bool {
+    let left = crate::local_path_identity(left);
+    let right = crate::local_path_identity(right);
+    if cfg!(windows) {
+        left.eq_ignore_ascii_case(&right)
+    } else {
+        left == right
+    }
+}
+
+fn hls_output_path(root: &Path, task_id: DownloadTaskId) -> PathBuf {
+    root.join(HLS_DOWNLOAD_DIRECTORY)
+        .join(format!("{task_id}.hls.zip"))
+}
 
 /// The result of promoting a downloaded file into the resource index.  The
 /// `created` bit is important for compensation: an existing valid offline
@@ -416,7 +514,7 @@ impl OfflineResourceFiles for LocalOfflineResourceFiles {
                 true,
             ));
         }
-        match registered_offline_path(storage, resource).await {
+        match self.registered_path(storage, resource).await {
             Ok(path) => {
                 let metadata = fs::metadata(path).await.map_err(|error| {
                     AppError::new(
@@ -447,7 +545,19 @@ impl OfflineResourceFiles for LocalOfflineResourceFiles {
         storage: &haven_domain::entities::StorageLocation,
         resource: &Resource,
     ) -> Result<(), AppError> {
-        let path = registered_offline_path(storage, resource).await?;
+        let path = match self.registered_path(storage, resource).await {
+            Ok(path) => path,
+            Err(error) if error.code().as_str() == "DOWNLOAD_OFFLINE_FILE_NOT_FOUND" => {
+                // This explicit cleanup action can forget an already absent
+                // copy, but not if its drive/path is temporarily unavailable.
+                return match self.is_available(storage, resource).await {
+                    Ok(false) => Ok(()),
+                    Ok(true) => Err(error),
+                    Err(unavailable) => Err(unavailable),
+                };
+            }
+            Err(error) => return Err(error),
+        };
         fs::remove_file(&path).await.map_err(|error| {
             AppError::new(
                 "DOWNLOAD_OFFLINE_DELETE_FAILED",
@@ -480,7 +590,7 @@ impl OfflineResourceFiles for LocalOfflineResourceFiles {
         storage: &haven_domain::entities::StorageLocation,
         resource: &Resource,
     ) -> Result<(), AppError> {
-        let path = registered_offline_path(storage, resource).await?;
+        let path = self.registered_path(storage, resource).await?;
         tokio::task::spawn_blocking(move || reveal_with_system(&path))
             .await
             .map_err(|error| {
@@ -1190,8 +1300,11 @@ impl LocalDownloadRunner {
         fs::create_dir_all(&offline_dir)
             .await
             .map_err(|error| io_failure(&error, "DOWNLOAD_DIRECTORY_UNAVAILABLE"))?;
-        let extension = resource_extension(resource);
-        let final_path = offline_dir.join(format!("{}.{}", task_id, extension));
+        let final_path = if resource.resource_type == haven_domain::enums::ResourceType::HlsStream {
+            hls_output_path(Path::new(&storage.root_ref), task_id)
+        } else {
+            offline_dir.join(format!("{}.{}", task_id, resource_extension(resource)))
+        };
         let part_path = offline_dir.join(format!("{}.part", task_id));
 
         // A previous successful run may have completed the file before the
@@ -2050,7 +2163,7 @@ fn validate_relative_object_path(path: &str) -> Result<(), ()> {
 
 fn download_category_dir(root: &Path, resource: &Resource) -> PathBuf {
     let category = match resource.resource_type {
-        haven_domain::enums::ResourceType::HlsStream => "videos",
+        haven_domain::enums::ResourceType::HlsStream => HLS_DOWNLOAD_DIRECTORY,
         haven_domain::enums::ResourceType::ComicArchive
         | haven_domain::enums::ResourceType::ImageSequence
         | haven_domain::enums::ResourceType::RemoteChapter
@@ -2106,27 +2219,7 @@ async fn registered_offline_path(
     let ResourceLocator::LocalPath { path } = &resource.locator else {
         return Err(invalid_offline_path());
     };
-    let canonical_file = fs::canonicalize(path).await.map_err(|error| {
-        AppError::new(
-            if error.kind() == std::io::ErrorKind::NotFound {
-                "DOWNLOAD_OFFLINE_FILE_NOT_FOUND"
-            } else {
-                "DOWNLOAD_OFFLINE_FILE_CHECK_FAILED"
-            },
-            if error.kind() == std::io::ErrorKind::NotFound {
-                ErrorKind::NotFound
-            } else {
-                ErrorKind::Io
-            },
-            if error.kind() == std::io::ErrorKind::NotFound {
-                "离线文件不存在"
-            } else {
-                "无法访问离线文件"
-            },
-            error.kind() != std::io::ErrorKind::NotFound,
-        )
-        .with_source(error)
-    })?;
+    let canonical_file = canonicalize_offline_file(Path::new(path)).await?;
     let root = Path::new(&storage.root_ref);
     let mut contained = false;
     for candidate in [
@@ -2145,19 +2238,37 @@ async fn registered_offline_path(
     if !contained {
         return Err(invalid_offline_path());
     }
-    let metadata = fs::metadata(&canonical_file).await.map_err(|error| {
-        AppError::new(
-            "DOWNLOAD_OFFLINE_FILE_NOT_FOUND",
-            ErrorKind::NotFound,
-            "离线文件不存在",
-            false,
-        )
-        .with_source(error)
-    })?;
+    let metadata = fs::metadata(&canonical_file)
+        .await
+        .map_err(offline_file_lookup_error)?;
     if !metadata.is_file() {
         return Err(invalid_offline_path());
     }
     Ok(canonical_file)
+}
+
+async fn canonicalize_offline_file(path: &Path) -> Result<PathBuf, AppError> {
+    fs::canonicalize(path)
+        .await
+        .map_err(offline_file_lookup_error)
+}
+
+fn offline_file_lookup_error(error: std::io::Error) -> AppError {
+    let missing = error.kind() == std::io::ErrorKind::NotFound;
+    let (code, kind, message) = if missing {
+        (
+            "DOWNLOAD_OFFLINE_FILE_NOT_FOUND",
+            ErrorKind::NotFound,
+            "离线文件不存在",
+        )
+    } else {
+        (
+            "DOWNLOAD_OFFLINE_FILE_CHECK_FAILED",
+            ErrorKind::Io,
+            "无法访问离线文件",
+        )
+    };
+    AppError::new(code, kind, message, !missing).with_source(error)
 }
 
 fn invalid_offline_path() -> AppError {
@@ -2923,7 +3034,7 @@ mod tests {
         let service = DownloadService::new(
             repos.clone(),
             runner.clone(),
-            Arc::new(LocalOfflineResourceFiles),
+            Arc::new(LocalOfflineResourceFiles::new(repos.clone())),
             Arc::new(NoopDownloadEventSink),
             settings_service(db.clone()),
             Arc::new(DownloadBatchService::new(repos.clone())),
@@ -2968,7 +3079,7 @@ mod tests {
         let retry_service = DownloadService::new(
             repos.clone(),
             retry_runner.clone(),
-            Arc::new(LocalOfflineResourceFiles),
+            Arc::new(LocalOfflineResourceFiles::new(repos.clone())),
             Arc::new(NoopDownloadEventSink),
             settings_service(db.clone()),
             Arc::new(DownloadBatchService::new(repos.clone())),
@@ -3780,7 +3891,8 @@ mod tests {
             created_at: now,
             updated_at: now,
         };
-        let files = LocalOfflineResourceFiles;
+        let db = Arc::new(crate::Db::open_in_memory().unwrap());
+        let files = LocalOfflineResourceFiles::new(Arc::new(SqliteRepositories::new(db)));
 
         let error = files
             .delete(&storage, &resource_for(&outside))

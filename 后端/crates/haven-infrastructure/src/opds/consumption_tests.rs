@@ -225,21 +225,36 @@ async fn registered_custom_epub_search_import_reader_and_download() {
             .unwrap(),
         urn_imported
     );
-    // Expired and revision-stale candidates require another search, with no request.
-    let handle = SourceImportService::candidate_source_id(&next_cards[1].work_id).unwrap();
-    assert_eq!(handle, source);
-    for cached in client.cached_entries.lock().unwrap().values_mut() {
-        cached.created -= std::time::Duration::from_secs(601);
-    }
+    // Start at the actual candidate's creation time and only advance the
+    // fixture client's cache clock. Subtracting 601s from an Instant can
+    // underflow on a Windows runner that has only recently booted.
+    let candidate = &next_cards[1].work_id;
+    let (candidate_source, cache_key) =
+        SourceImportService::candidate_validation_identity(candidate).unwrap();
+    assert_eq!(candidate_source, source);
+    let created = client.cached_entries.lock().unwrap()[&cache_key].created;
     let before_expiry = server.requests().len();
-    assert!(
-        importer
-            .assess_candidate(&next_cards[1].work_id)
-            .await
-            .is_err()
-    );
-    assert_eq!(server.requests().len(), before_expiry);
+    for seconds in [599, 600, 601] {
+        *client.test_candidate_cache_now.lock().unwrap() = Some(
+            created
+                .checked_add(std::time::Duration::from_secs(seconds))
+                .unwrap(),
+        );
+        let result = importer.assess_candidate(candidate).await;
+        if seconds == 599 {
+            result.expect("candidate remains fresh before the 600-second boundary");
+        } else {
+            let error = result
+                .err()
+                .expect("the cached candidate has reached its expiry");
+            assert_eq!(error.code().as_str(), "SOURCE_UNAVAILABLE");
+            assert_eq!(error.user_message(), "搜索候选已失效，请重新搜索");
+        }
+        assert_eq!(server.requests().len(), before_expiry);
+    }
+    // Keep the advanced clock for the subsequent search and revision check.
     let refreshed = participant.search("Book", 10, &|| false).await.unwrap();
+    assert_ne!(refreshed[1].work_id, *candidate);
     registry
         .update_custom_source(SourceUpdateRequest {
             source_id: source.clone(),

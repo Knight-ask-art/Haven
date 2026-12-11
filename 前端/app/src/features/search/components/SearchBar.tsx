@@ -3,6 +3,7 @@ import { Search, X } from "lucide-react"
 import { cn } from "@/lib/utils"
 
 export interface SearchBarProps {
+  inputRef?: React.Ref<HTMLInputElement>
   value?: string
   onChange?: (e: React.ChangeEvent<HTMLInputElement>) => void
   /** 输入法组合态变化：组词开始为 true，compositionEnd 为 false。 */
@@ -18,6 +19,7 @@ export interface SearchBarProps {
 }
 
 export function SearchBar({
+  inputRef,
   value,
   onChange,
   onCompositionChange,
@@ -40,6 +42,7 @@ export function SearchBar({
           <Search className="w-5 h-5 text-muted-foreground transition-colors group-focus-within:text-primary" />
         </div>
         <input
+          ref={inputRef}
           type="text"
           value={value}
           onChange={onChange}

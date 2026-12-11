@@ -89,7 +89,8 @@ pub(crate) async fn candidate(
         .ok_or_else(|| invalid_feed("搜索候选已过期，请重新搜索"))?;
     if !context.is_registered_custom_opds()
         || cached.context != context
-        || cached.created.elapsed() >= std::time::Duration::from_secs(600)
+        || client.candidate_cache_now().duration_since(cached.created)
+            >= std::time::Duration::from_secs(600)
     {
         return Err(opds_request_context_changed());
     }

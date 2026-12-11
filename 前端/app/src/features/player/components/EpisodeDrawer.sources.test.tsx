@@ -7,7 +7,7 @@ import { HavenError } from "@/lib/ipc/errors"
 import { useVideoSources } from "../hooks/useVideoSources"
 import { EpisodeDrawer } from "./EpisodeDrawer"
 
-const gateway = vi.hoisted(() => ({ getEdition: vi.fn(), loadAllEditionsByWork: vi.fn(), start: vi.fn(), cancel: vi.fn(), import: vi.fn(), matched: vi.fn() }))
+const gateway = vi.hoisted(() => ({ getEdition: vi.fn(), loadAllEditionsByWork: vi.fn(), start: vi.fn(), cancel: vi.fn(), import: vi.fn(), matched: vi.fn(), openEdition: vi.fn() }))
 vi.mock("@/features/media/ipc/edition-gateway", () => ({ getEdition: gateway.getEdition, loadAllEditionsByWork: gateway.loadAllEditionsByWork }))
 vi.mock("@/features/search/ipc/source-search-gateway", () => ({ startSourceSearch: gateway.start, cancelSourceSearch: gateway.cancel, importSourceWork: gateway.import }))
 vi.mock("@/features/player/hooks/useCastDiscovery", () => ({ useCastDiscovery: () => ({ devices: [], error: null }) }))
@@ -32,9 +32,9 @@ afterEach(cleanup)
 function Harness({ open = true }: { open?: boolean }) {
   const sources = useVideoSources("work", "a", "current")
   return <EpisodeDrawer isOpen={open} onClose={vi.fn()} episodes={[{ id: "current", number: 3, title: "第3集" }]} currentEpisodeId="current" onSelectEpisode={vi.fn()}
-    mediaTitle="愚者之夜" currentSourceLabel="来源a" sourceControls={{ ...sources, currentEditionId: "a", onMatched: gateway.matched }} />
+    mediaTitle="愚者之夜" currentSourceLabel="来源a" sourceControls={{ ...sources, currentEditionId: "a", onMatched: gateway.matched, openEdition: gateway.openEdition }} />
 }
-async function searchAlternatives() {
+async function searchAlternatives(extra?: WorkCardDto) {
   fireEvent.click(screen.getByRole("button", { name: "换源" }))
   await waitFor(() => expect(within(screen.getByRole("list", { name: "已入库播放来源" })).getAllByRole("button")).toHaveLength(1))
   fireEvent.click(screen.getByRole("button", { name: "查询其他来源" }))
@@ -42,7 +42,8 @@ async function searchAlternatives() {
   act(() => {
     emit({ operationId: "search-op", sequence: 1, at: "now", kind: "source_result", data: { sourceId: "tvmaze", works: [{ workId: "metadata-candidate-one", title: "资料" } as WorkCardDto] } } as SearchSourceEvent)
     emit({ operationId: "search-op", sequence: 2, at: "now", kind: "source_result", data: { sourceId: "cms10_ikun", works: [{ sourceImportable: true, workId: "cms10-source-candidate-cms10_ikun-42", title: "愚者之夜", releaseYear: 2026 } as WorkCardDto] } } as SearchSourceEvent)
-    emit({ operationId: "search-op", sequence: 3, at: "now", kind: "completed", data: { sourceId: null, works: [], code: null, message: null } })
+    if (extra) emit({ operationId: "search-op", sequence: 3, at: "now", kind: "source_result", data: { sourceId: "cms10_modu", works: [extra] } } as SearchSourceEvent)
+    emit({ operationId: "search-op", sequence: extra ? 4 : 3, at: "now", kind: "completed", data: { sourceId: null, works: [], code: null, message: null } })
   })
 }
 
@@ -112,4 +113,22 @@ it("marks the current provider by its authoritative source identity without impo
   expect(current.disabled).toBe(true)
   fireEvent.click(current)
   expect(gateway.import).not.toHaveBeenCalled()
+})
+
+
+it("keeps an already imported provider's edition link when this episode cannot be verified", async () => {
+  imported = true
+  gateway.getEdition.mockImplementation(async (id: string) => id === "b" ? { ...detail(id), items: [item("b1", "b", 1)] } : detail(id))
+  render(<Harness />)
+  await searchAlternatives({
+    sourceImportable: true, workId: "cms10-source-candidate-cms10_modu-42", title: "愚者之夜", releaseYear: 2026,
+    sourceReference: { sourceId: "cms10_modu", externalId: "42" },
+  } as WorkCardDto)
+  const recovery = await screen.findByRole("button", { name: "查看选集" })
+  const sources = screen.getByRole("list", { name: "已入库播放来源" })
+  expect(within(sources).queryByRole("button", { name: "来源b" })).toBeNull()
+  fireEvent.click(recovery)
+  expect(gateway.openEdition).toHaveBeenCalledExactlyOnceWith("b")
+  expect(gateway.import).not.toHaveBeenCalled()
+  expect(gateway.matched).not.toHaveBeenCalled()
 })

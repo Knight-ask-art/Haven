@@ -159,6 +159,14 @@ pub trait WorkRelationRepository: Send + Sync {
 
 #[async_trait]
 pub trait EditionRepository: Send + Sync {
+    /// Persisted opt-in local seasons only; unrelated editions keep their established sort key.
+    async fn local_season_numbers(
+        &self,
+        _work: WorkId,
+    ) -> Result<std::collections::HashMap<EditionId, u32>, AppError> {
+        Ok(Default::default())
+    }
+
     /// Authoritative import identity, when this edition has recorded provenance.
     async fn source_reference(&self, _id: EditionId) -> Result<Option<(String, String)>, AppError> {
         Ok(None)

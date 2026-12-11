@@ -7,6 +7,7 @@ import { cn } from "@/lib/utils"
 
 export interface VideoSourceControls {
   sources: EditionSummaryDto[]
+  knownEditions?: EditionSummaryDto[]
   currentEditionId: string | null
   error: string | null
   switching: boolean
@@ -75,14 +76,17 @@ export function VideoSourcePanel({ title, year, controls, onClose }: { title: st
     <ul className="mt-3 divide-y divide-neutral-200 dark:divide-neutral-700" aria-label="其他来源查询结果">
       {search.candidates.map((candidate) => {
         const reference = candidate.work.sourceReference
-        const imported = reference ? controls.sources.find((source) => source.sourceReference?.sourceId === reference.sourceId && source.sourceReference.externalId === reference.externalId) : undefined
-        const current = imported?.editionId === controls.currentEditionId
+        const imported = reference ? (controls.knownEditions ?? controls.sources).find((source) => source.sourceReference?.sourceId === reference.sourceId && source.sourceReference.externalId === reference.externalId) : undefined
+        const current = imported !== undefined && imported.editionId === controls.currentEditionId
+        const canSwitch = imported ? controls.sources.some((s) => s.editionId === imported.editionId) : false
         return <li key={`${candidate.index}:${candidate.work.workId}`} className="flex min-h-[64px] items-center justify-between gap-[16px] py-[14px]">
         <div className="min-w-0"><p className="break-words text-sm font-medium">{candidate.sourceId ? sourceDisplayName(candidate.sourceId) : "来源名称未提供"}</p>
         {(candidate.work.title !== title || candidate.work.releaseYear !== year) && <p className="mt-1 text-xs text-neutral-500 dark:text-neutral-400">{candidate.work.title}{candidate.work.releaseYear ? ` · ${candidate.work.releaseYear}` : " · 年份未明"}</p>}</div>
-        <button type="button" disabled={current || controls.switching || (!imported && search.operationId === null)}
-          className={actionClass}
-          onClick={() => { if (imported) void run(() => controls.select(imported.editionId)); else if (search.operationId) void run(() => controls.importAlternative(search.operationId!, candidate.index)) }}>{current ? "当前使用" : imported ? "切换已添加来源" : "添加并切换"}</button>
+        {imported && !current && !canSwitch && controls.openEdition
+          ? <button type="button" className={actionClass} onClick={() => controls.openEdition?.(imported.editionId)}>查看选集</button>
+          : <button type="button" disabled={current || controls.switching || (imported ? !canSwitch : search.operationId === null)}
+              className={actionClass}
+              onClick={() => { if (imported) void run(() => controls.select(imported.editionId)); else if (search.operationId) void run(() => controls.importAlternative(search.operationId!, candidate.index)) }}>{current ? "当前使用" : imported ? canSwitch ? "切换已添加来源" : "本集不可切换" : "添加并切换"}</button>}
       </li>})}
     </ul>
     {controls.switching && <p role="status" className="mt-3 text-xs">正在核对来源并读取对应选集…</p>}
@@ -90,7 +94,7 @@ export function VideoSourcePanel({ title, year, controls, onClose }: { title: st
     {(controls.error || search.error) && <div className="mt-[12px] flex flex-wrap gap-[12px]">
       {controls.reload && <button type="button" disabled={controls.loading || controls.switching} onClick={controls.reload} className={actionClass}>重新读取来源</button>}
       {controls.openSourceSettings && <button type="button" onClick={controls.openSourceSettings} className={actionClass}>管理来源</button>}
-      {controls.openEdition && controls.sources.filter((source) => source.editionId !== controls.currentEditionId).map((source) => <button key={source.editionId} type="button" onClick={() => controls.openEdition?.(source.editionId)} className={cn(actionClass, "h-auto min-h-[36px] max-w-full whitespace-normal [overflow-wrap:anywhere] py-[8px] text-left")}>查看{source.subtitle ?? "备选来源"}选集</button>)}
+      {controls.openEdition && (controls.knownEditions ?? controls.sources).filter((source) => source.editionId !== controls.currentEditionId && (source.sourceReference || controls.sources.some((candidate) => candidate.editionId === source.editionId))).map((source) => <button key={source.editionId} type="button" onClick={() => controls.openEdition?.(source.editionId)} className={cn(actionClass, "h-auto min-h-[36px] max-w-full whitespace-normal [overflow-wrap:anywhere] py-[8px] text-left")}>查看{source.subtitle ?? "备选来源"}选集</button>)}
     </div>}
     <p className="mt-[16px] border-t border-neutral-200 pt-[16px] text-[12px] text-neutral-500 dark:border-neutral-700 dark:text-neutral-400">切换后保留播放位置</p>
   </section>

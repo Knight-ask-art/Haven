@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react"
-import { useNavigate, useParams, useSearchParams } from "react-router"
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
+import { useLocation, useNavigate, useParams, useSearchParams } from "react-router"
 import {
   ArrowLeft,
   ChevronDown,
@@ -201,8 +201,27 @@ function getCategoryKey(value?: string): BrowseCategory {
   return value && value in CATEGORY_CONFIG ? value as BrowseCategory : DEFAULT_CATEGORY
 }
 
+interface QueryComposition {
+  owner: string | null
+  original: string
+  prefix: string
+  suffix: string
+}
+
+/** Only the native confirmation plus a still-valid selection can form a fallback commit. */
+function confirmedCompositionText(composition: QueryComposition, data: string, value: string): string | null {
+  if (!data) return null
+  if (value === data) return data
+  const { prefix, suffix } = composition
+  if (value.length >= prefix.length + suffix.length && value.startsWith(prefix) && value.endsWith(suffix)) {
+    return prefix + data + suffix
+  }
+  return null
+}
+
 export function LibraryBrowsePage() {
   const navigate = useNavigate()
+  const location = useLocation()
   const { category } = useParams<{ category?: string }>()
   const [searchParams, setSearchParams] = useSearchParams()
   const categoryKey = getCategoryKey(category)
@@ -331,7 +350,47 @@ export function LibraryBrowsePage() {
     }
     return result
   })
-  const [query, setQuery] = useState(() => searchParams.get("q") || "")
+  // URL 中的词是已提交值；输入框可以独立显示输入法的候选草稿。
+  const query = listQuery.query
+  const [queryDraft, setQueryDraft] = useState(query)
+  const queryOwner = `${categoryKey}\u0000${location.key}`
+  const ownerRef = useRef(queryOwner)
+  ownerRef.current = queryOwner
+  const composingQueryRef = useRef<QueryComposition | null>(null)
+  const endedCompositionRef = useRef<{ owner: string | null; data: string; text: string | null } | null>(null)
+  const compositionCommitRef = useRef<number | null>(null)
+  const lastSubmittedQueryRef = useRef(query)
+  const clearCompositionCommit = useCallback(() => {
+    if (compositionCommitRef.current !== null) window.clearTimeout(compositionCommitRef.current)
+    compositionCommitRef.current = null
+  }, [])
+  const cancelQueryComposition = useCallback(() => {
+    clearCompositionCommit()
+    // 保留已取消的组合身份，直到浏览器送完晚到的 compositionend / input。
+    if (composingQueryRef.current) composingQueryRef.current.owner = null
+    if (endedCompositionRef.current) endedCompositionRef.current.owner = null
+  }, [clearCompositionCommit])
+  useLayoutEffect(() => {
+    // 后退、链接导航或切换分类都优先于旧的候选词。
+    clearCompositionCommit()
+    lastSubmittedQueryRef.current = query
+    setQueryDraft(query)
+  }, [clearCompositionCommit, query, queryOwner])
+  useLayoutEffect(() => clearCompositionCommit, [clearCompositionCommit])
+
+  const submitQuery = (value: string) => {
+    setQueryDraft(value)
+    if (value === lastSubmittedQueryRef.current) return
+    lastSubmittedQueryRef.current = value
+    setSearchParams((prev) => {
+      const next = new URLSearchParams(prev)
+      if (value) next.set("q", value)
+      else next.delete("q")
+      return next
+    }, { replace: true })
+  }
+  const submitQueryRef = useRef(submitQuery)
+  submitQueryRef.current = submitQuery
   const [sortBy, setSortBy] = useState(() => searchParams.get("sort") || "最近添加")
   const [isFilterExpanded, setIsFilterExpanded] = useState(true)
   const previousCategoryRef = useRef(categoryKey)
@@ -341,7 +400,9 @@ export function LibraryBrowsePage() {
     if (previousCategoryRef.current !== categoryKey) {
       previousCategoryRef.current = categoryKey
       setFilters({})
-      setQuery("")
+      clearCompositionCommit()
+      lastSubmittedQueryRef.current = ""
+      setQueryDraft("")
       setSortBy("最近添加")
       setSearchParams((prev) => {
         const next = new URLSearchParams(prev)
@@ -351,7 +412,7 @@ export function LibraryBrowsePage() {
         return next
       }, { replace: true })
     }
-  }, [categoryKey, setSearchParams])
+  }, [clearCompositionCommit, categoryKey, setSearchParams])
 
   const syncParams = (nextFilters: Record<string, string>, nextQuery: string, nextSort: string) => {
     setSearchParams((prev) => {
@@ -493,16 +554,18 @@ export function LibraryBrowsePage() {
 
   const clearFilters = () => {
     setFilters({})
-    setQuery("")
+    cancelQueryComposition()
+    lastSubmittedQueryRef.current = ""
+    setQueryDraft("")
     setSortBy("最近添加")
     syncParams({}, "", "最近添加")
   }
 
-  // 默认展示针对该分类精选的前 4 组主要筛选条件
   // WorkCard exposes releaseYear and titles, but no file extension/genre/source
   // facts. Keep only filters whose predicates are backed by the production DTO.
   const productionSupported = new Set(["year", "letter"])
-  const supportedFilterGroups = isTauriRuntime()
+  const desktopFilters = isTauriRuntime()
+  const supportedFilterGroups = desktopFilters
     ? filterGroups.filter((group) => productionSupported.has(group.key))
     : filterGroups
   const yearOptions = (options: string[]) => {
@@ -511,9 +574,12 @@ export function LibraryBrowsePage() {
     return ["全部", ...Array.from(yearChoices).sort((a,b) => b-a).map(String), ...options.filter(v => v.endsWith("以前"))]
   }
   const searchingLaterPages = activeFilterCount > 0 && nextCursor !== null && !partialError
-  const visibleFilterGroups = isFilterExpanded
-    ? supportedFilterGroups
+  // 桌面只有年份和首字母；沿用演示的前四组会让「收起」什么都不收。
+  // 保留常用年份选项，自定义年份和首字母属于更多筛选。
+  const compactFilterGroups = desktopFilters
+    ? supportedFilterGroups.filter((group) => group.key === "year")
     : supportedFilterGroups.slice(0, 4)
+  const visibleFilterGroups = isFilterExpanded ? supportedFilterGroups : compactFilterGroups
 
   return (
     <div
@@ -547,22 +613,79 @@ export function LibraryBrowsePage() {
             <div className="flex h-11 w-full sm:w-[320px] md:w-[380px] items-center gap-[8px] rounded-full border border-black/10 dark:border-white/15 bg-black/5 dark:bg-white/5 px-[16px] backdrop-blur-xl shadow-sm transition-all focus-within:ring-2 focus-within:ring-primary/40 focus-within:bg-background">
               <Search size={18} className="shrink-0 text-muted-foreground" />
               <input
-                value={query}
+                value={queryDraft}
+                onCompositionStart={(event) => {
+                  clearCompositionCommit()
+                  endedCompositionRef.current = null
+                  const { value, selectionStart, selectionEnd } = event.currentTarget
+                  composingQueryRef.current = {
+                    owner: queryOwner,
+                    original: value,
+                    prefix: value.slice(0, selectionStart ?? value.length),
+                    suffix: value.slice(selectionEnd ?? value.length),
+                  }
+                }}
+                onCompositionEnd={(event) => {
+                  const composition = composingQueryRef.current
+                  composingQueryRef.current = null
+                  if (!composition) return
+                  const { data } = event
+                  const text = confirmedCompositionText(composition, data, event.currentTarget.value)
+                  const ended = { owner: composition.owner, data, text }
+                  endedCompositionRef.current = ended
+                  if (composition.owner !== queryOwner) return
+                  if (!data) {
+                    setQueryDraft(composition.original)
+                    return
+                  }
+                  if (text === null) return
+                  // 给末次 input 或路由变更一次处理机会；异步回调不再读取草稿。
+                  compositionCommitRef.current = window.setTimeout(() => {
+                    compositionCommitRef.current = null
+                    if (endedCompositionRef.current === ended && ended.owner === ownerRef.current) {
+                      submitQueryRef.current(text)
+                    }
+                  }, 0)
+                }}
                 onChange={(event) => {
-                  const nextQuery = event.target.value
-                  setQuery(nextQuery)
-                  syncParams(filters, nextQuery, sortBy)
+                  const nextQuery = event.currentTarget.value
+                  const nativeEvent = event.nativeEvent as InputEvent
+                  const composition = composingQueryRef.current
+                  const ended = endedCompositionRef.current
+                  const isIntermediateInput = nativeEvent.isComposing
+                    || nativeEvent.inputType === "insertCompositionText"
+                    || nativeEvent.inputType === "deleteCompositionText"
+                  if (composition?.owner === queryOwner || isIntermediateInput) {
+                    // 组合事件可能晚到，且 isComposing 已被浏览器置回 false。
+                    // 过期草稿不覆盖当前词，也不消费仍在等待确认的提交。
+                    if (composition ? composition.owner === queryOwner : !ended) setQueryDraft(nextQuery)
+                    else if (composition || ended?.owner !== queryOwner) setQueryDraft(query)
+                    return
+                  }
+                  const isConfirmedInput = nativeEvent.inputType === "insertFromComposition"
+                  const isStaleFinalInput = isConfirmedInput
+                    ? !ended || ended.owner !== queryOwner || !ended.data
+                    : ended && ended.owner !== queryOwner && !nativeEvent.inputType && nextQuery === ended.text
+                  // 普通 insertText 即使与刚确认的候选文字相同，也是新的输入。
+                  if (isStaleFinalInput) {
+                    setQueryDraft(query)
+                    return
+                  }
+                  endedCompositionRef.current = null
+                  composingQueryRef.current = null
+                  clearCompositionCommit()
+                  submitQuery(nextQuery)
                 }}
                 placeholder={categoryConfig.searchPlaceholder}
                 aria-label={`搜索${categoryConfig.title}`}
                 className="min-w-0 flex-1 bg-transparent text-sm text-foreground outline-none placeholder:text-muted-foreground/70"
               />
-              {query && (
+              {queryDraft && (
                 <button
                   type="button"
                   onClick={() => {
-                    setQuery("")
-                    syncParams(filters, "", sortBy)
+                    cancelQueryComposition()
+                    submitQuery("")
                   }}
                   aria-label="清除搜索"
                   className="text-muted-foreground hover:text-foreground transition-colors"
@@ -608,11 +731,12 @@ export function LibraryBrowsePage() {
               
               <button
                 type="button"
-                onClick={() => setIsFilterExpanded(!isFilterExpanded)}
+                onClick={() => setIsFilterExpanded((expanded) => !expanded)}
+                aria-expanded={isFilterExpanded}
                 className="flex items-center gap-1 text-xs font-semibold text-muted-foreground hover:text-foreground transition-colors px-3 py-1.5 rounded-full bg-black/5 dark:bg-white/5"
               >
-                <span>{isFilterExpanded ? "收起筛选" : "展开全部筛选"}</span>
-                {isFilterExpanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+                <span>{isFilterExpanded ? "收起更多筛选" : "展开更多筛选"}</span>
+                {isFilterExpanded ? <ChevronUp size={14} aria-hidden="true" /> : <ChevronDown size={14} aria-hidden="true" />}
               </button>
             </div>
           </div>
@@ -623,14 +747,16 @@ export function LibraryBrowsePage() {
                 <FilterRow label={group.label}
                   options={group.key === "year" ? yearOptions(group.options) : group.options}
                   value={filters[group.key]} onChange={(value) => updateFilter(group.key, value)} />
-                {group.key === "year" && <form className="mt-2 flex items-center gap-2" onSubmit={(event) => {
-                  event.preventDefault()
-                  const year = String(new FormData(event.currentTarget).get("browse-year") ?? "")
-                  if (/^[1-9]\d{3}$/.test(year)) updateFilter("year", year)
-                }}>
-                  <input aria-label="自定义年份" name="browse-year" inputMode="numeric" pattern="[1-9][0-9]{3}" placeholder="输入年份" required maxLength={4} className="w-24 rounded-lg border border-border px-2 py-1 text-xs" />
-                  <button type="submit" className="rounded-lg border border-border px-2 py-1 text-xs">筛选年份</button>
-                </form>}
+                {group.key === "year" && <div hidden={desktopFilters && !isFilterExpanded}>
+                  <form className="mt-2 flex items-center gap-2" onSubmit={(event) => {
+                    event.preventDefault()
+                    const year = String(new FormData(event.currentTarget).get("browse-year") ?? "")
+                    if (/^[1-9]\d{3}$/.test(year)) updateFilter("year", year)
+                  }}>
+                    <input aria-label="自定义年份" name="browse-year" inputMode="numeric" pattern="[1-9][0-9]{3}" placeholder="输入年份" required maxLength={4} className="w-24 rounded-lg border border-border px-2 py-1 text-xs" />
+                    <button type="submit" className="rounded-lg border border-border px-2 py-1 text-xs">筛选年份</button>
+                  </form>
+                </div>}
               </div>
             ))}
           </div>

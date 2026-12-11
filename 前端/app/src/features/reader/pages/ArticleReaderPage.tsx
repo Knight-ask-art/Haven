@@ -1,8 +1,8 @@
 import { useContentBack } from "@/features/session/lib/useContentBack"
 import { reportFirstContentRendered } from "@/features/onboarding/content-opened"
 import { useMarkerNavigation } from "@/features/markers/lib/use-marker-navigation"
-import { createElement, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
-import type { CSSProperties, KeyboardEvent, MouseEvent as ReactMouseEvent, ReactNode } from "react"
+import { createElement, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
+import type { CSSProperties, KeyboardEvent, ReactNode } from "react"
 import { useNavigate, useParams } from "react-router"
 import {
   ArrowLeft,
@@ -19,7 +19,8 @@ import {
 import { cn } from "@/lib/utils"
 import ReactMarkdown from "react-markdown"
 import { recordHistory } from "@/lib/havenState"
-import { getHavenClientMode, type HavenClientMode } from "@/lib/ipc/runtime"
+import { getHavenClient, getHavenClientMode, type HavenClientMode } from "@/lib/ipc/runtime"
+import type { HavenClient } from "@/lib/ipc/client"
 import { HavenError, toHavenError, type HavenError as HavenErrorType } from "@/lib/ipc/errors"
 import { useMediaSession } from "@/features/session/useMediaSession"
 import { StoredSourcePicker } from "@/features/session/components/StoredSourcePicker"
@@ -57,6 +58,7 @@ import { READING_FONT_CLASSES, READING_THEME_PRESENTATION, resolveReadingCustomA
 import { articleMarkerLocator, createMarker, deleteMarker, listMarkers } from "@/features/markers/ipc/marker-gateway"
 import type { MarkerDto, TextAnchorDto } from "@/lib/ipc/generated/wire"
 import {
+  ARTICLE_TEXT_ANCHOR_MAX_EXACT,
   buildArticleTextAnchor,
   buildArticleTextAnchorAtOffset,
   findParagraphText,
@@ -71,6 +73,40 @@ import {
 type ReaderTheme = "paper" | "warm" | "slate" | "dark" | "sepia" | "eyeCare" | "custom"
 type ReaderFont = "serif" | "sans" | "kai" | "heiti" | "fangsong" | "mianfei" | "custom"
 type LineHeight = "compact" | "comfortable" | "airy"
+type ArticleMarkerRead = {
+  scope: string
+  sessionId: string
+  stage: "loading" | "retrying" | "blocked" | "failed" | "ready"
+  retried?: boolean
+  showSuccess?: boolean
+}
+type ArticleBookmarkRetry =
+  | { kind: "save"; blockId: string | null; progression: number }
+  | { kind: "remove"; markerId: string }
+
+// A reader can unmount while an IPC write is still settling. Share only
+// in-flight completion tokens for the exact runtime client and MediaItem.
+type PendingArticleMarkerWrites = { count: number; onIdle: Set<() => void> }
+const pendingArticleMarkerWrites = new WeakMap<HavenClient, Map<string, PendingArticleMarkerWrites>>()
+const ARTICLE_MARKER_WRITE_WAIT_MS = 3000
+
+function waitForMarkerWrites(writes: PendingArticleMarkerWrites, signal: AbortSignal): Promise<boolean> {
+  if (signal.aborted) return Promise.resolve(false)
+  if (writes.count === 0) return Promise.resolve(true)
+  return new Promise(resolve => {
+    const finish = (completed: boolean) => {
+      clearTimeout(timer)
+      writes.onIdle.delete(completedWriting)
+      signal.removeEventListener("abort", cancel)
+      resolve(completed)
+    }
+    const completedWriting = () => finish(true)
+    const cancel = () => finish(false)
+    const timer = setTimeout(cancel, ARTICLE_MARKER_WRITE_WAIT_MS)
+    writes.onIdle.add(completedWriting)
+    signal.addEventListener("abort", cancel, { once: true })
+  })
+}
 
 interface ArticleNote {
   id: string
@@ -86,6 +122,20 @@ interface ArticleHighlight {
   markerId?: string
   textAnchor?: TextAnchorDto | null
 }
+
+type HighlightSelection = {
+  document: ArticleDocument
+  block: HTMLElement
+  blockId: string
+  text: string
+  anchor: TextAnchorDto
+  startNode: Node
+  startOffset: number
+  endNode: Node
+  endOffset: number
+}
+
+type HighlightTabRange = { snapshot: HighlightSelection; anchorNode: Node; anchorOffset: number; focusNode: Node; focusOffset: number }
 
 type ArticleContentState =
   | { status: "idle" }
@@ -210,6 +260,10 @@ function ArticleReaderUnavailable() {
   )
 }
 
+function preventRepeatedHighlightActivation(event: KeyboardEvent<HTMLButtonElement>) {
+  if (event.repeat && (event.key === "Enter" || event.key === " ")) event.preventDefault()
+}
+
 function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleReaderMode }) {
   const navigate = useNavigate()
   const backFromContent = useContentBack()
@@ -228,6 +282,8 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
   const { state, retry, registerReleaseBarrier } = useMediaSession(mediaItemId, "article", sourceChoice?.mediaItemId === mediaItemId ? sourceChoice?.resourceId : undefined)
   const sessionView = selectReaderSessionView(state, mediaItemId)
   const sessionContentUri = sessionView.contentUri
+  const markerSessionId = state.status === "ready" && state.session.mediaItemId === mediaItemId
+    ? state.session.sessionId : null
   const { settings: readingSettings, status: readingSettingsStatus } = useReadingSettings()
 
   const [theme, setTheme] = useState<ReaderTheme>("warm")
@@ -246,10 +302,15 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
   const [highlights, setHighlights] = useState<ArticleHighlight[]>(() => (
     loadDemoArticleReaderValue(clientMode, () => readHighlights(storageId), [])
   ))
-  /** Tauri 环境创建成功后的后端标记 ID（供取消书签时软删除）。 */
-  const [articleMarkerId, setArticleMarkerId] = useState<string | null>(null)
   const [isBookmarkPending, setIsBookmarkPending] = useState(false)
-  const [markersLoaded, setMarkersLoaded] = useState(false)
+  const [markerRead, setMarkerRead] = useState<ArticleMarkerRead | null>(null)
+  const currentMarkerRead = markerRead?.scope === storageScope && markerRead.sessionId === markerSessionId ? markerRead : null
+  const markersLoaded = currentMarkerRead?.stage === "ready"
+  const markerReadRef = useRef<ArticleMarkerRead | null>(null)
+  const markerReadClientRef = useRef<HavenClient | null>(null)
+  const markerSessionRef = useRef<string | null>(null)
+  const markerReadAbortRef = useRef<AbortController | null>(null)
+  const markerReadStatusRef = useRef<HTMLParagraphElement>(null)
   const [sessionMarkers, setSessionMarkers] = useState<MarkerDto[]>([])
   const [notes, setNotes] = useState<ArticleNote[]>(() => (
     loadDemoArticleReaderValue(clientMode, () => readNotes(storageId), [])
@@ -268,14 +329,18 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
   const [contentState, setContentState] = useState<ArticleContentState>({ status: "idle" })
   const [contentRetryNonce, setContentRetryNonce] = useState(0)
   const [outlineOpen, setOutlineOpen] = useState(false)
+  const [highlightListOpen, setHighlightListOpen] = useState(false)
+  const [confirmHighlightId, setConfirmHighlightId] = useState<string | null>(null)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [aiOpen, setAiOpen] = useState(false)
   const [activeHeading, setActiveHeading] = useState(() => demoRuntime ? DEMO_OUTLINE[0].id : "")
   const [progress, setProgress] = useState(0)
   const [chromeDimmed, setChromeDimmed] = useState(false)
   const [selectedText, setSelectedText] = useState("")
-  const [selectedBlockId, setSelectedBlockId] = useState<string | null>(null)
-  const [selectedTextAnchor, setSelectedTextAnchor] = useState<TextAnchorDto | null>(null)
+  const [highlightSelection, setHighlightSelection] = useState<HighlightSelection | null>(null)
+  const highlightSelectionRef = useRef<HighlightSelection | null>(null)
+  const highlightTabRangeRef = useRef<HighlightTabRange | null>(null)
+  const selectionToolbarRef = useRef<HTMLDivElement>(null)
   const [selectionPosition, setSelectionPosition] = useState<{ x: number; y: number } | null>(null)
   const [selectionError, setSelectionError] = useState<string | null>(null)
   const [markerError, setMarkerError] = useState<string | null>(null)
@@ -296,16 +361,21 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
       : []
   ))
   const articleRef = useRef<HTMLElement>(null)
+  const highlightDeleteTriggerRef = useRef<HTMLButtonElement | null>(null)
+  const keepHighlightButtonRef = useRef<HTMLButtonElement>(null)
   const aiScrollRef = useRef<HTMLDivElement>(null)
   const aiTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const progressControllerRef = useRef<ArticleProgressController | null>(null)
-  const projectedHighlightRangesRef = useRef<Array<{ highlight: ArticleHighlight; range: Range }>>([])
   const pdfProgressControllerRef = useRef<PdfProgressController | null>(null)
+  // Keep the last owner even through teardown: a missing controller alone
+  // does not prove that this session never had progress to save.
+  const progressSessionRef = useRef<string | null>(null)
   const restoredProgressRef = useRef<string | null>(null)
   const restoredPdfProgressRef = useRef<string | null>(null)
   const resourceRequestRef = useRef(0)
   const markerListRequestRef = useRef(0)
   const bookmarkRequestRef = useRef(0)
+  const bookmarkRetryRef = useRef<ArticleBookmarkRetry | null>(null)
   const highlightRequestRef = useRef(0)
   const storageScopeRef = useRef(storageScope)
   const persistedStorageScopeRef = useRef(storageScope)
@@ -349,14 +419,16 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
   )
   const contentReady = demoRuntime
     || (sessionView.status === "ready" && (contentState.status === "ready" || contentState.status === "pdf_ready") && contentMatchesSession)
+  const bookmarkBlockId = outline.some(item => item.id === activeHeading) ? activeHeading : (outline[0]?.id ?? null)
+  const bookmarkProgression = Math.max(0, Math.min(1, progress / 100))
   const sessionBookmark = tauriRuntime && mediaItemId
-    ? findArticleBookmark(
-      sessionMarkers,
-      mediaItemId,
-      activeHeading || null,
-      Math.max(0, Math.min(1, progress / 100)),
-    )
+    ? findArticleBookmark(sessionMarkers, mediaItemId, bookmarkBlockId, bookmarkProgression)
     : null
+  // The ready list and the bookmark control must agree in the same commit.
+  // Do not wait for the effect that caches the display state for an unread list.
+  const bookmarkChecked = tauriRuntime && markersLoaded && !isBookmarkPending
+    ? sessionBookmark !== null
+    : isBookmarked
   const pdfSource = contentState.status === "pdf_ready" && contentMatchesSession ? contentState.source : null
   useEffect(() => {
     if (tauriRuntime && contentReady && articleDocument) reportFirstContentRendered(mediaItemId)
@@ -393,6 +465,7 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
     migrationFailedRef.current.clear()
     markerListRequestRef.current += 1
     bookmarkRequestRef.current += 1
+    bookmarkRetryRef.current = null
     highlightRequestRef.current += 1
     setIsBookmarked(loadDemoArticleReaderValue(
       clientMode,
@@ -402,16 +475,24 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
       ),
       false,
     ))
-    setArticleMarkerId(null)
     setIsBookmarkPending(false)
     setIsHighlightPending(false)
     setSessionMarkers([])
-    setMarkersLoaded(false)
+    markerReadRef.current = null
+    markerReadClientRef.current = null
+    setMarkerRead(null)
+    setMarkerError(null)
+    setMarkerRetryKind(null)
+    setFailedDeleteMarker(null)
     setHighlights(loadDemoArticleReaderValue(clientMode, () => readHighlights(storageId), []))
     setNotes(loadDemoArticleReaderValue(clientMode, () => readNotes(storageId), []))
+    highlightSelectionRef.current = null
+    setHighlightSelection(null)
     setSelectedText("")
-    setSelectedBlockId(null)
     setSelectionPosition(null)
+    setSelectionError(null)
+    setHighlightListOpen(false)
+    setConfirmHighlightId(null)
     setShowTranslations(false)
     const initialHeading = demoRuntime ? DEMO_OUTLINE[0].id : ""
     setActiveHeading(initialHeading)
@@ -419,29 +500,120 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
     setProgress(0)
     restoredProgressRef.current = null
     setContentState({ status: "idle" })
+    return () => {
+      markerListRequestRef.current += 1
+      bookmarkRequestRef.current += 1
+      highlightRequestRef.current += 1
+      migrationGenerationRef.current += 1
+      storageScopeRef.current = ""
+    }
   }, [articleMarkerKey, clientMode, demoRuntime, storageId, storageScope])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    markerSessionRef.current = markerSessionId
+    return () => {
+      markerSessionRef.current = null
+      markerReadAbortRef.current?.abort()
+      markerReadAbortRef.current = null
+    }
+  }, [markerSessionId])
+
+  const trackMarkerWrite = useCallback((startWrite: (client: HavenClient) => Promise<void>) => {
+    if (!mediaItemId) return
+    const client = getHavenClient()
+    const byMedia = pendingArticleMarkerWrites.get(client) ?? new Map<string, PendingArticleMarkerWrites>()
+    pendingArticleMarkerWrites.set(client, byMedia)
+    const pending = byMedia.get(mediaItemId) ?? { count: 0, onIdle: new Set<() => void>() }
+    byMedia.set(mediaItemId, pending)
+    pending.count += 1
+    const settle = () => {
+      pending.count -= 1
+      if (pending.count !== 0) return
+      byMedia.delete(mediaItemId)
+      for (const notify of pending.onIdle) notify()
+    }
+    try {
+      void startWrite(client).then(settle, settle)
+    } catch (error) {
+      settle()
+      throw error
+    }
+  }, [mediaItemId])
+
+  const mayWriteArticleMarkers = useCallback(() => {
+    if (!(markersLoaded && storageScopeRef.current === storageScope
+      && markerSessionRef.current === markerSessionId
+      && markerReadRef.current?.sessionId === markerSessionId && markerReadRef.current.stage === "ready")) return false
+    try {
+      return getHavenClient() === markerReadClientRef.current
+    } catch {
+      return false
+    }
+  }, [markerSessionId, markersLoaded, storageScope])
+
+  const loadArticleMarkers = useCallback(async (trigger?: HTMLButtonElement) => {
+    if (!tauriRuntime || !mediaItemId || !markerSessionId || storageScopeRef.current !== storageScope
+      || markerSessionRef.current !== markerSessionId) return
+    const previous = markerReadRef.current
+    const readForSession = previous?.sessionId === markerSessionId ? previous : null
+    if (trigger ? readForSession?.stage !== "failed" && readForSession?.stage !== "blocked" : readForSession !== null) return
+    const publish = (stage: ArticleMarkerRead["stage"], showSuccess = false) => {
+      const next = { scope: storageScope, sessionId: markerSessionId, stage, retried: Boolean(trigger), showSuccess }
+      markerReadRef.current = next
+      setMarkerRead(next)
+    }
+    publish(trigger ? "retrying" : "loading")
     const requestId = ++markerListRequestRef.current
-    if (!tauriRuntime || !mediaItemId || sessionView.status !== "ready") return
-
-    void listMarkers(mediaItemId)
-      .then((markers) => {
-        if (markerListRequestRef.current === requestId) {
-          setSessionMarkers(markers)
-          setMarkersLoaded(true)
+    const aborter = new AbortController()
+    markerReadAbortRef.current = aborter
+    const isCurrent = () => markerListRequestRef.current === requestId && storageScopeRef.current === storageScope
+      && markerSessionRef.current === markerSessionId && !aborter.signal.aborted
+    try {
+      const client = getHavenClient()
+      // A source change or reopening still refreshes the list. First let
+      // already-issued writes settle so the refresh cannot restore a stale
+      // snapshot over their result. A pending read blocks new marker writes.
+      const precedingWrites = pendingArticleMarkerWrites.get(client)?.get(mediaItemId)
+      if (precedingWrites?.count) {
+        const settled = await waitForMarkerWrites(precedingWrites, aborter.signal)
+        if (!isCurrent()) return
+        if (!settled) {
+          publish("blocked")
+          return
         }
-      })
-      .catch(() => {
-        if (markerListRequestRef.current === requestId) {
-          setSessionMarkers([])
-          setMarkersLoaded(true)
-        }
-      })
-  }, [mediaItemId, sessionContentUri, sessionView.status, tauriRuntime])
+      }
+      if (getHavenClient() !== client) {
+        publish("failed")
+        return
+      }
+      const markers = await listMarkers(mediaItemId, client)
+      if (!isCurrent()) return
+      if (getHavenClient() !== client) {
+        publish("failed")
+        return
+      }
+      if (markers.some(marker => marker.mediaItemId !== mediaItemId)) throw new Error("Unexpected marker subject")
+      markerReadClientRef.current = client
+      setSessionMarkers(markers)
+      const status = markerReadStatusRef.current
+      const ownsFocus = Boolean(trigger?.isConnected && document.activeElement === trigger && status?.isConnected)
+      // Move focus before the successful read removes its button, and only
+      // when the user still owns this exact retry (never on a stale reply).
+      if (ownsFocus) status?.focus({ preventScroll: true })
+      publish("ready", ownsFocus)
+    } catch {
+      if (isCurrent()) publish("failed")
+    } finally {
+      if (markerReadAbortRef.current === aborter) markerReadAbortRef.current = null
+    }
+  }, [markerSessionId, mediaItemId, storageScope, tauriRuntime])
 
   useEffect(() => {
-    if (!tauriRuntime || !mediaItemId || !markersLoaded) return
+    if (markerSessionId) void loadArticleMarkers()
+  }, [loadArticleMarkers, markerSessionId])
+
+  useEffect(() => {
+    if (!tauriRuntime || !mediaItemId || !mayWriteArticleMarkers()) return
     const legacyHighlights = readHighlights(storageId)
     const legacyNotes = readNotes(storageId).filter((note) => note.id !== "default-note")
     if (legacyHighlights.length === 0 && legacyNotes.length === 0) return
@@ -492,14 +664,14 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
       migrationInFlightRef.current.add(item.key)
       const paragraphText = findParagraphText(sections, item.blockId) ?? item.text
       const textAnchor = item.textAnchor ?? buildArticleTextAnchor(paragraphText, item.text)
-      void createMarker({
+      trackMarkerWrite(client => createMarker({
         mediaItemId,
         locator: articleMarkerLocator(item.blockId, 0, textAnchor),
         markerType: item.kind,
         title: null,
         excerpt: item.text,
         note: item.note,
-      }).then((marker) => {
+      }, client).then((marker) => {
         if (migrationGenerationRef.current !== generation || storageScopeRef.current !== requestScope) return
         migrationInFlightRef.current.delete(item.key)
         migrationCompletedRef.current.add(item.key)
@@ -511,7 +683,7 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
         migrationFailedRef.current.add(item.key)
         setMarkerRetryKind("migration")
         setMarkerError("部分旧标记保存失败，原数据已保留。请点击重试")
-      })
+      }))
     }
 
     if (pending.length > 0 || failed.length > 0 || migrationInFlightRef.current.size > 0 || completed.length !== items.length) return
@@ -524,12 +696,11 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
       setMarkerRetryKind("migration")
       setMarkerError("旧标记已迁移，但清理本地副本失败，请稍后重试")
     }
-  }, [articleDocument, articleMarkerKey, mediaItemId, markersLoaded, migrationRetryNonce, sessionMarkers, storageId, storageScope, tauriRuntime])
+  }, [articleDocument, articleMarkerKey, mayWriteArticleMarkers, mediaItemId, migrationRetryNonce, sessionMarkers, storageId, storageScope, tauriRuntime, trackMarkerWrite])
 
   useEffect(() => {
     if (!tauriRuntime || sessionView.status !== "ready" || isBookmarkPending || !markersLoaded) return
     setIsBookmarked(sessionBookmark !== null)
-    setArticleMarkerId(sessionBookmark?.markerId ?? null)
   }, [isBookmarkPending, markersLoaded, sessionBookmark, sessionView.status, tauriRuntime])
 
   // Tauri 只读取 Session 签发的受控 URI；Abort 和请求序号共同阻止旧会话覆盖新内容。
@@ -627,6 +798,7 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
         ? createArticleProgressController({ session: state.session, retry })
         : null
     if (!controller) return
+    progressSessionRef.current = state.session.sessionId
     if (contentState.status === "pdf_ready") pdfProgressControllerRef.current = controller as PdfProgressController
     else progressControllerRef.current = controller as ArticleProgressController
     registerReleaseBarrier(() => controller.cleanup())
@@ -709,15 +881,19 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
     return () => observer.disconnect()
   }, [contentReady, articleDocument])
 
+  const currentBookmarkPosition = () => ({
+    blockId: bookmarkBlockId,
+    progression: bookmarkProgression,
+  })
+
   /** 文章书签：Tauri 环境创建/软删除真实 marker（article Locator）；浏览器演示环境只切本地状态。 */
-  const toggleArticleBookmark = () => {
-    if (isBookmarkPending || (tauriRuntime && !markersLoaded)) return
-    if (tauriRuntime && isBookmarked && !sessionBookmark && articleMarkerId === null) return
-    const next = !isBookmarked
+  const toggleArticleBookmark = (retryPosition?: Extract<ArticleBookmarkRetry, { kind: "save" }>) => {
+    if (isBookmarkPending || (tauriRuntime && !mayWriteArticleMarkers())) return
+    const next = !bookmarkChecked
     setIsBookmarked(next)
     if (!tauriRuntime || !mediaItemId) return
-    markerListRequestRef.current += 1
     const requestId = ++bookmarkRequestRef.current
+    bookmarkRetryRef.current = null
     const requestStorageScope = storageScope
     const requestIsCurrent = () => (
       bookmarkRequestRef.current === requestId
@@ -725,18 +901,18 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
     )
     setIsBookmarkPending(true)
     if (next) {
-      void createMarker({
+      const position = retryPosition ?? currentBookmarkPosition()
+      trackMarkerWrite(client => createMarker({
         mediaItemId,
-        locator: articleMarkerLocator(activeHeadingRef.current, Math.max(0, Math.min(1, progress / 100))),
+        locator: articleMarkerLocator(position.blockId, position.progression),
         markerType: "bookmark",
         title: null,
         excerpt: null,
         note: null,
-      })
+      }, client)
         .then((marker) => {
           if (!requestIsCurrent()) return
           setSessionMarkers((current) => [...current.filter((item) => item.markerId !== marker.markerId), marker])
-          setArticleMarkerId(marker.markerId)
           setFailedDeleteMarker(null)
           setMarkerError(null)
           setMarkerRetryKind(null)
@@ -745,23 +921,20 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
           if (!requestIsCurrent()) return
           // 创建失败：回滚书签状态，避免显示后端不存在的标记。
           setIsBookmarked(false)
-          setArticleMarkerId(null)
+          bookmarkRetryRef.current = { kind: "save", ...position }
           setMarkerRetryKind("bookmark")
           setMarkerError("文章书签保存失败，请重试")
         })
         .finally(() => {
           if (requestIsCurrent()) setIsBookmarkPending(false)
-        })
+        }))
       return
     }
     const removingMarker = sessionBookmark
-      ?? sessionMarkers.find((marker) => marker.markerId === articleMarkerId)
-      ?? null
     if (removingMarker) {
       const removing = removingMarker.markerId
-      setArticleMarkerId(null)
       setSessionMarkers((current) => current.filter((marker) => marker.markerId !== removing))
-      void deleteMarker(removing)
+      trackMarkerWrite(client => deleteMarker(removing, client)
         .then(() => {
           if (!requestIsCurrent()) return
           setFailedDeleteMarker(null)
@@ -769,22 +942,76 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
           setMarkerRetryKind(null)
         }, () => {
           if (!requestIsCurrent()) return
-          // 删除失败：恢复书签状态与 markerId。
+          // 删除失败：恢复该份已知书签。
           setSessionMarkers((current) => [...current, removingMarker])
           setIsBookmarked(true)
-          setArticleMarkerId(removing)
           setFailedDeleteMarker(removingMarker)
+          bookmarkRetryRef.current = { kind: "remove", markerId: removing }
           setMarkerRetryKind("bookmark")
           setMarkerError("取消文章书签失败，已恢复原标记，请重试")
         })
         .finally(() => {
           if (requestIsCurrent()) setIsBookmarkPending(false)
-        })
+        }))
       return
     }
     setIsBookmarked(true)
     setIsBookmarkPending(false)
   }
+
+  const retryArticleBookmark = () => {
+    const intent = bookmarkRetryRef.current
+    if (!intent || !mediaItemId || !mayWriteArticleMarkers() || isBookmarkPending) return
+    const settled = () => {
+      bookmarkRetryRef.current = null
+      setMarkerError(null)
+      setMarkerRetryKind(null)
+    }
+    if (intent.kind === "save") {
+      if (findArticleBookmark(sessionMarkers, mediaItemId, intent.blockId, intent.progression)) {
+        // A successful refresh may already satisfy the old save. A retry
+        // must not turn into deleting the now-confirmed bookmark.
+        settled()
+        return
+      }
+      const position = currentBookmarkPosition()
+      if (bookmarkChecked || position.blockId !== intent.blockId
+        || (intent.blockId === null && position.progression !== intent.progression)) {
+        setMarkerError("请回到原位置再重试保存文章书签。")
+        return
+      }
+      settled()
+      toggleArticleBookmark(intent)
+      return
+    }
+    if (!sessionMarkers.some(marker => marker.markerId === intent.markerId)) {
+      settled()
+      return
+    }
+    if (sessionBookmark?.markerId !== intent.markerId || !bookmarkChecked) {
+      setMarkerError("请回到原位置再重试取消该书签。")
+      return
+    }
+    settled()
+    toggleArticleBookmark()
+  }
+
+  useEffect(() => {
+    if (!outlineOpen) {
+      setHighlightListOpen(false)
+      setConfirmHighlightId(null)
+    }
+  }, [outlineOpen])
+
+  useLayoutEffect(() => {
+    if (confirmHighlightId !== null) {
+      keepHighlightButtonRef.current?.focus()
+    } else {
+      const trigger = highlightDeleteTriggerRef.current
+      highlightDeleteTriggerRef.current = null
+      if (trigger?.isConnected) trigger.focus()
+    }
+  }, [confirmHighlightId])
 
   useEffect(() => {
     if (aiScrollRef.current) aiScrollRef.current.scrollTop = aiScrollRef.current.scrollHeight  }, [aiMessages, aiTyping])
@@ -799,14 +1026,40 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
     setOutlineOpen(false)
   }
 
+  const hideSelectionToolbar = (keepNativeSelection = false) => {
+    const article = articleRef.current
+    if (article && selectionToolbarRef.current?.contains(document.activeElement)) {
+      const selection = keepNativeSelection ? window.getSelection() : null
+      const anchor = selection?.anchorNode
+      const end = selection?.focusNode
+      const anchorOffset = selection?.anchorOffset ?? 0
+      const endOffset = selection?.focusOffset ?? 0
+      const restoreRange = selection && !selection.isCollapsed && anchor && end
+        && article.contains(anchor) && article.contains(end)
+      article.focus({ preventScroll: true })
+      // Focusing an element may collapse a native selection. Restore only
+      // the original live range, including its direction, if focus changed it.
+      if (restoreRange && selection.isCollapsed && articleRef.current === article && article.isConnected
+        && article.contains(anchor) && article.contains(end)) {
+        selection.setBaseAndExtent(anchor, anchorOffset, end, endOffset)
+      }
+    }
+    setSelectedText("")
+    setSelectionPosition(null)
+  }
+
   const handleSelection = () => {
+    // Revoke the previous anchor synchronously, before React hides its button.
+    highlightSelectionRef.current = null
+    setHighlightSelection(null)
+    if (markerRetryKind === "highlight") {
+      setMarkerError(null)
+      setMarkerRetryKind(null)
+    }
     const selection = window.getSelection()
     const text = selection?.toString().trim() || ""
     if (!text || !selection?.rangeCount) {
-      setSelectedText("")
-      setSelectedBlockId(null)
-      setSelectedTextAnchor(null)
-      setSelectionPosition(null)
+      hideSelectionToolbar()
       setSelectionError(null)
       return
     }
@@ -814,13 +1067,17 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
     const startBlock = closestArticleBlock(range.startContainer)
     const endBlock = closestArticleBlock(range.endContainer)
     const blockId = startBlock?.dataset.articleBlockId
-    if (!startBlock || startBlock !== endBlock || !blockId) {
+    if (!articleDocument || !startBlock || !articleRef.current?.contains(startBlock)
+      || startBlock !== endBlock || !blockId) {
       const rect = range.getBoundingClientRect()
       setSelectedText(text)
-      setSelectedBlockId(null)
-      setSelectedTextAnchor(null)
       setSelectionPosition({ x: Math.min(window.innerWidth - 120, Math.max(120, rect.left + rect.width / 2)), y: Math.max(84, rect.top - 12) })
       setSelectionError("当前选择跨越多个段落，请分段选择后再划线。原选择已保留")
+      return
+    }
+    if (text.length > ARTICLE_TEXT_ANCHOR_MAX_EXACT) {
+      hideSelectionToolbar(true)
+      setSelectionError(`选区超过划线上限（${ARTICLE_TEXT_ANCHOR_MAX_EXACT} 个字符，部分表情计为多个字符）。请缩短选区再试。`)
       return
     }
     const blockText = startBlock.textContent ?? ""
@@ -835,26 +1092,84 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
       beforeSelection.toString().length + leadingWhitespace,
     )
     if (!textAnchor) {
+      hideSelectionToolbar(true)
       setSelectionError("无法定位当前选择，请重新选择正文中的一段文字")
       return
     }
     const rect = range.getBoundingClientRect()
+    const snapshot = { document: articleDocument, block: startBlock, blockId, text, anchor: textAnchor,
+      startNode: range.startContainer, startOffset: range.startOffset, endNode: range.endContainer, endOffset: range.endOffset }
+    highlightSelectionRef.current = snapshot
+    setHighlightSelection(snapshot)
     setSelectedText(text)
     setSelectionError(null)
-    setSelectedBlockId(blockId)
-    setSelectedTextAnchor(textAnchor)
     setSelectionPosition({
       x: Math.min(window.innerWidth - 120, Math.max(120, rect.left + rect.width / 2)),
       y: Math.max(84, rect.top - 12),
     })
   }
 
+  const matchingNativeSelection = useCallback((snapshot: HighlightSelection) => {
+    if (snapshot.document !== articleDocument || !articleRef.current?.contains(snapshot.block)
+      || snapshot.block.dataset.articleBlockId !== snapshot.blockId) return null
+    const selection = window.getSelection()
+    if (!selection || selection.isCollapsed || selection.rangeCount !== 1) return null
+    const range = selection.getRangeAt(0)
+    const text = selection.toString().trim()
+    return text === snapshot.text && text.length <= ARTICLE_TEXT_ANCHOR_MAX_EXACT
+      && range.startContainer === snapshot.startNode && range.startOffset === snapshot.startOffset
+      && range.endContainer === snapshot.endNode && range.endOffset === snapshot.endOffset
+      && closestArticleBlock(range.startContainer) === snapshot.block
+      && closestArticleBlock(range.endContainer) === snapshot.block ? selection : null
+  }, [articleDocument])
+
+  useEffect(() => {
+    if (!highlightSelection) return
+    let expiry: number | undefined
+    const rememberTabRange = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== "Tab" || event.altKey || event.ctrlKey || event.metaKey
+        || event.defaultPrevented || event.isComposing || event.keyCode === 229) return
+      highlightTabRangeRef.current = null
+      const selection = highlightSelectionRef.current === highlightSelection ? matchingNativeSelection(highlightSelection) : null
+      if (!selection?.anchorNode || !selection.focusNode) return
+      highlightTabRangeRef.current = { snapshot: highlightSelection, anchorNode: selection.anchorNode,
+        anchorOffset: selection.anchorOffset, focusNode: selection.focusNode, focusOffset: selection.focusOffset }
+      if (expiry !== undefined) window.clearTimeout(expiry)
+      // The proof is only for this Tab's synchronous focus transfer.
+      expiry = window.setTimeout(() => { highlightTabRangeRef.current = null }, 0)
+    }
+    window.addEventListener("keydown", rememberTabRange)
+    return () => {
+      window.removeEventListener("keydown", rememberTabRange)
+      if (expiry !== undefined) window.clearTimeout(expiry)
+      highlightTabRangeRef.current = null
+    }
+  }, [highlightSelection, matchingNativeSelection])
+
+  const restoreTabRange = (button: HTMLButtonElement) => {
+    const ticket = highlightTabRangeRef.current
+    highlightTabRangeRef.current = null
+    const article = articleRef.current
+    const selection = window.getSelection()
+    if (!ticket || ticket.snapshot !== highlightSelectionRef.current || ticket.snapshot.document !== articleDocument
+      || document.activeElement !== button || !article?.isConnected || !selection?.isCollapsed
+      || (selection.anchorNode && !button.contains(selection.anchorNode))
+      || !article.contains(ticket.anchorNode) || !article.contains(ticket.focusNode)) return
+    selection.setBaseAndExtent(ticket.anchorNode, ticket.anchorOffset, ticket.focusNode, ticket.focusOffset)
+  }
+
   const addHighlight = () => {
-    if (isHighlightPending || !selectedText || !selectedBlockId || (tauriRuntime && !markersLoaded)) return
-    const blockId = selectedBlockId
-    const text = selectedText
+    const snapshot = highlightSelection
+    if (isHighlightPending || !snapshot || snapshot !== highlightSelectionRef.current
+      || (tauriRuntime && !mayWriteArticleMarkers())) return
+    if (!matchingNativeSelection(snapshot)) {
+      // Native keyboard selection can move without an article mouseup. Repaint
+      // the controls for the current range, but require a new explicit action.
+      handleSelection()
+      return
+    }
+    const { blockId, text, anchor: textAnchor } = snapshot
     if (tauriRuntime && mediaItemId) {
-      const textAnchor = selectedTextAnchor
       const locator = articleMarkerLocator(blockId, Math.max(0, Math.min(1, progress / 100)), textAnchor)
       const already = sessionMarkers.some(
         (marker) =>
@@ -869,8 +1184,6 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
         dismissSelection()
         return
       }
-      // A pending list must not replace a marker saved after its snapshot.
-      markerListRequestRef.current += 1
       const requestId = ++highlightRequestRef.current
       const requestStorageScope = storageScope
       const requestIsCurrent = () => (
@@ -880,37 +1193,44 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
       setIsHighlightPending(true)
       setMarkerError(null)
       setMarkerRetryKind(null)
-      void createMarker({
+      trackMarkerWrite(client => createMarker({
         mediaItemId,
         locator,
         markerType: "highlight",
         title: null,
         excerpt: text,
         note: null,
-      })
+      }, client)
         .then((marker) => {
           if (!requestIsCurrent()) return
           setSessionMarkers((current) => [...current.filter((item) => item.markerId !== marker.markerId), marker])
-          setMarkerError(null)
-          setMarkerRetryKind(null)
-          dismissSelection()
+          if (highlightSelectionRef.current === snapshot) {
+            setMarkerError(null)
+            setMarkerRetryKind(null)
+            dismissSelection()
+          }
         })
         .catch(() => {
           if (!requestIsCurrent()) return
-          setMarkerRetryKind("highlight")
-          setMarkerError("划线保存失败，请重试；当前选择仍保留")
+          if (highlightSelectionRef.current === snapshot) {
+            setMarkerRetryKind("highlight")
+            setMarkerError("划线保存失败，请重试；当前选择仍保留")
+          } else {
+            setMarkerRetryKind(null)
+            setMarkerError("上一处划线未保存；如需再试，请重新选择那段文字。")
+          }
         })
         .finally(() => {
           if (requestIsCurrent()) setIsHighlightPending(false)
-        })
+        }))
       return
     }
     const markerId = crypto.randomUUID()
     setHighlights((current) => current.some((highlight) => (
       highlight.blockId === blockId
-      && highlight.textAnchor?.prefix === selectedTextAnchor?.prefix
-      && highlight.textAnchor?.suffix === selectedTextAnchor?.suffix
-    )) ? current : [...current, { blockId, text, markerId, textAnchor: selectedTextAnchor }])
+      && highlight.textAnchor?.prefix === textAnchor.prefix
+      && highlight.textAnchor?.suffix === textAnchor.suffix
+    )) ? current : [...current, { blockId, text, markerId, textAnchor }])
     setNotes((current) => [
       { id: Date.now().toString(), blockId, text, time: "刚刚" },
       ...current,
@@ -920,6 +1240,7 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
 
   const removeHighlight = (highlight: ArticleHighlight) => {
     if (tauriRuntime && mediaItemId) {
+      if (!mayWriteArticleMarkers()) return
       const target = highlight.markerId
         ? sessionMarkers.find((marker) => marker.markerId === highlight.markerId)
         : sessionMarkers.find(
@@ -930,20 +1251,22 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
           (marker.excerpt === highlight.text || marker.locator.data.textAnchor?.exact === highlight.text),
         )
       if (!target) return
+      const generation = migrationGenerationRef.current
+      const isCurrent = () => storageScopeRef.current === storageScope && migrationGenerationRef.current === generation
       setSessionMarkers((current) => current.filter((marker) => marker.markerId !== target.markerId))
-      void deleteMarker(target.markerId).then(() => {
-        if (storageScopeRef.current !== storageScope) return
+      trackMarkerWrite(client => deleteMarker(target.markerId, client).then(() => {
+        if (!isCurrent()) return
         setFailedDeleteMarker(null)
         setMarkerError(null)
         setMarkerRetryKind(null)
       }, () => {
-        if (storageScopeRef.current === storageScope) {
+        if (isCurrent()) {
           setSessionMarkers((current) => [...current, target])
           setFailedDeleteMarker(target)
           setMarkerRetryKind("delete")
           setMarkerError("取消划线失败，已恢复原标记，请重试")
         }
-      })
+      }))
       return
     }
     setHighlights((current) => current.filter((item) => highlight.markerId
@@ -963,10 +1286,9 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
   }
 
   const dismissSelection = () => {
-    setSelectedText("")
-    setSelectedBlockId(null)
-    setSelectedTextAnchor(null)
-    setSelectionPosition(null)
+    highlightSelectionRef.current = null
+    setHighlightSelection(null)
+    hideSelectionToolbar()
     setSelectionError(null)
     window.getSelection()?.removeAllRanges()
   }
@@ -1025,7 +1347,6 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
     const registry = getCssHighlightRegistry()
     const HighlightConstructor = getHighlightConstructor()
     const article = articleRef.current
-    projectedHighlightRangesRef.current = []
     if (!articleDocument || !article) {
       registry?.delete("haven-article-highlight")
       return
@@ -1047,7 +1368,6 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
       const range = createArticleTextRange(block, location.start, location.end)
       if (range) resolved.push({ highlight, range })
     }
-    projectedHighlightRangesRef.current = resolved
     if (registry && HighlightConstructor) {
       if (resolved.length > 0) registry.set("haven-article-highlight", new HighlightConstructor(...resolved.map(({ range }) => range)))
       else registry.delete("haven-article-highlight")
@@ -1063,7 +1383,6 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
     return () => {
       registry?.delete("haven-article-highlight")
       clearArticleFallbackHighlights(article)
-      projectedHighlightRangesRef.current = []
     }
   }, [articleDocument, effectiveHighlights])
 
@@ -1086,22 +1405,30 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
       : null)
   }, [articleDocument, effectiveHighlights])
 
-  const handleArticleHighlightClick = (event: ReactMouseEvent<HTMLElement>) => {
-    if (!window.getSelection()?.isCollapsed) return
-    const fallbackMarker = (event.target as HTMLElement).closest<HTMLElement>("mark[data-haven-marker-id]")
-    if (fallbackMarker?.dataset.havenMarkerId) {
-      const target = effectiveHighlights.find((highlight) => highlight.markerId === fallbackMarker.dataset.havenMarkerId)
-      if (target) removeHighlight(target)
+  const locateArticleHighlight = (highlight: ArticleHighlight) => {
+    const block = Array.from(articleRef.current?.querySelectorAll<HTMLElement>("[data-article-block-id]") ?? [])
+      .find((element) => element.dataset.articleBlockId === highlight.blockId)
+    const text = block?.textContent ?? ""
+    const location = block && resolveArticleTextAnchor(text, highlight.textAnchor ?? buildArticleTextAnchor(text, highlight.text))
+    const range = block && location && createArticleTextRange(block, location.start, location.end)
+    if (!range) {
+      setAnchorError("划线无法在当前正文中定位，标记仍然保留")
       return
     }
-    const target = projectedHighlightRangesRef.current.find(({ range }) => (
-      Array.from(range.getClientRects()).some((rect) => (
-        event.clientX >= rect.left && event.clientX <= rect.right
-        && event.clientY >= rect.top && event.clientY <= rect.bottom
-      ))
-    ))
-    if (target) removeHighlight(target.highlight)
+    const top = range.getBoundingClientRect?.().top ?? block.getBoundingClientRect().top
+    window.scrollTo({ top: Math.max(0, window.scrollY + top - 96), behavior: "smooth" })
+    setOutlineOpen(false)
   }
+
+  const markerReadUnavailable = currentMarkerRead?.stage === "failed" || currentMarkerRead?.stage === "blocked"
+  const markerReadMessage = !tauriRuntime || !contentReady || !articleDocument ? null
+    : currentMarkerRead?.stage === "blocked" ? "上一次文章标记操作尚未确认，正文仍可阅读。"
+    : currentMarkerRead?.stage === "failed" ? "暂时无法读取文章标记，正文仍可阅读。"
+    : currentMarkerRead?.stage === "retrying" ? "正在重新读取文章标记…"
+    : !markersLoaded ? "正在读取文章标记…"
+    : currentMarkerRead?.retried ? "文章标记已重新读取。"
+    : null
+  const markerReadVisible = !markersLoaded || currentMarkerRead?.showSuccess
 
   return (
     <div
@@ -1127,8 +1454,16 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
         <div className="flex items-center gap-1">
           {tauriRuntime && state.status === "ready" && state.session.mediaItemId === mediaItemId && <StoredSourcePicker session={state.session} editions beforeSwitch={async () => {
             const controller = progressControllerRef.current ?? pdfProgressControllerRef.current
-            if (!controller) throw new Error("阅读进度尚未就绪")
-            await controller.flushStrict()
+            const hadProgressController = progressSessionRef.current === state.session.sessionId
+            if (controller && hadProgressController) {
+              await controller.flushStrict()
+              return
+            }
+            // A settled, unreadable first load has no new locator to flush.
+            // A pending read or a previously readable session is not that case.
+            const noReadableContent = contentMatchesSession && (contentState.status === "empty"
+              || contentState.status === "retryable_error" || contentState.status === "terminal_error")
+            if (controller || hadProgressController || !noReadableContent) throw new Error("阅读进度尚未就绪")
           }} onSelect={(target, resourceId, engine) => {
             setSourceChoice({ mediaItemId: target, resourceId })
             if (target !== mediaItemId) navigate(`/${engine === "reader" ? "reader" : "article"}/${target}`)
@@ -1195,9 +1530,9 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
           const progression = locator.pageCount <= 1 ? 0 : locator.pageIndex / (locator.pageCount - 1)
           setProgress(progression * 100)
           pdfProgressControllerRef.current?.locatorChange(locator)
-        }} />}
+        }} onLocatorInvalidated={() => pdfProgressControllerRef.current?.invalidateRetryView()} />}
         {contentReady && articleDocument && (
-          <article ref={articleRef} onClick={handleArticleHighlightClick} onMouseUp={handleSelection} onTouchEnd={handleSelection} className={cn("mx-auto w-full select-text", bodyFont)} style={bodyStyle}>
+          <article ref={articleRef} tabIndex={-1} onMouseUp={handleSelection} onTouchEnd={handleSelection} className={cn("mx-auto w-full select-text", bodyFont)} style={bodyStyle}>
             <header className="border-b border-current/15 pb-[48px]">
               <p className="text-xs font-semibold uppercase tracking-[0.22em] text-primary">
                 {tauriRuntime ? "LOCAL ARTICLE" : "《Torto 架构专栏》 · 2026.08"}
@@ -1260,11 +1595,72 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
 
       {outlineOpen && contentReady && !pdfSource && (
         <div className="fixed inset-0 z-[60]" onClick={() => setOutlineOpen(false)}>
-          <aside onClick={(event) => event.stopPropagation()} className={cn("absolute left-[16px] top-[80px] w-[min(340px,calc(100vw-2rem))] rounded-2xl border p-5 shadow-2xl backdrop-blur-2xl", isDark ? "border-white/10 bg-[#17181b]/95" : "border-black/[0.08] bg-white/95")}>
+          <aside onClick={(event) => event.stopPropagation()} className={cn("absolute left-[16px] top-[80px] w-[min(340px,calc(100vw-2rem))] max-h-[calc(100dvh-96px)] overflow-y-auto rounded-2xl border p-5 shadow-2xl backdrop-blur-2xl", isDark ? "border-white/10 bg-[#17181b]/95" : "border-black/[0.08] bg-white/95")}>
             <div className="flex items-start justify-between gap-[16px] border-b border-current/10 pb-[16px]">
               <div><p className="text-[10px] font-semibold uppercase tracking-[0.2em] text-primary">Article Outline</p><h2 className="mt-1 text-base font-semibold">文章目录</h2></div>
               <button type="button" onClick={() => setOutlineOpen(false)} aria-label="关闭目录" className="rounded-full p-1.5 opacity-55 hover:bg-black/[0.06] hover:opacity-100 dark:hover:bg-white/[0.08]"><X className="h-[16px] w-[16px]" /></button>
             </div>
+            {effectiveHighlights.length > 0 && (
+              <section className="mt-[16px] text-xs">
+                <button type="button" aria-expanded={highlightListOpen} onClick={() => {
+                  setHighlightListOpen(!highlightListOpen)
+                  setConfirmHighlightId(null)
+                }} className="w-full rounded-lg border border-current/10 px-3 py-2 text-left font-semibold">
+                  已有划线（{effectiveHighlights.length}）
+                </button>
+                {highlightListOpen && (
+                  <ul className="mt-2 space-y-2">
+                    {effectiveHighlights.map((highlight, index) => {
+                      const id = highlight.markerId ?? `${highlight.blockId}:${index}`
+                      const confirming = confirmHighlightId === id
+                      return <li key={id} className="rounded-lg border border-current/10 p-2">
+                        <button type="button" onClick={() => locateArticleHighlight(highlight)}
+                          aria-label={`定位划线：${highlight.text}`} className="block w-full truncate text-left underline">
+                          {highlight.text}
+                        </button>
+                        <div className="mt-2 grid grid-cols-2 gap-3">
+                          <button type="button" aria-label={`删除划线：${highlight.text}`} disabled={confirming || (tauriRuntime && !markersLoaded)}
+                            onKeyDown={preventRepeatedHighlightActivation}
+                            onClick={(event) => {
+                              if (event.detail > 1) return
+                              highlightDeleteTriggerRef.current = event.currentTarget
+                              setConfirmHighlightId(id)
+                            }} className="min-w-0 justify-self-start text-destructive underline disabled:opacity-50">
+                            删除划线
+                          </button>
+                        </div>
+                        {confirming && (
+                          <div role="group" aria-label="删除划线确认" className="mt-2 border-t border-current/10 pt-2"
+                            onKeyDown={(event) => {
+                              if (event.key !== "Escape") return
+                              event.preventDefault()
+                              event.stopPropagation()
+                              setConfirmHighlightId(null)
+                            }}>
+                            <p>确定删除这条划线？</p>
+                            <div className="mt-2 grid grid-cols-2 gap-3">
+                              <button ref={keepHighlightButtonRef} type="button" onKeyDown={preventRepeatedHighlightActivation}
+                                onClick={() => setConfirmHighlightId(null)} className="min-w-0 justify-self-start underline">
+                                保留划线
+                              </button>
+                              <button type="button" aria-label={`确认删除划线：${highlight.text}`} disabled={tauriRuntime && !markersLoaded} onKeyDown={preventRepeatedHighlightActivation}
+                                onClick={(event) => {
+                                  if (event.detail > 1) return
+                                  highlightDeleteTriggerRef.current = null
+                                  setConfirmHighlightId(null)
+                                  removeHighlight(highlight)
+                                }} className="min-w-0 justify-self-end text-destructive underline">
+                                确认删除
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </li>
+                    })}
+                  </ul>
+                )}
+              </section>
+            )}
             <nav className="mt-[16px] space-y-[8px]">
               {outline.map((item) => (
                 <button key={item.id} type="button" onClick={() => scrollToHeading(item.id)} className={cn("flex min-h-[44px] w-full items-center justify-between rounded-xl px-[16px] py-[10px] text-left text-[13px] leading-5 transition-colors hover:bg-black/[0.05] dark:hover:bg-white/[0.08]", item.level === 2 && "pl-[32px] text-[0.9em] opacity-65", activeHeading === item.id && "bg-primary/10 text-primary font-semibold")}>
@@ -1272,9 +1668,9 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
                 </button>
               ))}
             </nav>
-            <button type="button" onClick={toggleArticleBookmark} disabled={!contentReady || Boolean(pdfSource) || isBookmarkPending || (tauriRuntime && !markersLoaded)} className={cn("mt-[16px] flex min-h-[46px] w-full items-center justify-center gap-[10px] rounded-xl border px-[16px] py-[12px] text-sm leading-5 font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-35", isBookmarked ? "border-primary/30 bg-primary/10 text-primary" : "border-current/10 hover:bg-black/[0.05] dark:hover:bg-white/[0.08]")}>
-              <Bookmark className={cn("h-[16px] w-[16px]", isBookmarked && "fill-current")} />
-              {isBookmarked ? "已存文章书签" : "保存文章书签"}
+            <button type="button" onClick={() => toggleArticleBookmark()} disabled={!contentReady || Boolean(pdfSource) || isBookmarkPending || (tauriRuntime && !markersLoaded)} className={cn("mt-[16px] flex min-h-[46px] w-full items-center justify-center gap-[10px] rounded-xl border px-[16px] py-[12px] text-sm leading-5 font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-35", bookmarkChecked ? "border-primary/30 bg-primary/10 text-primary" : "border-current/10 hover:bg-black/[0.05] dark:hover:bg-white/[0.08]")}>
+              <Bookmark className={cn("h-[16px] w-[16px]", bookmarkChecked && "fill-current")} />
+              {bookmarkChecked ? "已存文章书签" : "保存文章书签"}
             </button>
           </aside>
         </div>
@@ -1309,36 +1705,66 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
       )}
 
       {selectionPosition && (
-        <div style={{ left: selectionPosition.x, top: selectionPosition.y }} className="fixed z-[70] flex -translate-x-1/2 -translate-y-full items-center gap-1 rounded-full border border-white/15 bg-[#1c1c1e]/95 px-[8px] py-1.5 text-xs font-semibold text-white shadow-2xl backdrop-blur-xl">
-          <button type="button" onClick={addHighlight} disabled={isHighlightPending || !selectedBlockId || (tauriRuntime && !markersLoaded)} className="flex items-center gap-1 rounded-full px-[10px] py-1.5 hover:bg-white/15 disabled:cursor-not-allowed disabled:opacity-45"><Highlighter className="h-3.5 w-3.5 text-amber-300" />{isHighlightPending ? "保存中" : tauriRuntime && !markersLoaded ? "加载划线中" : "划线"}</button>
+        <div ref={selectionToolbarRef} style={{ left: selectionPosition.x, top: selectionPosition.y }} className="fixed z-[70] flex -translate-x-1/2 -translate-y-full items-center gap-1 rounded-full border border-white/15 bg-[#1c1c1e]/95 px-[8px] py-1.5 text-xs font-semibold text-white shadow-2xl backdrop-blur-xl">
+          <button type="button" onMouseDown={(event) => { if (event.button === 0) event.preventDefault() }}
+            onFocus={(event) => restoreTabRange(event.currentTarget)}
+            onClick={addHighlight} disabled={isHighlightPending || !highlightSelection || (tauriRuntime && !markersLoaded)} className="flex items-center gap-1 rounded-full px-[10px] py-1.5 hover:bg-white/15 disabled:cursor-not-allowed disabled:opacity-45"><Highlighter className="h-3.5 w-3.5 text-amber-300" />{isHighlightPending ? "保存中" : markerReadUnavailable ? "划线暂不可用" : tauriRuntime && !markersLoaded ? "加载划线中" : "划线"}</button>
           {demoRuntime && <button type="button" onClick={askAboutSelection} className="flex items-center gap-1 rounded-full px-[10px] py-1.5 text-amber-200 hover:bg-white/15"><Sparkles className="h-3.5 w-3.5" />问 AI</button>}
         </div>
       )}
 
-      {(selectionError || markerError || anchorError) && (
-        <div className="fixed inset-x-4 bottom-7 z-[65] mx-auto flex max-w-xl items-center justify-between gap-3 rounded-xl border border-amber-500/30 bg-[#1c1c1e]/95 px-4 py-3 text-xs text-white shadow-2xl backdrop-blur-xl" role="status">
-          <span>{selectionError || markerError || anchorError}</span>
-          {markerError?.includes("重试") && (
-            <button type="button" onClick={() => {
-              if (markerRetryKind === "highlight") addHighlight()
-              else if (markerRetryKind === "migration") {
-                migrationFailedRef.current.clear()
-                setMarkerError(null)
-                setMigrationRetryNonce((value) => value + 1)
-              } else if (markerRetryKind === "bookmark") {
-                setMarkerError(null)
-                toggleArticleBookmark()
-              } else if (markerRetryKind === "delete" && failedDeleteMarker) {
-                void deleteMarker(failedDeleteMarker.markerId)
-                  .then(() => {
-                    setSessionMarkers((current) => current.filter((marker) => marker.markerId !== failedDeleteMarker.markerId))
-                    setFailedDeleteMarker(null)
+      {(markerReadMessage || selectionError || markerError || anchorError) && (
+        <div className="pointer-events-none fixed inset-x-4 bottom-7 z-[65] mx-auto flex max-w-xl flex-col gap-2">
+          {markerReadMessage && <div className={cn(markerReadVisible
+            ? "pointer-events-auto flex items-center justify-between gap-3 rounded-xl border border-current/15 bg-[#1c1c1e]/95 px-4 py-3 text-xs text-white shadow-2xl"
+            : "sr-only")}>
+            <p ref={markerReadStatusRef} role="status" tabIndex={-1}
+              className="rounded-sm focus:outline-2 focus:outline-offset-2 focus:outline-ring"
+              onBlur={() => setMarkerRead(current => current?.showSuccess ? { ...current, showSuccess: false } : current)}
+            >{markerReadMessage}</p>
+            {(markerReadUnavailable || currentMarkerRead?.stage === "retrying") && (
+              <button type="button" aria-disabled={currentMarkerRead?.stage === "retrying"}
+                onClick={event => { void loadArticleMarkers(event.currentTarget) }}
+                className="shrink-0 rounded-lg bg-white/10 px-3 py-1.5 font-semibold hover:bg-white/20 aria-disabled:opacity-60"
+              >重试读取文章标记</button>
+            )}
+          </div>}
+          {(selectionError || markerError || anchorError) && (
+            <div className="pointer-events-auto flex items-center justify-between gap-3 rounded-xl border border-amber-500/30 bg-[#1c1c1e]/95 px-4 py-3 text-xs text-white shadow-2xl backdrop-blur-xl" role="status">
+              <div className="space-y-1">
+                {selectionError && <p>{selectionError}</p>}
+                {markerError && <p>{markerError}</p>}
+                {anchorError && <p>{anchorError}</p>}
+              </div>
+              {markerError?.includes("重试") && (markerRetryKind !== "highlight" || highlightSelection) && (
+                <button type="button" onMouseDown={(event) => { if (markerRetryKind === "highlight" && event.button === 0) event.preventDefault() }}
+                  onFocus={(event) => { if (markerRetryKind === "highlight") restoreTabRange(event.currentTarget) }}
+                  disabled={tauriRuntime && !markersLoaded}
+                  onClick={() => {
+                  if (tauriRuntime && !mayWriteArticleMarkers()) return
+                  if (markerRetryKind === "highlight") addHighlight()
+                  else if (markerRetryKind === "migration") {
+                    migrationFailedRef.current.clear()
                     setMarkerError(null)
-                    setMarkerRetryKind(null)
-                  })
-                  .catch(() => setMarkerError("取消划线失败，请重试"))
-              }
-            }} className="shrink-0 rounded-lg bg-white/10 px-3 py-1.5 font-semibold hover:bg-white/20">重试</button>
+                    setMigrationRetryNonce((value) => value + 1)
+                  } else if (markerRetryKind === "bookmark") {
+                    retryArticleBookmark()
+                  } else if (markerRetryKind === "delete" && failedDeleteMarker) {
+                    const generation = migrationGenerationRef.current
+                    const isCurrent = () => storageScopeRef.current === storageScope && migrationGenerationRef.current === generation
+                    trackMarkerWrite(client => deleteMarker(failedDeleteMarker.markerId, client)
+                      .then(() => {
+                        if (!isCurrent()) return
+                        setSessionMarkers((current) => current.filter((marker) => marker.markerId !== failedDeleteMarker.markerId))
+                        setFailedDeleteMarker(null)
+                        setMarkerError(null)
+                        setMarkerRetryKind(null)
+                      })
+                      .catch(() => { if (isCurrent()) setMarkerError("取消划线失败，请重试") }))
+                  }
+                }} className="shrink-0 rounded-lg bg-white/10 px-3 py-1.5 font-semibold hover:bg-white/20">重试</button>
+              )}
+            </div>
           )}
         </div>
       )}

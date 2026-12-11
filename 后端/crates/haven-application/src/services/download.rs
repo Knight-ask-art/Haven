@@ -480,14 +480,39 @@ impl DownloadService {
         }
         // Discard stale index metadata only for a confirmed missing managed copy.
         // Never infer loss from a disconnected drive or permission failure.
-        if task.state == DownloadState::Completed && task.offline_resource_id.is_some() {
-            if let Ok((_, resource, storage)) = self.offline_context(id).await {
-                if matches!(
-                    self.offline_files.is_available(&storage, &resource).await,
-                    Ok(false)
-                ) {
-                    self.ports.as_resource().delete(resource.id).await?;
+        if task.state == DownloadState::Completed
+            && let Some(resource_id) = task.offline_resource_id
+            && let Some(resource) = self.ports.as_resource().get(resource_id).await?
+        {
+            let hls_package =
+                resource.mime_type.as_deref() == Some(haven_common::hls::PACKAGE_MIME);
+            let storage = match task.media_item_id {
+                Some(media_item_id) => {
+                    self.validate_offline_resource(
+                        &resource,
+                        Some((media_item_id, task.target_storage_id)),
+                    )
+                    .await
                 }
+                None => Err(invalid_offline_resource()),
+            };
+            if let Ok(storage) = storage {
+                let availability = self.offline_files.is_available(&storage, &resource).await;
+                if matches!(availability, Ok(false)) {
+                    self.ports.as_resource().delete(resource.id).await?;
+                } else if hls_package {
+                    // Keep the task as the managed package's ownership proof
+                    // while the file is still present or cannot be checked.
+                    availability?;
+                    return Err(AppError::new(
+                        "DOWNLOAD_OFFLINE_COPY_RETAINED",
+                        ErrorKind::Conflict,
+                        "请先使用“删除离线内容”处理影视离线副本，再移除任务记录",
+                        false,
+                    ));
+                }
+            } else if hls_package {
+                storage?;
             }
         }
         if !self

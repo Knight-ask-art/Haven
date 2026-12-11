@@ -1,5 +1,26 @@
 import type { EpisodeItem } from "../components/EpisodeDrawer"
 
+/** Match the numbered episode order in edition_get's MediaIndex: no declared
+ * season is a distinct bucket before explicit seasons, not guessed as season
+ * one. Unnumbered entries (e.g. extras) stay after numbered episodes. Stable
+ * sorting preserves backend order for extras and for duplicate season/episode
+ * numbers; display labels never decide playback order.
+ */
+export function compareVideoEpisodeOrder(
+  left: { seasonNumber: number | null; episodeNumber: number | null },
+  right: { seasonNumber: number | null; episodeNumber: number | null },
+): number {
+  if (left.episodeNumber === null) return right.episodeNumber === null ? 0 : 1
+  if (right.episodeNumber === null) return -1
+
+  if (left.seasonNumber !== right.seasonNumber) {
+    if (left.seasonNumber === null) return -1
+    if (right.seasonNumber === null) return 1
+    return left.seasonNumber - right.seasonNumber
+  }
+  return left.episodeNumber - right.episodeNumber
+}
+
 /**
  * 选择当前播放列表中的下一项。
  *

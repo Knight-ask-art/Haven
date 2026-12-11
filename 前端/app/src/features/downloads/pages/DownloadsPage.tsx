@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from "react"
 import { useNavigate, useSearchParams } from "react-router"
 import { ArrowDownUp, RefreshCw, Search } from "lucide-react"
 
@@ -8,7 +8,7 @@ import { DownloadBatchItem } from "../components/DownloadBatchItem"
 import { DownloadTaskList } from "../components/DownloadTaskList"
 import {
   cancelDownload,
-  listDownloads,
+  readDownloadList,
   pauseDownload,
   resumeDownload,
   retryDownload,
@@ -23,6 +23,7 @@ import {
   applyDownloadEvent,
   createDownloadEventState,
   forgetDownloadEventsForTask,
+  isCurrentDownloadEvent,
   markOfflineResourceDeleted,
   mergeDownloadList,
   mergeDownloadTask,
@@ -38,6 +39,9 @@ import type { NoticeAction } from "@/app/notice-center/notice-context"
 type CategoryFilter = "all" | ContentCategory
 type StatusFilter = "all" | "active" | "completed" | "failed"
 type SortMode = "recent" | "name" | "progress"
+type DownloadListStatus =
+  | { kind: "pending" | "complete" }
+  | { kind: "partial" | "failed"; detail: string }
 
 const CATEGORY_OPTIONS: Array<{ id: CategoryFilter; label: string }> = [
   { id: "all", label: "全部" },
@@ -72,6 +76,7 @@ export function DownloadsPage() {
   const [sortMode, setSortMode] = useState<SortMode>("recent")
   const [tasks, setTasks] = useState<DownloadTaskDto[]>([])
   const [loading, setLoading] = useState(true)
+  const [listStatus, setListStatus] = useState<DownloadListStatus>({ kind: "pending" })
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
   const [subscriptionErrorMessage, setSubscriptionErrorMessage] = useState<string | null>(null)
   const [subscriptionRevision, setSubscriptionRevision] = useState(0)
@@ -79,7 +84,10 @@ export function DownloadsPage() {
   const eventStateRef = useRef(createDownloadEventState())
   const tasksRef = useRef<DownloadTaskDto[]>([])
   const listRequestRef = useRef(0)
-  const visibleListRequestsRef = useRef(0)
+  const visibleListRequestRef = useRef<number | null>(null)
+  const listRetryFocusRef = useRef<HTMLButtonElement | null>(null)
+  const headingRef = useRef<HTMLHeadingElement>(null)
+  const listFailedRef = useRef(false)
   const unknownRefreshPendingRef = useRef(false)
   const { push, confirm } = useNotice()
 
@@ -102,31 +110,62 @@ export function DownloadsPage() {
     return normalized
   }, [push])
 
-  const refresh = useCallback(async (silent = false) => {
+  const canUseTask = useCallback((id: string) =>
+    !listFailedRef.current && tasksRef.current.some((task) => task.taskId === id), [])
+  const invalidateListRequest = useCallback(() => {
+    listRequestRef.current += 1
+    listRetryFocusRef.current = null
+    if (visibleListRequestRef.current !== null) {
+      visibleListRequestRef.current = null
+      setLoading(false)
+    }
+  }, [])
+
+  const refresh = useCallback(async (silent = false, retryButton?: HTMLButtonElement) => {
     if (runtimeState !== "ready") return
     const requestId = ++listRequestRef.current
+    const isCurrent = () => requestId === listRequestRef.current
     if (!silent) {
-      visibleListRequestsRef.current += 1
+      listRetryFocusRef.current = retryButton && retryButton.ownerDocument.activeElement === retryButton ? retryButton : null
+    }
+    // A newer reconciliation may inherit the visible read, but only the
+    // explicit retry can establish ownership of the focused button.
+    if (!silent || visibleListRequestRef.current !== null) {
+      visibleListRequestRef.current = requestId
       setLoading(true)
     }
     try {
-      const next = await listDownloads()
-      if (requestId !== listRequestRef.current) return
-      const merged = mergeDownloadList(tasksRef.current, next, eventStateRef.current)
+      const read = await readDownloadList(isCurrent)
+      if (!isCurrent() || read.kind === "cancelled") return
+      const merged = mergeDownloadList(tasksRef.current, read.tasks, eventStateRef.current)
       tasksRef.current = merged
+      listFailedRef.current = false
       setTasks(merged)
+      const focusedRetry = listRetryFocusRef.current
+      // Hand off when the visible retry removes its focused button,
+      // including when a newer reconciliation took over the read.
+      if (read.kind === "complete" && visibleListRequestRef.current === requestId
+        && focusedRetry?.isConnected && focusedRetry.ownerDocument.activeElement === focusedRetry) {
+        headingRef.current?.focus()
+      }
+      setListStatus(read.kind === "complete" ? { kind: "complete" }
+        : { kind: "partial", detail: userMessage(read.error, "后续下载任务暂时无法读取。") })
       setErrorMessage(null)
     } catch (error) {
-      if (!silent && requestId === listRequestRef.current) {
-        setErrorMessage(userMessage(error, "无法加载下载任务"))
-        publishDownloadError(error, "无法加载下载任务", "downloads:list")
+      if (isCurrent()) {
+        // A failed first page says nothing about either an empty list or the
+        // current validity of actions on the retained prior display.
+        listFailedRef.current = true
+        setListStatus({ kind: "failed", detail: userMessage(error, "下载列表暂时无法读取。") })
+        if (!silent) publishDownloadError(error, "无法加载下载任务", "downloads:list")
       }
     } finally {
-      if (!silent) {
-        visibleListRequestsRef.current = Math.max(0, visibleListRequestsRef.current - 1)
-        if (visibleListRequestsRef.current === 0) setLoading(false)
+      if (visibleListRequestRef.current === requestId) {
+        listRetryFocusRef.current = null
+        visibleListRequestRef.current = null
+        setLoading(false)
       }
-      if (requestId === listRequestRef.current) unknownRefreshPendingRef.current = false
+      if (isCurrent()) unknownRefreshPendingRef.current = false
     }
   }, [publishDownloadError, runtimeState])
 
@@ -134,12 +173,13 @@ export function DownloadsPage() {
     taskId: string,
     action: (id: string) => Promise<DownloadTaskDto>,
   ) {
+    if (!canUseTask(taskId)) return
     setPendingTaskIds((current) => new Set(current).add(taskId))
     try {
       const updated = await action(taskId)
-      listRequestRef.current += 1
+      invalidateListRequest()
       setTasks((current) => {
-        const next = mergeDownloadTask(current, updated)
+        const next = mergeDownloadTask(current, updated, eventStateRef.current)
         tasksRef.current = next
         return next
       })
@@ -164,7 +204,7 @@ export function DownloadsPage() {
         return next
       })
     }
-  }, [publishDownloadError, refresh])
+  }, [canUseTask, invalidateListRequest, publishDownloadError, refresh])
 
   useEffect(() => {
     if (runtimeState !== "ready") return
@@ -172,17 +212,22 @@ export function DownloadsPage() {
     let disposeSubscription: (() => Promise<void>) | null = null
     const onEvent = (event: DownloadEvent) => {
       if (!mounted || !acceptDownloadEvent(eventStateRef.current, event)) return
-      const unknownTask = !tasksRef.current.some((task) => task.taskId === event.data.taskId)
-      if ((event.data.state === "failed" || event.data.state === "interrupted") && event.data.errorCode) {
-        const retryable = downloadErrorRetryable(event.data.errorCode)
+      const currentTask = tasksRef.current.find((task) => task.taskId === event.data.taskId)
+      const errorCode = event.data.errorCode
+      // Match the row's freshness check: a superseded disk error must not
+      // make a newer task look failed. Missing rows are not evidence of age.
+      const staleDiskFailure = errorCode === "DOWNLOAD_DISK_SPACE_LOW" && currentTask !== undefined
+        && !isCurrentDownloadEvent(currentTask, event)
+      if (!staleDiskFailure && (event.data.state === "failed" || event.data.state === "interrupted") && errorCode) {
+        const retryable = downloadErrorRetryable(errorCode)
         push({
           kind: "error",
           title: "下载任务需处理",
-          message: downloadErrorMessage(event.data.errorCode),
-          code: event.data.errorCode,
+          message: downloadErrorMessage(errorCode),
+          code: errorCode,
           retryable,
-          dedupeKey: `downloads:${event.data.taskId}:${event.data.errorCode}`,
-          action: retryable
+          dedupeKey: `downloads:${event.data.taskId}:${errorCode}`,
+          action: retryable && canUseTask(event.data.taskId)
             ? {
                 label: "重试",
                 onClick: () => runAction(event.data.taskId, retryDownload),
@@ -195,7 +240,7 @@ export function DownloadsPage() {
         tasksRef.current = next
         return next
       })
-      if (unknownTask && !unknownRefreshPendingRef.current) {
+      if (!currentTask && !unknownRefreshPendingRef.current) {
         unknownRefreshPendingRef.current = true
         void refresh(true)
       }
@@ -220,20 +265,25 @@ export function DownloadsPage() {
       })
     return () => {
       mounted = false
+      listRequestRef.current += 1
+      visibleListRequestRef.current = null
+      listRetryFocusRef.current = null
+      unknownRefreshPendingRef.current = false
       if (disposeSubscription) void disposeSubscription().catch(() => undefined)
     }
-  }, [publishDownloadError, push, refresh, runAction, runtimeState, subscriptionRevision])
+  }, [canUseTask, publishDownloadError, push, refresh, runAction, runtimeState, subscriptionRevision])
 
   const runManagement = useCallback(async (
     taskId: string,
     action: (id: string) => Promise<{ recordRemoved: boolean; offlineResourceRemoved: boolean }>,
   ) => {
+    if (!canUseTask(taskId)) return
     setPendingTaskIds((current) => new Set(current).add(taskId))
     try {
       const result = await action(taskId)
       if (result.recordRemoved) {
         forgetDownloadEventsForTask(eventStateRef.current, taskId)
-        listRequestRef.current += 1
+        invalidateListRequest()
         setTasks((current) => {
           const next = current.filter((task) => task.taskId !== taskId)
           tasksRef.current = next
@@ -241,9 +291,11 @@ export function DownloadsPage() {
         })
       } else if (result.offlineResourceRemoved) {
         markOfflineResourceDeleted(eventStateRef.current, taskId)
-        listRequestRef.current += 1
+        invalidateListRequest()
         setTasks((current) => {
-          const next = current.map((task) => task.taskId === taskId ? { ...task, offlineResourceId: null } : task)
+          const next = current.map((task) => task.taskId === taskId
+            ? { ...task, offlineResourceId: null, offlineFileState: undefined }
+            : task)
           tasksRef.current = next
           return next
         })
@@ -260,9 +312,10 @@ export function DownloadsPage() {
         return next
       })
     }
-  }, [publishDownloadError, refresh])
+  }, [canUseTask, invalidateListRequest, publishDownloadError, refresh])
 
   const handleDeleteOffline = useCallback((taskId: string) => {
+    if (!canUseTask(taskId)) return
     void confirm({
       title: "删除离线内容",
       message: "删除离线内容后，文件将从离线目录中移除，但下载记录会保留。确定继续吗？",
@@ -272,14 +325,15 @@ export function DownloadsPage() {
     }).then((confirmed) => {
       if (confirmed) void runManagement(taskId, deleteOfflineDownload)
     })
-  }, [confirm, runManagement])
+  }, [canUseTask, confirm, runManagement])
 
   const handleRevealOffline = useCallback((taskId: string) => {
+    if (!canUseTask(taskId)) return
     void revealOfflineDownload(taskId).catch((error) => {
       setErrorMessage(userMessage(error, "无法打开文件所在位置"))
       publishDownloadError(error, "无法打开文件所在位置", `downloads:${taskId}:reveal`)
     })
-  }, [publishDownloadError])
+  }, [canUseTask, publishDownloadError])
 
   const filteredTasks = useMemo(() => {
     const normalizedQuery = query.trim().toLocaleLowerCase()
@@ -300,6 +354,8 @@ export function DownloadsPage() {
   }, [category, query, sortMode, status, tasks])
 
   const { batchGroups, singleTasks } = useMemo(() => {
+    // A partial list cannot honestly claim a whole batch is completed.
+    if (listStatus.kind !== "complete") return { batchGroups: [], singleTasks: filteredTasks }
     const visibleIds = new Set(filteredTasks.map((task) => task.taskId))
     const groups = new Map<string, DownloadTaskDto[]>()
     const singles = filteredTasks.filter((task) => !task.batchId)
@@ -319,7 +375,7 @@ export function DownloadsPage() {
       })),
       singleTasks: singles,
     }
-  }, [filteredTasks, tasks])
+  }, [filteredTasks, listStatus.kind, tasks])
 
   if (runtimeState === "unavailable") return <DownloadsUnavailablePage />
 
@@ -333,7 +389,7 @@ export function DownloadsPage() {
    * 而空掉，此时显示「当前没有下载任务 / 从作品详情页选择内容」是在否认页头自己刚说出的事实。
    */
   const hasActiveFilters = category !== "all" || status !== "all" || query.trim().length > 0
-  const filteredEmpty = tasks.length > 0 && filteredTasks.length === 0 && hasActiveFilters
+  const filteredEmpty = listStatus.kind === "complete" && tasks.length > 0 && filteredTasks.length === 0 && hasActiveFilters
   /**
    * 只清这三项筛选（分类/状态/搜索词）：本地搜索框与排序都是本页状态，分类/状态在 URL 里。
    *
@@ -373,9 +429,13 @@ export function DownloadsPage() {
     </div>
   )
   const visibleErrorMessage = errorMessage ?? subscriptionErrorMessage
+  const retryRead = () => { if (visibleListRequestRef.current === null) void refresh() }
+  const retryIncompleteRead = (event: MouseEvent<HTMLButtonElement>) => {
+    if (visibleListRequestRef.current === null) void refresh(false, event.currentTarget)
+  }
   const retryVisibleError = () => {
     if (subscriptionErrorMessage) setSubscriptionRevision((current) => current + 1)
-    else void refresh()
+    else retryRead()
   }
 
   return (
@@ -396,10 +456,10 @@ export function DownloadsPage() {
         <div className="flex flex-col gap-[18px] xl:flex-row xl:items-end xl:justify-between">
           <div>
             <div className="flex items-center gap-[10px]">
-              <h1 className="text-2xl font-bold">下载</h1>
+              <h1 ref={headingRef} tabIndex={-1} className="rounded-sm text-2xl font-bold focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-ring">下载</h1>
               <button
                 type="button"
-                onClick={() => void refresh()}
+                onClick={retryRead}
                 disabled={loading}
                 className="flex h-[34px] w-[34px] items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-40"
                 title="刷新下载任务"
@@ -407,9 +467,11 @@ export function DownloadsPage() {
                 <RefreshCw className={cn("h-[16px] w-[16px]", loading && "animate-spin")} />
               </button>
             </div>
-            <p className="mt-[5px] text-sm text-muted-foreground">
-              {activeCount} 个进行中 · {completedCount} 个已完成{issueCount > 0 ? ` · ${issueCount} 个需处理` : ""}
-            </p>
+            {(listStatus.kind === "complete" || tasks.length > 0) && (
+              <p className="mt-[5px] text-sm text-muted-foreground">
+                {listStatus.kind !== "complete" && "已读取："}{activeCount} 个进行中 · {completedCount} 个已完成{issueCount > 0 ? ` · ${issueCount} 个需处理` : ""}
+              </p>
+            )}
           </div>
           <div className="flex flex-col gap-[10px] sm:flex-row sm:items-center">
             <div className="relative w-full sm:w-[280px]">
@@ -469,7 +531,7 @@ export function DownloadsPage() {
         </div>
       </header>
 
-      {issueCount > 0 && <div className="mx-[24px] mt-[16px] flex flex-wrap items-center justify-between gap-[12px] rounded-[10px] border border-border px-[16px] py-[12px] text-sm md:mx-[48px] lg:mx-[72px]">
+      {listStatus.kind === "complete" && issueCount > 0 && <div className="mx-[24px] mt-[16px] flex flex-wrap items-center justify-between gap-[12px] rounded-[10px] border border-border px-[16px] py-[12px] text-sm md:mx-[48px] lg:mx-[72px]">
         <span>{issueCount} 个任务需要处理，请查看对应任务的提示。空间或目录有问题时，可前往存储管理。</span>
         <button type="button" onClick={() => navigate("/settings/storage")} className="shrink-0 font-semibold underline">管理存储位置</button>
       </div>}
@@ -480,6 +542,27 @@ export function DownloadsPage() {
         </div>
       )}
 
+      {(listStatus.kind === "partial" || listStatus.kind === "failed") && (
+        <div role={listStatus.kind === "partial" ? "status" : "alert"}
+          className="mx-[24px] mt-[16px] flex flex-wrap items-center justify-between gap-[12px] rounded-lg border border-border px-[16px] py-[12px] text-sm md:mx-[48px] lg:mx-[72px]">
+          <div>
+            <p className="font-semibold">{listStatus.kind === "partial" ? "下载列表未读完" : "无法加载下载任务"}</p>
+            {listStatus.kind === "partial" && <p>已读取 {tasks.length} 个任务，未读取的任务不在列表中。</p>}
+            {listStatus.kind === "failed" && tasks.length > 0 && <p>仍显示上次读取的任务；重新读取成功前无法操作。</p>}
+            <p className="text-xs text-muted-foreground">{listStatus.detail}</p>
+          </div>
+          <button
+            type="button"
+            onClick={retryIncompleteRead}
+            onBlur={() => { listRetryFocusRef.current = null }}
+            aria-disabled={loading}
+            className="shrink-0 font-semibold underline aria-disabled:opacity-50"
+          >
+            重新读取下载列表
+          </button>
+        </div>
+      )}
+
       <main className="min-h-0 flex-1 overflow-y-auto px-[24px] py-[20px] pb-[96px] md:px-[48px] lg:px-[72px]">
         {loading && tasks.length === 0 ? (
           <DownloadListSkeleton />
@@ -487,7 +570,8 @@ export function DownloadsPage() {
           <>
             <div className="mb-[12px] flex items-center justify-between text-xs text-muted-foreground">
               <span>
-                {filteredTasks.length} 个任务
+                {listStatus.kind !== "complete" && tasks.length > 0 && "已读取 · "}
+                {(listStatus.kind === "complete" || tasks.length > 0) && `${filteredTasks.length} 个任务`}
                 {batchGroups.length > 0 && ` · ${batchGroups.length} 个批次`}
               </span>
               {pendingTaskIds.size > 0 && <span>正在处理 {pendingTaskIds.size} 个操作</span>}
@@ -506,7 +590,7 @@ export function DownloadsPage() {
                     onResume={(id) => void runAction(id, resumeDownload)}
                     onCancel={(id) => void runAction(id, cancelDownload)}
                     onRetry={(id) => void runAction(id, retryDownload)}
-                    onOpen={(task) => navigate(downloadTargetRoute(task))}
+                    onOpen={(task) => { if (canUseTask(task.taskId)) navigate(downloadTargetRoute(task)) }}
                     onRemoveRecord={(id) => void runManagement(id, removeDownloadRecord)}
                     onDeleteOffline={handleDeleteOffline}
                     onRevealOffline={handleRevealOffline}
@@ -514,31 +598,34 @@ export function DownloadsPage() {
                 ))}
               </div>
             )}
-            <DownloadTaskList
-              tasks={singleTasks}
-              // 批次行本身也算"可见"：批次填充时单条列表不会渲染，照样传 `undefined`
-              // 就会在批次行**下面**再写一句"当前没有下载任务"，否认上面刚画出来的批次。
-              // 因此只有"确实没有任何可见行"时才交空态：筛选无匹配给筛选空态，其余缺省
-              // 交给组件自己的全库空态；批次行可见时传 `null`（不写任何空态）。
-              emptyState={
-                singleTasks.length > 0
-                  ? undefined
-                  : batchGroups.length > 0
-                    ? null
-                    : filteredEmpty
-                      ? filteredEmptyState
-                      : undefined
-              }
-              pendingTaskIds={pendingTaskIds}
-              onPause={(id) => void runAction(id, pauseDownload)}
-              onResume={(id) => void runAction(id, resumeDownload)}
-              onCancel={(id) => void runAction(id, cancelDownload)}
-              onRetry={(id) => void runAction(id, retryDownload)}
-              onOpen={(task) => navigate(downloadTargetRoute(task))}
-              onRemoveRecord={(id) => void runManagement(id, removeDownloadRecord)}
-              onDeleteOffline={handleDeleteOffline}
-              onRevealOffline={handleRevealOffline}
-            />
+            <fieldset disabled={listStatus.kind === "failed"} className="min-w-0 border-0 p-0">
+              <DownloadTaskList
+                tasks={singleTasks}
+                // 批次行本身也算"可见"：批次填充时单条列表不会渲染，照样传 `undefined`
+                // 就会在批次行**下面**再写一句"当前没有下载任务"，否认上面刚画出来的批次。
+                // 因此只有"确实没有任何可见行"时才交空态：筛选无匹配给筛选空态，其余缺省
+                // 交给组件自己的全库空态；批次行可见时传 `null`（不写任何空态）。
+                emptyState={
+                  singleTasks.length > 0
+                    ? undefined
+                    : batchGroups.length > 0
+                      ? null
+                      : listStatus.kind === "partial"
+                        ? <p className="py-6 text-sm text-muted-foreground">已读取的任务中没有符合当前筛选的记录。</p>
+                        : listStatus.kind !== "complete" ? null
+                          : filteredEmpty ? filteredEmptyState : undefined
+                }
+                pendingTaskIds={pendingTaskIds}
+                onPause={(id) => void runAction(id, pauseDownload)}
+                onResume={(id) => void runAction(id, resumeDownload)}
+                onCancel={(id) => void runAction(id, cancelDownload)}
+                onRetry={(id) => void runAction(id, retryDownload)}
+                onOpen={(task) => { if (canUseTask(task.taskId)) navigate(downloadTargetRoute(task)) }}
+                onRemoveRecord={(id) => void runManagement(id, removeDownloadRecord)}
+                onDeleteOffline={handleDeleteOffline}
+                onRevealOffline={handleRevealOffline}
+              />
+            </fieldset>
           </>
         )}
       </main>

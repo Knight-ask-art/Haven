@@ -3,14 +3,17 @@
 //! - file-backed DB reopen 后 Service 状态恢复（"重启恢复"）。
 //! - 真实 upsert / 唯一索引行为（并发 record 幂等语义的 DB 保障）。
 
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use haven_application::services::history::HistoryService;
 use haven_application::services::home::HomeService;
 use haven_application::services::library::LibraryService;
 use haven_application::services::progress::ProgressService;
 use haven_application::services::progress::comic_progress_subject::ComicProgressSubjectService;
-use haven_application::services::settings::SettingsService;
+use haven_application::services::settings::{SettingsService, SettingsTxPorts, SettingsUoW};
 use haven_application::services::work::WorkService;
 use haven_application::wire::{
     CompletionWire, EditionGetRequest, LibraryListRequest, LibraryListSort, LocatorDto,
@@ -21,8 +24,9 @@ use haven_domain::comic_progress_subject::{
     ComicProgressSubject, ComicProgressSubjectMember, ComicProgressSubjectRelationship,
 };
 use haven_domain::contracts::{
-    ComicProgressSubjectRepository, EditionRepository, FavoriteRepository, MediaItemRepository,
-    ProgressRepository, ResourceRepository, StorageLocationRepository, WorkRepository,
+    ComicProgressSubjectRepository, EditionRepository, FavoriteRepository, HistoryRepository,
+    MediaItemRepository, ProgressRepository, ResourceRepository, SettingsRepository, SettingsRow,
+    StorageLocationRepository, WorkRepository,
 };
 use haven_domain::entities::{Edition, MediaIndex, MediaItem, Work};
 use haven_domain::enums::{
@@ -30,6 +34,7 @@ use haven_domain::enums::{
     WorkType,
 };
 use haven_domain::ids::{EditionId, MediaItemId, ProgressId, ResourceId, WorkId};
+use haven_domain::settings::SettingsSection;
 use haven_infrastructure::Db;
 use haven_infrastructure::db::repos::{SqliteRepositories, SqliteSettingsUoW};
 use haven_infrastructure::db::uow::SqliteUnitOfWork;
@@ -205,6 +210,158 @@ async fn history_upsert_is_idempotent_at_db_level() {
     // 唯一索引 + upsert：并发 record 也只保留一条（通过 Service 列表验证）。
     let entries = history.list_for_media_item(media_item_id).await.unwrap();
     assert_eq!(entries.len(), 1, "并发 record 只保留一条");
+}
+
+/// Inject an outage in the settings read transaction only. Media/work/user state
+/// still uses the real SQLite repositories and migrations.
+struct InterruptibleSettingsReads {
+    inner: SqliteSettingsUoW,
+    unavailable: AtomicBool,
+}
+
+impl SettingsUoW for InterruptibleSettingsReads {
+    fn run(
+        &self,
+        f: &dyn Fn(&dyn SettingsTxPorts) -> Result<(), AppError>,
+    ) -> Result<(), AppError> {
+        self.inner.run(f)
+    }
+
+    fn run_read(
+        &self,
+        f: &dyn Fn(&dyn SettingsTxPorts) -> Result<(), AppError>,
+    ) -> Result<(), AppError> {
+        if self.unavailable.load(Ordering::Relaxed) {
+            return Err(AppError::new(
+                "DATABASE_ERROR",
+                haven_common::ErrorKind::Internal,
+                "fixture: settings temporarily unavailable",
+                true,
+            ));
+        }
+        self.inner.run_read(f)
+    }
+}
+
+async fn seed_privacy_row(repos: &SqliteRepositories, data_json: &str) {
+    repos
+        .settings
+        .upsert(&SettingsRow {
+            section: "privacy".into(),
+            schema_version: 1,
+            revision: "privacy-fixture".into(),
+            data_json: data_json.into(),
+            updated_at: haven_common::UtcMillis(1),
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn playback_history_skips_new_entries_when_disabled_setting_cannot_be_read() {
+    let db = Arc::new(Db::open_in_memory().unwrap());
+    let repos = Arc::new(SqliteRepositories::new(db.clone()));
+    let old_item = seed_chain(&repos).await;
+    let new_item = seed_chain(&repos).await;
+    let uow = Arc::new(InterruptibleSettingsReads {
+        inner: SqliteSettingsUoW::new(db),
+        unavailable: AtomicBool::new(false),
+    });
+    let settings = Arc::new(SettingsService::new(uow.clone()));
+    let history = HistoryService::new(repos.clone(), settings.clone());
+    let progress = ProgressService::new(repos.clone());
+
+    // Never-saved Privacy successfully resolves to the existing default, enabled.
+    history.record(old_item).await.unwrap();
+    // Anchor the timestamp so even a refresh in the same millisecond is detected.
+    let mut old_entry = repos
+        .history
+        .list_for_media_item(old_item)
+        .await
+        .unwrap()
+        .remove(0);
+    old_entry.started_at = haven_common::UtcMillis(1);
+    old_entry.last_active_at = haven_common::UtcMillis(1);
+    repos.history.save(&old_entry).await.unwrap();
+    let old = history.list_for_media_item(old_item).await.unwrap();
+    assert_eq!(old.len(), 1);
+    seed_privacy_row(
+        &repos,
+        r#"{"section":"privacy","searchHistory":true,"playbackHistory":false}"#,
+    )
+    .await;
+    history.record(new_item).await.unwrap();
+    assert!(
+        history
+            .list_for_media_item(new_item)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    uow.unavailable.store(true, Ordering::Relaxed);
+    assert!(settings.get(SettingsSection::Privacy).await.is_err());
+    // Neither refreshing an old entry nor opening a new item may write history.
+    history.record(new_item).await.unwrap();
+    assert!(
+        history
+            .list_for_media_item(new_item)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    history.record(old_item).await.unwrap();
+    assert_eq!(history.list_for_media_item(old_item).await.unwrap(), old);
+
+    // The independent progress repository remains writable; clearing history is
+    // intentional, works during the outage, and must not clear progress.
+    progress
+        .save(video_request(new_item, 30_000))
+        .await
+        .unwrap();
+    history.clear().await.unwrap();
+    assert!(history.recent(10).await.unwrap().is_empty());
+    assert!(progress.get(new_item).await.unwrap().is_some());
+
+    // No cached fallback: reading the recovered setting is authoritative.
+    uow.unavailable.store(false, Ordering::Relaxed);
+    history.record(new_item).await.unwrap();
+    assert!(history.recent(10).await.unwrap().is_empty());
+    seed_privacy_row(
+        &repos,
+        r#"{"section":"privacy","searchHistory":true,"playbackHistory":true}"#,
+    )
+    .await;
+    history.record(new_item).await.unwrap();
+    assert_eq!(
+        history.list_for_media_item(new_item).await.unwrap().len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn playback_history_refuses_wrong_section_but_honors_legacy_privacy_default() {
+    let db = Arc::new(Db::open_in_memory().unwrap());
+    let repos = SqliteRepositories::new(db.clone());
+    let media_item_id = seed_chain(&repos).await;
+    let (_, history) = services(db);
+
+    let unexpected = haven_domain::settings::SettingsValue::default_for(SettingsSection::General);
+    seed_privacy_row(&repos, &serde_json::to_string(&unexpected).unwrap()).await;
+    history.record(media_item_id).await.unwrap();
+    assert!(history.recent(10).await.unwrap().is_empty());
+
+    // Legacy privacy rows omit playbackHistory, but are otherwise valid.
+    seed_privacy_row(&repos, r#"{"section":"privacy","searchHistory":true}"#).await;
+    history.record(media_item_id).await.unwrap();
+    assert_eq!(
+        history
+            .list_for_media_item(media_item_id)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
 // ---- S-04：跨存储删除编排（先删系统凭据，成功后才清 DB ref）----

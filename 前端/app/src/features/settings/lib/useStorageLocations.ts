@@ -4,12 +4,14 @@ import { toHavenError, type HavenError } from "@/lib/ipc/errors"
 import {
   listStorageLocations, pickLocalDirectory, rebindLocalDirectory, removeStorageLocation, type StorageLocationWire,
 } from "../ipc/storage-gateway"
-import { cancelTrackedScan, removeTrackedScan, startTrackedScan, useTrackedScans, type StorageScanState } from "./scan-store"
+import {
+  cancelTrackedScan, captureTrackedLocationReadbacks, removeTrackedScan, startTrackedScan, useTrackedScans, type StorageScanState,
+} from "./scan-store"
 
 export type { StorageScanState } from "./scan-store"
 
 /** 权威位置读回、原生目录动作与扫描状态；过期请求不覆盖更新的目录列表。 */
-export function useStorageLocations(showNotice: (message: string) => void) {
+export function useStorageLocations(showNotice: (message: string) => void, localListVisible = true) {
   const [locations, setLocations] = useState<StorageLocationWire[]>([])
   const scans = useTrackedScans()
   const [isLoading, setIsLoading] = useState(true)
@@ -18,9 +20,11 @@ export function useStorageLocations(showNotice: (message: string) => void) {
   const epoch = useRef(0)
   const alive = useRef(false)
   const actionLock = useRef(false)
+  const readbacksCovered = useRef<ReadonlySet<symbol>>(new Set())
 
   const reload = useCallback(async () => {
     const current = ++epoch.current
+    readbacksCovered.current = captureTrackedLocationReadbacks()
     setIsLoading(true)
     setError(null)
     try {
@@ -39,6 +43,18 @@ export function useStorageLocations(showNotice: (message: string) => void) {
     return () => { alive.current = false; epoch.current++ }
   }, [reload])
 
+  useEffect(() => {
+    if (!localListVisible) return
+    const needed = locations.some(location => {
+      if (location.providerType !== "local" || location.status !== "missing") return false
+      const receipt = scans[location.locationId]?.locationReadback
+      return receipt !== undefined && !readbacksCovered.current.has(receipt)
+    })
+    // The visible owner may be a new instance after navigation. A newer list
+    // covers these receipts once; only the returned list may change statuses.
+    if (needed) void reload()
+  }, [localListVisible, locations, scans, reload])
+
   const action = async (work: () => Promise<void>) => {
     if (actionLock.current) return
     actionLock.current = true
@@ -52,11 +68,13 @@ export function useStorageLocations(showNotice: (message: string) => void) {
     }
   }
 
-  const addDirectory = () => action(async () => {
-    await pickLocalDirectory()
-    if (!alive.current) return
-    await reload()
-    showNotice("已添加本地目录")
+  const addDirectory = (series = false) => action(async () => {
+    const id = series ? await pickLocalDirectory(true) : await pickLocalDirectory()
+    if (alive.current) await reload()
+    if (series) {
+      await startTrackedScan(id)
+      if (alive.current) showNotice("已开始扫描剧集目录")
+    } else if (alive.current) showNotice("已添加本地目录")
   })
 
   const rebindDirectory = (location: StorageLocationWire) => action(async () => {
@@ -67,15 +85,37 @@ export function useStorageLocations(showNotice: (message: string) => void) {
   })
 
   const removeDirectory = (location: StorageLocationWire) => action(async () => {
-    await removeStorageLocation(location.locationId)
+    let forgottenLegacyHls = false
+    try {
+      await removeStorageLocation(location.locationId)
+    } catch (failure) {
+      const error = toHavenError(failure)
+      if (error.code !== "STORAGE_LEGACY_HLS_RECORDS") throw error
+      if (!alive.current || !window.confirm(`${location.displayName}：${error.message}
+
+仍要移除这项绑定吗？`)) return
+      await removeStorageLocation(location.locationId, true)
+      forgottenLegacyHls = true
+    }
     removeTrackedScan(location.locationId)
     publishStorageLocationRemoved(location.locationId)
     if (!alive.current) return
     await reload()
-    showNotice(`已移除：${location.displayName}（应用内索引退出媒体库，原始文件保留）`)
+    showNotice(forgottenLegacyHls
+      ? `已移除：${location.displayName}（原文件和旧离线包保留，请手动整理旧离线包）`
+      : `已移除：${location.displayName}（应用内索引退出媒体库，原始文件保留）`)
   })
 
-  const scanDirectory = (location: StorageLocationWire) => action(() => startTrackedScan(location.locationId))
+  const scanDirectory = (location: StorageLocationWire) => action(async () => {
+    const retryMissing = location.status === "missing"
+    try {
+      await startTrackedScan(location.locationId, retryMissing ? "retry-missing" : undefined)
+    } catch (failure) {
+      // The scan preflight may also mark a previously connected location missing.
+      if (!retryMissing && alive.current && toHavenError(failure).code === "RESOURCE_UNAVAILABLE") void reload()
+      throw failure
+    }
+  })
 
   const cancelDirectoryScan = (location: StorageLocationWire, scan: StorageScanState) =>
     action(() => cancelTrackedScan(location.locationId, scan.taskId))

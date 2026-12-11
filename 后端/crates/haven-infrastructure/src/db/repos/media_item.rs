@@ -225,7 +225,7 @@ impl MediaItemRepository for SqliteMediaItemRepository {
         let conn = self.db.lock();
         let mut stmt = conn
             .prepare(&format!(
-                "SELECT {SELECT_COLUMNS} FROM media_items WHERE edition_id = ?1 ORDER BY created_at"
+                "SELECT {SELECT_COLUMNS} FROM media_items WHERE edition_id = ?1 ORDER BY CASE WHEN edition_id IN (SELECT edition_id FROM local_series_seasons) THEN episode END, created_at"
             ))
             .map_err(map_db_error("查询媒体条目列表失败"))?;
         let rows = stmt
@@ -245,7 +245,7 @@ impl MediaItemRepository for SqliteMediaItemRepository {
         let conn = self.db.lock();
         let placeholders: Vec<String> = (1..=edition_ids.len()).map(|i| format!("?{i}")).collect();
         let sql = format!(
-            "SELECT {SELECT_COLUMNS} FROM media_items WHERE edition_id IN ({}) ORDER BY created_at",
+            "SELECT {SELECT_COLUMNS} FROM media_items WHERE edition_id IN ({}) ORDER BY CASE WHEN edition_id IN (SELECT edition_id FROM local_series_seasons) THEN episode END, created_at",
             placeholders.join(",")
         );
         let mut stmt = conn

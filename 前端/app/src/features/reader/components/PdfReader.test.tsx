@@ -3,6 +3,9 @@
 import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { PdfReader } from "./PdfReader"
+import { HavenError } from "@/lib/ipc/errors"
+import type { ProgressSaveRequest, ProgressSaveResult } from "@/lib/ipc/generated/wire"
+import { createPdfProgressController } from "../lib/pdf-progress-controller"
 import { firstOpenSnapshot, reportFirstContentRendered, watchFirstOpen } from "@/features/onboarding/content-opened"
 
 /**
@@ -36,6 +39,7 @@ vi.mock("../lib/pdf-document", () => pdfDocument)
 
 vi.mock("pdfjs-dist/legacy/build/pdf.mjs", () => ({
   TextLayer: class TextLayer {
+    readonly textDivs: HTMLElement[] = []
     constructor(_options: unknown) {}
     async render(): Promise<void> {}
     cancel(): void {}
@@ -62,9 +66,39 @@ function createFakePage(renderCalls: RenderParams[], renderPromise = Promise.res
   }
 }
 
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  let reject!: (error: Error) => void
+  const promise = new Promise<T>((accept, rejectPromise) => {
+    resolve = accept
+    reject = rejectPromise
+  })
+  return { promise, resolve, reject }
+}
+
+function pdfText(text: string) {
+  return { items: [{ str: text, transform: [1, 0, 0, 1, 0, 0], width: text.length }] }
+}
+
+function twoPageDocument(secondPageText: () => Promise<ReturnType<typeof pdfText>>) {
+  const first = createFakePage([])
+  const second = { ...createFakePage([]), getTextContent: vi.fn(secondPageText) }
+  return {
+    numPages: 2,
+    getPage: vi.fn(async (pageNumber: number) => pageNumber === 2 ? second : first),
+    second,
+  }
+}
+
 function loadOnePageDocument(renderCalls: RenderParams[]) {
   const page = createFakePage(renderCalls)
   pdfDocument.loadPdfDocument.mockResolvedValue({ numPages: 1, getPage: async () => page })
+}
+
+function pageNumberInput(view: ReturnType<typeof render>): HTMLInputElement {
+  const field = view.getByRole("spinbutton", { name: "跳转到指定页" })
+  if (!(field instanceof HTMLInputElement)) throw new Error("Expected an input for the PDF page number")
+  return field
 }
 
 describe("PdfReader canvas rendering", () => {
@@ -103,6 +137,341 @@ describe("PdfReader canvas rendering", () => {
     expect(renderCalls[0].canvas).toBeNull()
     expect(renderCalls[0].canvasContext?.canvas).toBe(canvas)
     expect(renderCalls[0].viewport).toMatchObject({ width: 600, height: 800 })
+  })
+
+  it.each(["Enter", "blur"])("normalizes an oversized page draft committed by %s on the last page", async (commit) => {
+    const renderCalls: RenderParams[] = []
+    const page = createFakePage(renderCalls)
+    const onLocatorChange = vi.fn()
+    const onLocatorInvalidated = vi.fn()
+    pdfDocument.loadPdfDocument.mockResolvedValue({ numPages: 3, getPage: async () => page })
+    const view = render(<PdfReader bytes={new ArrayBuffer(8)} restoreLocator={() => ({ pageIndex: 2, zoom: 1 })}
+      onLocatorChange={onLocatorChange} onLocatorInvalidated={onLocatorInvalidated} />)
+
+    await waitFor(() => expect(onLocatorChange).toHaveBeenCalledWith(expect.objectContaining({ pageIndex: 2 })))
+    const input = pageNumberInput(view)
+    act(() => input.focus())
+    fireEvent.change(input, { target: { value: "999" } })
+    expect(input.value).toBe("999")
+
+    if (commit === "Enter") fireEvent.keyDown(input, { key: "Enter" })
+    else act(() => input.blur())
+
+    expect(document.activeElement).not.toBe(input)
+    expect(input.value).toBe("3")
+    expect(view.getByLabelText("PDF 第 3 页")).toBeTruthy()
+    expect(renderCalls).toHaveLength(1)
+    expect(onLocatorChange).toHaveBeenCalledTimes(1)
+    expect(onLocatorInvalidated).not.toHaveBeenCalled()
+  })
+
+  it("keeps Home and End in the field; valid Enter jumps once and empty or zero drafts restore the page", async () => {
+    const page = createFakePage([])
+    const onLocatorChange = vi.fn()
+    pdfDocument.loadPdfDocument.mockResolvedValue({ numPages: 3, getPage: async () => page })
+    const view = render(<PdfReader bytes={new ArrayBuffer(8)} onLocatorChange={onLocatorChange} />)
+    await waitFor(() => expect(onLocatorChange).toHaveBeenCalledTimes(1))
+    const input = pageNumberInput(view)
+
+    act(() => input.focus())
+    fireEvent.change(input, { target: { value: "02" } })
+    fireEvent.keyDown(input, { key: "Home" })
+    fireEvent.keyDown(input, { key: "End" })
+    expect(input.value).toBe("02")
+    expect(document.activeElement).toBe(input)
+    expect(onLocatorChange).toHaveBeenCalledTimes(1)
+    fireEvent.keyDown(input, { key: "Enter" })
+    await waitFor(() => expect(onLocatorChange).toHaveBeenLastCalledWith(expect.objectContaining({ pageIndex: 1 })))
+    expect(input.value).toBe("2")
+    expect(onLocatorChange).toHaveBeenCalledTimes(2)
+
+    for (const invalid of ["", "0"]) {
+      act(() => input.focus())
+      fireEvent.change(input, { target: { value: invalid } })
+      act(() => input.blur())
+      expect(input.value).toBe("2")
+    }
+    expect(onLocatorChange).toHaveBeenCalledTimes(2)
+  })
+
+  it.each([
+    ["native composition", { isComposing: true }],
+    ["legacy composition key", { keyCode: 229 }],
+  ] as const)("does not submit a page draft on %s Enter", async (_name, compositionKey) => {
+    const page = createFakePage([])
+    const onLocatorChange = vi.fn()
+    pdfDocument.loadPdfDocument.mockResolvedValue({ numPages: 3, getPage: async () => page })
+    const view = render(<PdfReader bytes={new ArrayBuffer(8)} onLocatorChange={onLocatorChange} />)
+    await waitFor(() => expect(onLocatorChange).toHaveBeenCalledTimes(1))
+    const input = pageNumberInput(view)
+
+    act(() => input.focus())
+    fireEvent.change(input, { target: { value: "2" } })
+    fireEvent.keyDown(input, { key: "Enter", ...compositionKey })
+    expect(document.activeElement).toBe(input)
+    expect(input.value).toBe("2")
+    expect(onLocatorChange).toHaveBeenCalledTimes(1)
+    fireEvent.keyDown(input, { key: "Enter" })
+    await waitFor(() => expect(onLocatorChange).toHaveBeenLastCalledWith(expect.objectContaining({ pageIndex: 1 })))
+    expect(onLocatorChange).toHaveBeenCalledTimes(2)
+  })
+
+  it("does not carry an uncommitted page draft into a newly opened PDF", async () => {
+    const page = createFakePage([])
+    const onLocatorChange = vi.fn()
+    pdfDocument.loadPdfDocument
+      .mockResolvedValueOnce({ numPages: 3, getPage: async () => page })
+      .mockResolvedValueOnce({ numPages: 2, getPage: async () => page })
+    const view = render(<PdfReader bytes={new ArrayBuffer(8)} mediaItemId="old" onLocatorChange={onLocatorChange} />)
+    await waitFor(() => expect(onLocatorChange).toHaveBeenCalledTimes(1))
+    const oldInput = pageNumberInput(view)
+    act(() => oldInput.focus())
+    fireEvent.change(oldInput, { target: { value: "999" } })
+
+    view.rerender(<PdfReader bytes={new ArrayBuffer(8)} mediaItemId="new" onLocatorChange={onLocatorChange} />)
+    await waitFor(() => expect(onLocatorChange).toHaveBeenLastCalledWith(expect.objectContaining({ pageIndex: 0, pageCount: 2 })))
+    const input = pageNumberInput(view)
+    expect(input.value).toBe("1")
+    expect(onLocatorChange).toHaveBeenCalledTimes(2)
+  })
+
+  it("retains the raster, page controls and locator if text extraction fails", async () => {
+    const renderCalls: RenderParams[] = []
+    const first = createFakePage(renderCalls)
+    const second = {
+      ...createFakePage(renderCalls),
+      getTextContent: async () => { throw new Error("Text extraction unavailable") },
+    }
+    pdfDocument.loadPdfDocument.mockResolvedValue({
+      numPages: 2,
+      getPage: async (page: number) => page === 2 ? second : first,
+    })
+    const onLocatorChange = vi.fn()
+    const view = render(<PdfReader
+      bytes={new ArrayBuffer(8)}
+      restoreLocator={() => ({ pageIndex: 1, zoom: 1.4 })}
+      onLocatorChange={onLocatorChange}
+    />)
+    await waitFor(() => expect(onLocatorChange).toHaveBeenCalledWith({
+      pageIndex: 1, pageCount: 2, zoom: 1.4, textAnchor: null,
+    }))
+    expect(view.getByLabelText("PDF 第 2 页")).toBeTruthy()
+    expect(view.getByRole("button", { name: "上一页" })).toBeTruthy()
+    expect(renderCalls).toHaveLength(1)
+    fireEvent.click(view.getByRole("button", { name: "上一页" }))
+    await waitFor(() => expect(onLocatorChange).toHaveBeenCalledWith({
+      pageIndex: 0, pageCount: 2, zoom: 1.4, textAnchor: null,
+    }))
+  })
+
+  it.each([
+    { action: "下一页", expectedPage: 2, expectedZoom: 1 },
+    { action: "放大 PDF", expectedPage: 1, expectedZoom: 1.1 },
+  ])("never retries an old PDF position while $action is still rendering", async ({ action, expectedPage, expectedZoom }) => {
+    vi.useFakeTimers()
+    try {
+      let finishNewView!: () => void
+      const newViewRender = new Promise<void>((resolve) => { finishNewView = resolve })
+      const renderCalls: RenderParams[] = []
+      const first = createFakePage(renderCalls)
+      const second = createFakePage(renderCalls, newViewRender)
+      pdfDocument.loadPdfDocument.mockResolvedValue({
+        numPages: 2,
+        getPage: async () => renderCalls.length === 0 ? first : second,
+      })
+      const save = vi.fn<(request: ProgressSaveRequest) => Promise<ProgressSaveResult>>()
+        .mockRejectedValueOnce(new HavenError({ code: "DATABASE_ERROR", userMessage: "temporary write failure", retryable: true }))
+        .mockResolvedValueOnce({ revision: "page-two" })
+      const controller = createPdfProgressController({
+        session: {
+          schemaVersion: 1, sessionId: "test-session", mediaItemId: "test-item", editionId: "test-edition",
+          workId: "test-work", engine: "reader", contentUri: "haven-resource://test", progress: null,
+        },
+        save,
+        throttleMs: 100,
+      })
+      const view = render(<PdfReader bytes={new ArrayBuffer(8)}
+        onLocatorChange={controller.locatorChange} onLocatorInvalidated={controller.invalidateRetryView} />)
+      await act(async () => {})
+      await act(async () => { await vi.advanceTimersByTimeAsync(100) })
+      expect(save).toHaveBeenCalledTimes(1)
+
+      fireEvent.click(view.getByRole("button", { name: action }))
+      await act(async () => { await vi.advanceTimersByTimeAsync(1_500) })
+      expect(view.getByLabelText(`PDF 第 ${expectedPage} 页`)).toBeTruthy()
+      expect(save).toHaveBeenCalledTimes(1)
+
+      await act(async () => { finishNewView(); await newViewRender })
+      await act(async () => { await vi.advanceTimersByTimeAsync(100) })
+      expect(save).toHaveBeenCalledTimes(2)
+      expect(save.mock.calls.map(([request]) => request.locator)).toEqual([
+        expect.objectContaining({ data: expect.objectContaining({ pageIndex: 0, zoom: 1 }) }),
+        expect.objectContaining({ data: expect.objectContaining({ pageIndex: expectedPage - 1, zoom: expectedZoom }) }),
+      ])
+      view.unmount()
+      await controller.cleanup()
+      expect(save).toHaveBeenCalledTimes(2)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("cancels a hidden PDF search before it can move the current reading page", async () => {
+    const renderCalls: RenderParams[] = []
+    let provideText!: (text: { items: Array<{ str: string }> }) => void
+    const delayedText = new Promise<{ items: Array<{ str: string }> }>((resolve) => { provideText = resolve })
+    const first = createFakePage(renderCalls)
+    const second = { ...createFakePage(renderCalls), getTextContent: vi.fn(() => delayedText) }
+    pdfDocument.loadPdfDocument.mockResolvedValue({
+      numPages: 2,
+      getPage: async (page: number) => page === 2 ? second : first,
+    })
+    const onLocatorChange = vi.fn()
+    const view = render(<PdfReader bytes={new ArrayBuffer(8)} onLocatorChange={onLocatorChange} />)
+    await waitFor(() => expect(onLocatorChange).toHaveBeenCalledTimes(1))
+
+    fireEvent.click(view.getByRole("button", { name: "打开全文搜索" }))
+    const field = view.getByRole("textbox", { name: "PDF 全文搜索" })
+    fireEvent.change(field, { target: { value: "needle" } })
+    fireEvent.keyDown(field, { key: "Enter" })
+    await waitFor(() => expect(second.getTextContent).toHaveBeenCalledTimes(1))
+    fireEvent.click(view.getByRole("button", { name: "关闭全文搜索" }))
+    await act(async () => { provideText({ items: [{ str: "needle" }] }); await delayedText })
+
+    expect(view.queryByRole("textbox", { name: "PDF 全文搜索" })).toBeNull()
+    expect(view.getByLabelText("PDF 第 1 页")).toBeTruthy()
+    expect(onLocatorChange).toHaveBeenCalledTimes(1)
+
+    fireEvent.click(view.getByRole("button", { name: "打开全文搜索" }))
+    const reopened = view.getByRole("textbox", { name: "PDF 全文搜索" }) as HTMLInputElement
+    expect(reopened.value).toBe("")
+    fireEvent.change(reopened, { target: { value: "needle" } })
+    fireEvent.keyDown(reopened, { key: "Enter" })
+    await waitFor(() => expect(onLocatorChange).toHaveBeenLastCalledWith(expect.objectContaining({ pageIndex: 1 })))
+    expect(view.getByLabelText("PDF 第 2 页")).toBeTruthy()
+  })
+
+  function searchPdf(view: ReturnType<typeof render>, query: string) {
+    if (!view.queryByRole("textbox", { name: "PDF 全文搜索" })) {
+      fireEvent.click(view.getByRole("button", { name: "打开全文搜索" }))
+    }
+    const field = view.getByRole("textbox", { name: "PDF 全文搜索" })
+    fireEvent.change(field, { target: { value: query } })
+    fireEvent.keyDown(field, { key: "Enter" })
+  }
+
+  it("does not put a previous PDF's late text into the new PDF's search or move it", async () => {
+    const oldText = deferred<ReturnType<typeof pdfText>>()
+    const first = twoPageDocument(() => oldText.promise)
+    const second = twoPageDocument(async () => pdfText("current wording"))
+    pdfDocument.loadPdfDocument.mockResolvedValueOnce(first).mockResolvedValueOnce(second)
+    const onCurrentLocator = vi.fn()
+    const view = render(<PdfReader bytes={new ArrayBuffer(8)} mediaItemId="old-pdf" />)
+    await waitFor(() => expect(view.getByLabelText("PDF 第 1 页")).toBeTruthy())
+    searchPdf(view, "former")
+    await waitFor(() => expect(first.second.getTextContent).toHaveBeenCalledTimes(1))
+
+    view.rerender(<PdfReader bytes={new ArrayBuffer(9)} mediaItemId="current-pdf"
+      onLocatorChange={onCurrentLocator} />)
+    await waitFor(() => expect(onCurrentLocator).toHaveBeenCalledTimes(1))
+    await act(async () => { oldText.resolve(pdfText("former wording")); await oldText.promise })
+    expect(view.getByLabelText("PDF 第 1 页")).toBeTruthy()
+    expect(onCurrentLocator).toHaveBeenCalledTimes(1)
+
+    searchPdf(view, "former")
+    await waitFor(() => expect(view.getByText("无匹配")).toBeTruthy())
+    expect(view.getByLabelText("PDF 第 1 页")).toBeTruthy()
+    expect(onCurrentLocator).toHaveBeenCalledTimes(1)
+    expect(second.second.getTextContent).toHaveBeenCalledTimes(1)
+
+    searchPdf(view, "current")
+    await waitFor(() => expect(view.getByText("第 1/1 处 · 第 2 页")).toBeTruthy())
+    await waitFor(() => expect(onCurrentLocator).toHaveBeenLastCalledWith(expect.objectContaining({ pageIndex: 1 })))
+  })
+
+  it("does not start extracting an old PDF page returned after the document changes", async () => {
+    const first = twoPageDocument(async () => pdfText("former wording"))
+    const second = twoPageDocument(async () => pdfText("current wording"))
+    const latePage = deferred<Awaited<ReturnType<typeof first.getPage>>>()
+    pdfDocument.loadPdfDocument.mockResolvedValueOnce(first).mockResolvedValueOnce(second)
+    const onLocator = vi.fn()
+    const onCurrentLocator = vi.fn()
+    const view = render(<PdfReader bytes={new ArrayBuffer(8)} onLocatorChange={onLocator} />)
+    await waitFor(() => expect(onLocator).toHaveBeenCalledTimes(1))
+    first.getPage.mockReturnValueOnce(latePage.promise)
+    searchPdf(view, "former")
+    await waitFor(() => expect(first.getPage).toHaveBeenLastCalledWith(2))
+
+    view.rerender(<PdfReader bytes={new ArrayBuffer(9)} onLocatorChange={onCurrentLocator} />)
+    await waitFor(() => expect(onCurrentLocator).toHaveBeenCalledTimes(1))
+    await act(async () => { latePage.resolve(first.second); await latePage.promise })
+    expect(first.second.getTextContent).not.toHaveBeenCalled()
+    expect(first.second.cleanup).toHaveBeenCalledTimes(1)
+
+    searchPdf(view, "current")
+    await waitFor(() => expect(view.getByText("第 1/1 处 · 第 2 页")).toBeTruthy())
+  })
+
+  it("keeps a new PDF's in-flight search when an older document's extraction rejects", async () => {
+    const oldText = deferred<ReturnType<typeof pdfText>>()
+    const newText = deferred<ReturnType<typeof pdfText>>()
+    const first = twoPageDocument(() => oldText.promise)
+    const second = twoPageDocument(() => newText.promise)
+    pdfDocument.loadPdfDocument.mockResolvedValueOnce(first).mockResolvedValueOnce(second)
+    const onCurrentLocator = vi.fn()
+    const view = render(<PdfReader bytes={new ArrayBuffer(8)} mediaItemId="old-pdf" />)
+    await waitFor(() => expect(view.getByLabelText("PDF 第 1 页")).toBeTruthy())
+    searchPdf(view, "former")
+    await waitFor(() => expect(first.second.getTextContent).toHaveBeenCalledTimes(1))
+
+    view.rerender(<PdfReader bytes={new ArrayBuffer(9)} mediaItemId="current-pdf"
+      onLocatorChange={onCurrentLocator} />)
+    await waitFor(() => expect(onCurrentLocator).toHaveBeenCalledTimes(1))
+    searchPdf(view, "current")
+    await waitFor(() => expect(second.second.getTextContent).toHaveBeenCalledTimes(1))
+
+    await act(async () => { oldText.reject(new Error("old PDF closed")) })
+    expect(view.queryByText("页面文本读取失败，请重新搜索。")).toBeNull()
+    expect(view.getByText("扫描中 1/2")).toBeTruthy()
+    expect(view.getByLabelText("PDF 第 1 页")).toBeTruthy()
+
+    await act(async () => { newText.resolve(pdfText("current wording")); await newText.promise })
+    await waitFor(() => expect(view.getByText("第 1/1 处 · 第 2 页")).toBeTruthy())
+    await waitFor(() => expect(onCurrentLocator).toHaveBeenLastCalledWith(expect.objectContaining({ pageIndex: 1 })))
+  })
+
+  it("reads text again for a newly opened session of the same PDF", async () => {
+    const oldText = deferred<ReturnType<typeof pdfText>>()
+    const newText = deferred<ReturnType<typeof pdfText>>()
+    const initial = twoPageDocument(() => oldText.promise)
+    const intervening = twoPageDocument(async () => pdfText("intervening"))
+    const reopened = twoPageDocument(() => newText.promise)
+    pdfDocument.loadPdfDocument
+      .mockResolvedValueOnce(initial).mockResolvedValueOnce(intervening).mockResolvedValueOnce(reopened)
+    const sameBytes = new ArrayBuffer(8)
+    const onInterveningLocator = vi.fn()
+    const onReopenedLocator = vi.fn()
+    const view = render(<PdfReader bytes={sameBytes} mediaItemId="same-pdf" />)
+    await waitFor(() => expect(view.getByLabelText("PDF 第 1 页")).toBeTruthy())
+    searchPdf(view, "same wording")
+    await waitFor(() => expect(initial.second.getTextContent).toHaveBeenCalledTimes(1))
+
+    view.rerender(<PdfReader bytes={new ArrayBuffer(9)} mediaItemId="intervening-pdf"
+      onLocatorChange={onInterveningLocator} />)
+    await waitFor(() => expect(onInterveningLocator).toHaveBeenCalledTimes(1))
+    view.rerender(<PdfReader bytes={sameBytes} mediaItemId="same-pdf" onLocatorChange={onReopenedLocator} />)
+    await waitFor(() => expect(onReopenedLocator).toHaveBeenCalledTimes(1))
+
+    await act(async () => { oldText.resolve(pdfText("same wording")); await oldText.promise })
+    searchPdf(view, "same wording")
+    await waitFor(() => expect(reopened.second.getTextContent).toHaveBeenCalledTimes(1))
+    expect(view.getByLabelText("PDF 第 1 页")).toBeTruthy()
+    expect(view.getByText("扫描中 1/2")).toBeTruthy()
+    expect(onReopenedLocator).toHaveBeenCalledTimes(1)
+
+    await act(async () => { newText.resolve(pdfText("same wording")); await newText.promise })
+    await waitFor(() => expect(view.getByText("第 1/1 处 · 第 2 页")).toBeTruthy())
+    await waitFor(() => expect(onReopenedLocator).toHaveBeenLastCalledWith(expect.objectContaining({ pageIndex: 1 })))
   })
 
   it("leaves first open incomplete until a page actually renders", async () => {

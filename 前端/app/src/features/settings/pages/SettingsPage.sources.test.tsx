@@ -674,8 +674,9 @@ describe("来源管理异步交互回归", () => {
     renderSourcesSettings()
     const trigger = await screen.findByRole("button", { name: "新闻订阅 更多操作" })
     fireEvent.click(trigger)
-    expect(screen.getByRole("menu")).toBeTruthy()
-    fireEvent.keyDown(document, { key: "Escape" })
+    const item = within(screen.getByRole("menu")).getByRole("menuitem", { name: "编辑来源" })
+    item.focus()
+    fireEvent.keyDown(item, { key: "Escape" })
     expect(screen.queryByRole("menu")).toBeNull()
     expect(document.activeElement).toBe(trigger)
   })
@@ -715,5 +716,61 @@ describe("来源管理异步交互回归", () => {
     await waitFor(() => { expect(screen.queryByRole("button", { name: "清除凭据" })).toBeNull() })
     expect(screen.getByText("暂无查询状态 · 可选凭据未配置")).toBeTruthy()
     expect(screen.queryByText("暂无查询状态")).toBeNull()
+  })
+})
+
+describe.each(["CMS10 影视采集 更多操作", "添加来源"])("D09：%s 的键盘菜单", (label) => {
+  async function openMenu() {
+    vi.spyOn(getHavenClient(), "sourceRegistryList").mockResolvedValue(registryWith([{
+      ...tvboxDescriptor(), sourceId: "cms10", displayName: "CMS10 影视采集", kinds: ["search", "online_read"],
+    }]))
+    renderSourcesSettings()
+    fireEvent.click(await screen.findByRole("tab", { name: "影视" }))
+    const trigger = await screen.findByRole("button", { name: label })
+    await waitFor(() => expect((trigger as HTMLButtonElement).disabled).toBe(false))
+    trigger.focus()
+    // Native keyboard activation clicks without an outside pointer event.
+    fireEvent.click(trigger, { detail: 0 })
+    expect(trigger.getAttribute("aria-expanded")).toBe("true")
+    return trigger
+  }
+
+  it.each([
+    ["native isComposing", { isComposing: true }],
+    ["Windows IME keyCode 229", { keyCode: 229 }],
+  ] as const)("%s：Ctrl+K 后 Esc 留给输入法，不关闭菜单或抢焦点", async (_signal, flags) => {
+    const trigger = await openMenu()
+    const search = screen.getByRole<HTMLInputElement>("textbox", { name: "搜索设置" })
+    fireEvent.keyDown(trigger, { key: "k", ctrlKey: true })
+    expect(document.activeElement).toBe(search)
+    fireEvent.compositionStart(search)
+    fireEvent.change(search, { target: { value: "字号" } })
+    expect(fireEvent.keyDown(search, { key: "Escape", ...flags })).toBe(true)
+    expect(search.value).toBe("字号")
+    expect(document.activeElement).toBe(search)
+    expect(trigger.getAttribute("aria-expanded")).toBe("true")
+  })
+
+  it("忽略已由前置处理器消费的 Escape，之后可正常关闭并把菜单焦点还给触发器", async () => {
+    const trigger = await openMenu()
+    const item = within(screen.getByRole("menu")).getAllByRole("menuitem")[0]
+    item.focus()
+    item.addEventListener("keydown", (event) => event.preventDefault(), { once: true })
+    fireEvent.keyDown(item, { key: "Escape" })
+    expect(trigger.getAttribute("aria-expanded")).toBe("true")
+    expect(document.activeElement).toBe(item)
+
+    fireEvent.keyDown(item, { key: "Escape" })
+    expect(trigger.getAttribute("aria-expanded")).toBe("false")
+    expect(document.activeElement).toBe(trigger)
+  })
+
+  it("普通 Escape 可以关闭后台菜单，但不从无关输入框抢回焦点", async () => {
+    const trigger = await openMenu()
+    const filter = screen.getByRole("searchbox", { name: "搜索来源" })
+    filter.focus()
+    fireEvent.keyDown(filter, { key: "Escape" })
+    expect(trigger.getAttribute("aria-expanded")).toBe("false")
+    expect(document.activeElement).toBe(filter)
   })
 })
