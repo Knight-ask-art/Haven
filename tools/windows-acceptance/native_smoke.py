@@ -211,12 +211,27 @@ def main():
             native.type_keys("{ESC}",set_foreground=False)
             wait(lambda:not ctypes.windll.user32.IsWindow(handle),10)
             return
-        native.type_keys("%d",set_foreground=False)
-        native.type_keys(str(fixture.parent), with_spaces=True,set_foreground=False)
-        native.type_keys("{ENTER}",set_foreground=False)
-        Desktop(backend='uia').window(handle=native.handle).child_window(
-            auto_id="1",control_type="Button").wait("enabled visible",timeout=15).click_input()
-        wait(lambda:not user32.IsWindowVisible(native.handle),10)
+        try:
+            picker=Desktop(backend='uia').window(handle=native.handle)
+            field=picker.child_window(auto_id='1148',control_type='Edit')
+            if field.exists(timeout=1):
+                field.wait('visible enabled',timeout=15)
+                field.set_edit_text(str(fixture.parent))
+                wait(lambda:field.get_value()==str(fixture.parent),10)
+            else:
+                native.type_keys('%d',set_foreground=False)
+                edit=wait(lambda:next((e for e in native.descendants(control_type='Edit')
+                                      if e.has_keyboard_focus()),None),10)
+                edit.set_edit_text(str(fixture.parent))
+                edit.type_keys('{ENTER}',set_foreground=False)
+            picker.child_window(auto_id='1',control_type='Button').wait('enabled visible',timeout=15).invoke()
+            wait(lambda:not user32.IsWindowVisible(native.handle),10)
+        except Exception:
+            report['nativeFolderDialogs']=[{'title':w.window_text(),'controls':[
+                {'type':e.element_info.control_type,'name':e.window_text()[:160],
+                 'automationId':e.element_info.automation_id,'enabled':e.is_enabled()}
+                for e in w.descendants()[:80]]} for w in Desktop(backend='uia').windows(class_name='#32770',visible_only=True)]
+            raise
 
     def canvas_page(page):
         elements = driver.find_elements(By.CSS_SELECTOR, f'canvas[aria-label="PDF 第 {page} 页"]')

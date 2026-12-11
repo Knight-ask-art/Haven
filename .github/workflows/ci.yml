@@ -285,6 +285,7 @@ jobs:
             if ($result.fallbackError) { $lines += $result.fallbackError }
             if ($result.nativeForeground) { $lines += ($result.nativeForeground | ConvertTo-Json) }
             if ($result.foregroundActivationError) { $lines += $result.foregroundActivationError }
+            if ($result.nativeFolderDialogs) { $lines += ($result.nativeFolderDialogs | ConvertTo-Json -Depth 5 -Compress) }
             if ($result.nativeResourceProbe) { $lines += ($result.nativeResourceProbe | ConvertTo-Json -Depth 4) }
             if ($result.nativeImportFixture) { $lines += ($result.nativeImportFixture | ConvertTo-Json -Depth 4) }
             if ($result.nativeSavedProgress) { $lines += ($result.nativeSavedProgress | ConvertTo-Json -Depth 5) }
