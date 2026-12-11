@@ -179,9 +179,12 @@ def main():
                 break
             time.sleep(0.5)
         assert_true(native is not None, "Real Windows folder dialog did not open")
-        native.set_focus()
+        Desktop(backend='win32').window(handle=native.handle).set_focus()
         if cancel:
-            native.type_keys("{ESC}")
+            import ctypes
+            handle=native.handle
+            native.type_keys("{ESC}",set_foreground=False)
+            wait(lambda:not ctypes.windll.user32.IsWindow(handle),10)
             return
         native.type_keys("%d")
         native.type_keys(str(fixture.parent), with_spaces=True)
@@ -260,20 +263,31 @@ def main():
         from PIL import ImageStat
         native = Desktop(backend='uia').window(process=application_process.pid, title='栖阅 Haven')
         native.wait('visible', timeout=15)
-        native.set_focus()
+        def foreground():
+            Desktop(backend='win32').window(handle=native.handle).set_focus()
+            ctypes.windll.user32.GetForegroundWindow.restype=ctypes.c_void_p
+            assert_true(ctypes.windll.user32.GetForegroundWindow()==native.handle,'Application is not the actual foreground window')
+        foreground()
         report['fallbackTransport'] = 'Windows UI Automation and native keyboard/mouse input'
 
-        def control(name, kind=None):
+        def control(name, kind=None, visible=True):
             return wait(lambda: next((e for e in native.descendants()
-                if e.window_text() == name and e.is_visible()
+                if e.window_text() == name and (not visible or e.is_visible())
                 and (kind is None or e.element_info.control_type == kind)), None), 15)
 
-        def press(name):
-            native.set_focus()
-            target=control(name, 'Button')
-            wait(lambda:target.is_enabled(),15)
+        def activate(target):
+            from pywinauto.uia_defines import NoPatternInterfaceError
+            foreground()
             target.set_focus()
-            target.invoke()
+            try:
+                target.invoke()
+            except NoPatternInterfaceError:
+                target.click_input()
+
+        def press(name):
+            target=control(name, 'Button',visible=False)
+            wait(lambda:target.is_enabled(),15)
+            activate(target)
 
         def guide():
             return control('打开第一份内容', 'Window')
@@ -296,10 +310,14 @@ def main():
                 report.setdefault('uiaWindowSizes',[]).append({'requestedOuter':[width,height],
                     'actualOuter':str(native.rectangle()),'document':str(control('app','Document').rectangle())})
                 control('添加本地文件夹','Button').set_focus()
+                foreground()
                 for key, count in [('{TAB}',18),('+{TAB}',12)]:
+                    identities=set()
                     for _ in range(count):
-                        native.type_keys(key, pause=0.01)
+                        native.type_keys(key, pause=0.01,set_foreground=False)
                         wait(lambda: any(e.has_keyboard_focus() for e in guide().descendants()),5)
+                        identities.update(tuple(e.element_info.runtime_id) for e in guide().descendants() if e.has_keyboard_focus())
+                    assert_true(len(identities)>1,'Native Tab did not actually move keyboard focus')
                 native.capture_as_image().save(args.output / f'UIA-first-run-{width}x{height}.png')
         case('WIN-FIRST-GEOMETRY-KEYBOARD',geometry)
 
@@ -320,7 +338,16 @@ def main():
                          if e.window_text()==f'PDF 第 {page} 页' and e.is_visible()),None)
             if element is None:
                 return None
-            raster=element.capture_as_image().convert('RGB')
+            from PIL import ImageGrab
+            foreground()
+            bounds=element.rectangle()
+            document=control('app','Document').rectangle()
+            box=(max(bounds.left,document.left,0),max(bounds.top,document.top,0),
+                 min(bounds.right,document.right,ctypes.windll.user32.GetSystemMetrics(0)),
+                 min(bounds.bottom,document.bottom,ctypes.windll.user32.GetSystemMetrics(1)))
+            if box[2]-box[0]<20 or box[3]-box[1]<20:
+                return None
+            raster=ImageGrab.grab(bbox=box).convert('RGB')
             return raster if max(ImageStat.Stat(raster).stddev)>2 else None
 
         def sample_pdf():
@@ -350,16 +377,19 @@ def main():
             returns=[e for e in native.descendants(control_type='Button')
                      if e.window_text()=='返回入门指引' and e.is_visible()]
             if returns:
-                returns[0].invoke()
+                activate(returns[0])
             press('稍后再说')
-            native.type_keys('^k',pause=0.05)
+            wait(lambda:not any(e.window_text()=='打开第一份内容' for e in native.descendants(control_type='Window')),10)
+            foreground()
+            control('app','Document').set_focus()
+            native.type_keys('^k',pause=0.05,set_foreground=False)
             def focused_search():
                 return next((e for e in native.descendants(control_type='Edit')
                              if e.is_visible() and e.has_keyboard_focus()),None)
             search=wait(focused_search,15)
             identity=search.element_info.runtime_id
             search.type_keys('native-keyboard-draft',pause=0.02)
-            native.type_keys('^k',pause=0.05)
+            native.type_keys('^k',pause=0.05,set_foreground=False)
             current=wait(focused_search,15)
             assert_true(current.get_value()=='native-keyboard-draft','Native Ctrl+K cleared the draft')
             assert_true(current.element_info.runtime_id==identity,'Native Ctrl+K replaced the search field')
@@ -377,19 +407,22 @@ def main():
             return database_rows('SELECT section,schema_version,revision,data_json,updated_at FROM settings ORDER BY section')
 
         def navigate_library():
-            control('媒体库','Hyperlink').invoke()
+            activate(control('媒体库','Hyperlink'))
 
         def navigate_settings():
+            if not any(e.window_text()=='更多' for e in native.descendants(control_type='Button')):
+                navigate_library()
+                control('更多','Button')
             press('更多')
-            control('设置','Hyperlink').invoke()
+            activate(control('设置','Hyperlink'))
 
         def section(prefix):
             target=wait(lambda:next((e for e in native.descendants(control_type='Button')
                        if e.window_text().strip().startswith(prefix)),None),15)
-            target.invoke()
+            activate(target)
 
         def clean_form():
-            control('所有设置已保存','Text')
+            control('所有设置已保存','Text',visible=False)
 
         def library_radio():
             return wait(lambda:next((e for e in native.descendants(control_type='RadioButton')
@@ -399,9 +432,22 @@ def main():
             clean_form()
             library_radio().select()
             wait(lambda:library_radio().is_selected(),10)
-            control('有未保存的修改','Text')
+            control('有未保存的修改','Text',visible=False)
+
+        def reset_to_library():
+            pending=[e for e in native.descendants(control_type='Button') if e.window_text()=='放弃并离开']
+            if pending:
+                activate(pending[0])
+            else:
+                navigate_library()
+                wait(lambda:any(e.window_text() in ('放弃并离开','媒体库中还没有内容') for e in native.descendants()),15)
+                pending=[e for e in native.descendants(control_type='Button') if e.window_text()=='放弃并离开']
+                if pending:
+                    activate(pending[0])
+            control('媒体库中还没有内容','Text')
 
         def draft_guard():
+            reset_to_library()
             navigate_settings()
             section('通用')
             clean_form()
@@ -413,7 +459,7 @@ def main():
             assert_true(library_radio().is_selected(),'Continue editing lost the actual native draft')
             navigate_library()
             press('放弃并离开')
-            wait(lambda:not any(e.window_text().startswith('通用') for e in native.descendants(control_type='Button')),10)
+            control('媒体库中还没有内容','Text')
             assert_true(saved_settings()==before,'Discarding native settings unexpectedly wrote the database')
             native.capture_as_image().save(args.output/'UIA-D17-native-draft-guard.png')
         case('WIN-D17-NATIVE-DRAFT-GUARD',draft_guard)
@@ -429,6 +475,7 @@ def main():
             return result
 
         def summaries():
+            reset_to_library()
             navigate_settings()
             section('总览')
             baseline=wait(preferences,20)
@@ -440,34 +487,40 @@ def main():
             section('外观')
             clean_form()
             press('深色')
-            control('有未保存的修改','Text')
+            control('有未保存的修改','Text',visible=False)
             section('总览')
             assert_true(wait(preferences)==baseline,'Appearance draft leaked into confirmed native summaries')
             section('阅读')
             clean_form()
             press('默认字体')
-            control('系统无衬线').click_input()
-            control('有未保存的修改','Text')
+            option=control('系统无衬线',visible=False)
+            foreground()
+            option.set_focus()
+            option.click_input()
+            control('有未保存的修改','Text',visible=False)
             section('总览')
             assert_true(wait(preferences)==baseline,'Reading draft leaked into confirmed native summaries')
             section('播放')
             clean_form()
             press('1.5x')
-            control('有未保存的修改','Text')
+            control('有未保存的修改','Text',visible=False)
             section('总览')
             assert_true(wait(preferences)==baseline,'Playback draft leaked into confirmed native summaries')
             assert_true(saved_settings()==before,'Unsaved native preferences wrote backend settings')
             native.capture_as_image().save(args.output/'UIA-D23-native-confirmed-summaries.png')
             navigate_library()
             press('放弃并离开')
+            control('媒体库中还没有内容','Text')
         case('WIN-D23-NATIVE-CONFIRMED-SUMMARIES',summaries)
 
         def filters():
-            navigate_library()
+            reset_to_library()
             more=wait(lambda:[e for e in native.descendants(control_type='Button') if e.window_text()=='查看更多'],15)
             assert_true(len(more)>=2,'Book shelf browse entry is unavailable')
-            more[1].invoke()
-            press('展开更多筛选')
+            activate(more[1])
+            wait(lambda:any(e.window_text() in ('展开更多筛选','收起更多筛选') for e in native.descendants(control_type='Button')),15)
+            if not any(e.window_text()=='收起更多筛选' for e in native.descendants(control_type='Button')):
+                press('展开更多筛选')
             year=control('自定义年份','Edit')
             year.type_keys('2024',pause=0.05)
             press('筛选年份')
@@ -483,7 +536,7 @@ def main():
             assert_true(not any(e.element_info.runtime_id==identity and e.is_visible()
                         for e in native.descendants(control_type='Edit')),'Collapsed native year input remains visible')
             for _ in range(18):
-                native.type_keys('{TAB}',pause=0.01)
+                native.type_keys('{TAB}',pause=0.01,set_foreground=False)
                 assert_true(not any(e.element_info.runtime_id==identity and e.has_keyboard_focus()
                             for e in native.descendants(control_type='Edit')),'Tab entered a collapsed year input')
             assert_true(active_filter(),'Collapse removed the applied native filter')
@@ -495,13 +548,14 @@ def main():
         def open_native_fixture():
             entry=wait(lambda:next((e for e in native.descendants(control_type='Button')
                        if 'Haven Windows Fixture' in e.window_text()),None),60)
-            entry.invoke()
+            activate(entry)
             primary=wait(lambda:next((e for e in native.descendants(control_type='Button')
                          if e.window_text() in ('开始','继续','打开') and e.is_enabled()),None),60)
-            primary.invoke()
+            activate(primary)
 
         def real_pdf():
-            control('首页','Hyperlink').invoke()
+            reset_to_library()
+            activate(control('首页','Hyperlink'))
             press('打开入门指引')
             press('添加本地文件夹')
             native_folder()

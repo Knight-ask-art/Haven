@@ -108,6 +108,7 @@ jobs:
           path: app
           persist-credentials: false
       - name: Setup pinned Node
+        if: inputs.reuse_candidate_run_id == ''
         uses: actions/setup-node@v7.1.0
         with:
           node-version-file: app/.node-version
@@ -117,6 +118,7 @@ jobs:
           python-version: '3.12'
           architecture: ${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
       - name: Setup Rust
+        if: inputs.reuse_candidate_run_id == ''
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.94.1
