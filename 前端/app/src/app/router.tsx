@@ -149,7 +149,7 @@ const appRoutes: RouteObject[] = [
           },
           {
             path: "settings/:section?",
-            element: <SettingsPage />
+            element: <SettingsPage protectRouteLeave />
           },
           {
             path: "*",

@@ -28,6 +28,7 @@ import { DownloadSettings } from "../components/DownloadSettings"
 import { SettingsToggle as Toggle } from "../components/SettingsToggle"
 import { SourcesSettings } from "../components/SourcesSettings"
 import { SettingsDialog } from "../components/SettingsDialog"
+import { SettingsLeaveGuard } from "../components/SettingsLeaveGuard"
 import { AiSetupGuide } from "../components/AiSetupGuide"
 import "../components/ai-settings.css"
 import { SettingsNavigation, type SettingsNavId } from "../components/SettingsNavigation"
@@ -244,11 +245,11 @@ function parseResourcePreferenceContext(searchParams: URLSearchParams): Resource
   }
 }
 
-export function SettingsPage() {
+export function SettingsPage({ protectRouteLeave = false }: { protectRouteLeave?: boolean } = {}) {
   if (getHavenClientMode() === "unavailable") {
     return <SettingsUnavailableState />
   }
-  return <SettingsContent />
+  return <SettingsContent protectRouteLeave={protectRouteLeave} />
 }
 
 function SettingsUnavailableState() {
@@ -309,7 +310,7 @@ export function SettingsRuntimeStatusNotice({
   )
 }
 
-function SettingsContent() {
+function SettingsContent({ protectRouteLeave }: { protectRouteLeave: boolean }) {
   const navigate = useNavigate()
   const { section: sectionParam } = useParams<{ section?: string }>()
   const [searchParams] = useSearchParams()
@@ -448,6 +449,9 @@ function SettingsContent() {
   const downloadsForm = useSettingsForm("downloads", settingsGateway, onFormSaved)
   const privacyForm = useSettingsForm("privacy", settingsGateway, onFormSaved)
   const forms = { general: generalForm, appearance: appearanceForm, playback: playbackForm, reading: readingForm, comic: comicForm, downloads: downloadsForm, privacy: privacyForm }
+  // Only these explicit CAS forms belong to the route guard. AI, layout,
+  // assets and immediate operations retain their existing ownership.
+  const ordinaryForms = Object.values(forms)
   /**
    * 栖伴成功写入后的失效通知：只按分区名回源读取 authoritative 快照，
    * 不把回执里的 before/after 当成已保存值写进表单。保留本地草稿：Hook 会用
@@ -596,7 +600,10 @@ function SettingsContent() {
           </section>
         </div>
       </main>
-
+      {protectRouteLeave && <SettingsLeaveGuard
+        dirty={ordinaryForms.some((form) => form.isDirty && !form.isSaving)}
+        saving={ordinaryForms.some((form) => form.isSaving)}
+      />}
     </div>
   )
 }
