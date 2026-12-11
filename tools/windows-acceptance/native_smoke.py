@@ -61,6 +61,7 @@ def main():
     report["peMachine"] = hex(int.from_bytes(pe[pe_offset + 4:pe_offset + 6], "little"))
     driver = None
     application_process = None
+    application_log = (args.output / "native-application.log").open("w", encoding="utf-8")
     server_log = (args.output / "tauri-driver.log").open("w", encoding="utf-8")
     # No GitHub token is inherited by the application/test driver.
     env = {k: v for k, v in os.environ.items()
@@ -99,7 +100,7 @@ def main():
         nonlocal application_process
         import urllib.request
         application_process = subprocess.Popen([str(args.application)], env=env,
-                                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                                                stdout=application_log, stderr=subprocess.STDOUT)
         started = time.monotonic()
         endpoint = None
         while time.monotonic() - started < 40:
@@ -456,7 +457,11 @@ def main():
         report["fatal"] = traceback.format_exc()[-6000:]
         try:
             windows = Desktop(backend="uia").windows(title_re=".*栖阅.*", visible_only=True)
-            report["visibleApplicationWindows"] = [{"title": w.window_text(), "rectangle": str(w.rectangle())} for w in windows]
+            report["visibleApplicationWindows"] = [{"title": w.window_text(), "rectangle": str(w.rectangle()),
+                "controls": [{"type": c.element_info.control_type, "name": c.window_text()[:300]} for c in w.descendants()[:90]]} for w in windows]
+            processes = subprocess.check_output(['pwsh', '-NoProfile', '-Command',
+                "Get-CimInstance Win32_Process | Where-Object { $_.Name -in @('haven-tauri.exe','msedgewebview2.exe') } | Select-Object Name,ProcessId,ParentProcessId,CommandLine | ConvertTo-Json -Compress"], timeout=15)
+            report['nativeProcesses'] = processes.decode('utf-8', errors='replace')[-12000:]
             from PIL import ImageGrab
             ImageGrab.grab().save(args.output / "native-desktop-at-failure.png")
         except Exception as snapshot_error:
@@ -471,6 +476,8 @@ def main():
         server.stop()
         if application_process is not None and application_process.poll() is None:
             application_process.terminate()
+        application_log.close()
+        report["applicationLogTail"] = (args.output / "native-application.log").read_text(encoding="utf-8", errors="replace")[-6000:]
         server_log.close()
         report["driverLogTail"] = (args.output / "tauri-driver.log").read_text(encoding="utf-8", errors="replace")[-10000:]
         write_report()

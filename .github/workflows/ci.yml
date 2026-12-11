@@ -262,6 +262,8 @@ jobs:
             foreach ($case in $result.cases) { $lines += "- $($case.id): $($case.result) $($case.error)" }
             if ($result.fatal) { $lines += $result.fatal }
             if ($result.visibleApplicationWindows) { $lines += ($result.visibleApplicationWindows | ConvertTo-Json -Depth 3) }
+            if ($result.nativeProcesses) { $lines += $result.nativeProcesses }
+            if ($result.applicationLogTail) { $lines += $result.applicationLogTail }
             if ($result.driverLogTail) { $lines += $result.driverLogTail }
             $planned = if ($result.plannedCaseCount) { $result.plannedCaseCount } else { 7 }
             if (!$result.fatal -and $result.cases.Count -eq $planned -and @($result.cases | Where-Object result -ne 'pass').Count -eq 0) { $conclusion = 'success' }
