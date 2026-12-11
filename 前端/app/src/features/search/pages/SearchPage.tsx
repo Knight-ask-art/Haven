@@ -514,6 +514,19 @@ function TrendingBoardsFromBackend({ category, onOpenItem }: { category: SearchC
         <h2 className="text-xl font-bold tracking-tight">热门排行</h2>
         {refreshing && <span className="text-xs font-normal text-muted-foreground">正在更新</span>}
       </div>
+      {status === "error" && (
+        <div className="flex flex-wrap items-center gap-2">
+          <p role="status" className="text-xs text-muted-foreground">未能更新热榜，仍显示上次保存的榜单。</p>
+          <button
+            type="button"
+            onClick={retry}
+            disabled={Boolean(retryAvailableAt && retryAvailableAt > Date.now())}
+            className="rounded-full border border-border/60 px-3 py-1.5 text-xs font-semibold text-muted-foreground disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {retryAvailableAt && retryAvailableAt > Date.now() ? "稍后重试" : "重试"}
+          </button>
+        </div>
+      )}
       <div className={`search-trending-grid${visibleBoards.length === 1 ? " search-trending-grid--single" : ""}`}>
         {visibleBoards.map((board) => (
           <TrendingBoard

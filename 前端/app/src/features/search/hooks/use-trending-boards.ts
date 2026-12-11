@@ -59,12 +59,13 @@ export function useTrendingBoards(active: boolean): TrendingState & { retry: () 
         })
       } catch (error) {
         if (!stillCurrent()) return
-        setState({
-          boards: null,
-          status: "loading",
+        setState((current) => ({
+          ...current,
+          // A failed reread is not confirmation that a previously shown snapshot is empty.
+          status: current.boards?.boards.length ? "refreshing" : "loading",
           error: toHavenErrorOrNull(error),
           retryAvailableAt: null,
-        })
+        }))
       }
 
       try {
@@ -76,7 +77,7 @@ export function useTrendingBoards(active: boolean): TrendingState & { retry: () 
         const refreshError = toHavenErrorOrNull(error)
         setState((current) => ({
           boards: hasSnapshot || current.boards?.boards.length ? current.boards : null,
-          status: hasSnapshot || current.boards?.boards.length ? "ready" : "error",
+          status: "error",
           error: refreshError,
           retryAvailableAt: Date.now() + REFRESH_COOLDOWN_MS,
         }))
