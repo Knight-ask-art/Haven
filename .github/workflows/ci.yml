@@ -232,6 +232,7 @@ jobs:
           "HAVEN_ACCEPTANCE_APPLICATION=$($applications[0])" >> $env:GITHUB_ENV
           "HAVEN_ACCEPTANCE_OUTPUT=$out" >> $env:GITHUB_ENV
       - name: Exercise real Windows WebView2 and native folder dialog
+        timeout-minutes: 12
         shell: pwsh
         run: ./harness/tools/windows-acceptance/run.ps1 -Application $env:HAVEN_ACCEPTANCE_APPLICATION -Output $env:HAVEN_ACCEPTANCE_OUTPUT
       - name: Record bounded acceptance results on target commit
@@ -254,6 +255,7 @@ jobs:
             if (Test-Path (Join-Path $out 'windows-environment.json')) { $lines += Get-Content (Join-Path $out 'windows-environment.json') -Raw }
             foreach ($case in $result.cases) { $lines += "- $($case.id): $($case.result) $($case.error)" }
             if ($result.fatal) { $lines += $result.fatal }
+            if ($result.driverLogTail) { $lines += $result.driverLogTail }
             $planned = if ($result.plannedCaseCount) { $result.plannedCaseCount } else { 7 }
             if (!$result.fatal -and $result.cases.Count -eq $planned -and @($result.cases | Where-Object result -ne 'pass').Count -eq 0) { $conclusion = 'success' }
             $summary = $lines -join "`n"

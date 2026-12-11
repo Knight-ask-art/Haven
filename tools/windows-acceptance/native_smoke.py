@@ -36,6 +36,7 @@ def main():
     from selenium.webdriver.common.keys import Keys
     from selenium.webdriver.common.action_chains import ActionChains
     from selenium.webdriver.support.ui import WebDriverWait
+    from selenium.webdriver.remote.client_config import ClientConfig
     from pywinauto import Desktop
     from reportlab.pdfgen import canvas
 
@@ -93,9 +94,10 @@ def main():
         options = webdriver.EdgeOptions()
         options.set_capability("tauri:options", {"application": str(args.application)})
         last = None
-        for _ in range(30):
+        for _ in range(2):
             try:
-                result = webdriver.Remote("http://127.0.0.1:4444", options=options)
+                result = webdriver.Remote("http://127.0.0.1:4444", options=options,
+                    client_config=ClientConfig(remote_server_addr="http://127.0.0.1:4444", timeout=30))
                 result.set_script_timeout(30)
                 return result
             except Exception as exc:
@@ -220,6 +222,7 @@ def main():
             click(button('打开入门指引'))
         dialog()
 
+    write_report()
     try:
         embedded = json.loads(subprocess.check_output([str(args.application), "--verify-bundle"],
                                                        text=True, encoding="utf-8", env=env))
@@ -441,6 +444,7 @@ def main():
         except subprocess.TimeoutExpired:
             server.kill()
         server_log.close()
+        report["driverLogTail"] = (args.output / "tauri-driver.log").read_text(encoding="utf-8", errors="replace")[-10000:]
         write_report()
     if any(item['result'] != 'pass' for item in report['cases']):
         raise SystemExit(1)
