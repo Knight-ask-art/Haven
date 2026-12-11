@@ -13,6 +13,11 @@ const blocked: StorageLocationDto = {
   locationId: "0196f0d2-0000-7000-8000-000000000074", displayName: "合成已断开媒体目录",
   providerType: "local", status: "disconnected",
 }
+const peer: StorageLocationDto = {
+  locationId: "0196f0d2-0000-7000-8000-000000000072", displayName: "合成目录 B",
+  providerType: "local", status: "connected",
+}
+const nativePickerCancelled = { code: "OPERATION_CANCELLED", userMessage: "操作已取消", retryable: false }
 const unavailable = { code: "RESOURCE_UNAVAILABLE", userMessage: "存储位置根目录不可达", retryable: false }
 const denied = { code: "SECURITY_POLICY_DENIED", userMessage: "存储位置在探测期间被断开，拒绝扫描", retryable: false }
 const taskId = "local-bind-scan"
@@ -24,13 +29,25 @@ let scanCallbackId: number | null
 let pendingProbe: Promise<void> | undefined
 let pendingAck: Promise<void> | undefined
 let readback: Promise<StorageLocationDto[]> | undefined
+const queuedReads: Array<Promise<StorageLocationDto[]>> = []
+let peerStatus: StorageLocationDto["status"] | undefined
+let peerAvailable: boolean
+let expectRebindCancellation: boolean
+function snapshot(): StorageLocationDto[] {
+  return [{ ...registered, status: persistedStatus }, peerStatus === undefined ? blocked : { ...peer, status: peerStatus }]
+}
 const notice = vi.fn()
 const network = vi.fn(async () => { throw new Error("provider and network disabled in B04") })
 const unexpected = vi.fn((command: string) => { throw new Error(`native command not allowed in B04: ${command}`) })
-const invoke = vi.fn(async (command: string, parameters?: { request?: { storageLocationId: string }; onEvent?: { id: number }; taskId?: string }) => {
-  if (command === "storage_location_list") return readback ?? [{ ...registered, status: persistedStatus }, blocked]
+const invoke = vi.fn(async (command: string, parameters?: { request?: { storageLocationId: string }; onEvent?: { id: number }; taskId?: string; storageLocationId?: string }) => {
+  if (command === "storage_location_list") return queuedReads.shift() ?? readback ?? snapshot()
   if (command === "cloud_storage_list") return { oauthAvailable: false, accounts: [] }
   if (command === "library_scan_start") {
+    if (parameters?.request?.storageLocationId === peer.locationId && parameters.onEvent?.id != null
+      && peerStatus !== undefined && !peerAvailable) {
+      peerStatus = "missing"
+      throw unavailable
+    }
     if (parameters?.request?.storageLocationId !== registered.locationId || parameters.onEvent?.id == null) {
       return unexpected(command)
     }
@@ -48,18 +65,25 @@ const invoke = vi.fn(async (command: string, parameters?: { request?: { storageL
     return { schemaVersion: 1, operationId: taskId, taskId, alreadyRunning: false }
   }
   if (command === "scan_cancel" && parameters?.taskId === taskId) return { taskId, alreadyTerminal: false, phase: "cancelled" }
+  if (command === "storage_location_rebind_local_directory" && expectRebindCancellation
+    && parameters?.storageLocationId === registered.locationId) throw nativePickerCancelled
   return unexpected(command)
 })
 function row(location: StorageLocationDto = registered) {
   return within(screen.getByRole("row", { name: new RegExp(location.displayName) }))
 }
 const attempts = () => invoke.mock.calls.filter(([command]) => command === "library_scan_start").map(([, args]) => args?.request)
-function complete(kind: "completed" | "cancelled" = "completed") {
+function complete(kind: "completed" | "cancelled" = "completed", sequence = 2) {
   if (scanCallbackId === null) throw new Error("no owned synthetic scan")
   act(() => callbacks.get(scanCallbackId!)!({ index: 0, message: {
-    kind, at: "2026-12-10T00:00:00Z", operationId: taskId, sequence: 2,
+    kind, at: "2026-12-10T00:00:00Z", operationId: taskId, sequence,
     data: { taskId, filesSeen: 2, recognized: 1, new: 1, updated: 0, skipped: 1, errors: 0, currentItem: null, message: null },
   } }))
+}
+async function visit() {
+  const view = render(<StorageSettings showNotice={notice} />)
+  await screen.findByText(registered.displayName)
+  return view
 }
 async function allowReconnectAndReenter() {
   const view = render(<StorageSettings showNotice={notice} />)
@@ -84,6 +108,10 @@ beforeEach(() => {
   pendingProbe = undefined
   pendingAck = undefined
   readback = undefined
+  queuedReads.length = 0
+  peerStatus = undefined
+  peerAvailable = true
+  expectRebindCancellation = false
   callbacks.clear()
   vi.stubGlobal("fetch", network)
   vi.stubGlobal("__TAURI_INTERNALS__", {
@@ -100,6 +128,7 @@ afterEach(async () => {
   cleanup()
   await act(async () => {})
   removeTrackedScan(registered.locationId)
+  removeTrackedScan(peer.locationId)
   expect(unexpected).not.toHaveBeenCalled()
   expect(network).not.toHaveBeenCalled()
   vi.unstubAllGlobals()
@@ -304,4 +333,75 @@ it("does not read back with the storage view closed or add a second read to a la
   expect(row().getByText("暂不可访问")).toBeTruthy()
   expect(listReads()).toBe(2)
   expect(attempts()).toHaveLength(1)
+})
+
+it("keeps newer binding-B authority when binding-A's earlier optimistic-in-time list arrives after B drops", async () => {
+  persistedStatus = "missing"
+  peerStatus = "connected"
+  await visit()
+  const oldRead = deferred<StorageLocationDto[]>()
+  queuedReads.push(oldRead.promise)
+  const retryA = row().getByRole("button", { name: "重试扫描" })
+  act(() => { fireEvent.click(retryA); fireEvent.click(retryA) })
+  await waitFor(() => expect(listReads()).toBe(2))
+  expect(attempts()).toEqual([{ storageLocationId: registered.locationId }])
+  const staleRead = snapshot()
+  expect(staleRead.map(item => item.status)).toEqual(["connected", "connected"])
+  expect(row().queryByText("可用")).toBeNull()
+
+  peerAvailable = false
+  fireEvent.click(row(peer).getByRole("button", { name: "扫描" }))
+  await waitFor(() => expect(listReads()).toBe(3))
+  expect(await row(peer).findByText("暂不可访问")).toBeTruthy()
+  expect(row(peer).getByText(/未能启动扫描/)).toBeTruthy()
+  await act(async () => oldRead.resolve(staleRead))
+  expect(row().getByText("可用")).toBeTruthy()
+  expect(row(peer).queryByText("可用")).toBeNull()
+  expect(row(peer).getByText("暂不可访问")).toBeTruthy()
+  expect(attempts()).toEqual([{ storageLocationId: registered.locationId }, { storageLocationId: peer.locationId }])
+  expect(invoke.mock.calls.some(([command]) => /rebind|pick|remove/.test(command))).toBe(false)
+})
+
+it("does not strand a returned settings page on a pre-probe missing snapshot after its already requested retry completes", async () => {
+  const probe = deferred<void>()
+  persistedStatus = "missing"
+  pendingProbe = probe.promise
+  const first = await visit()
+  fireEvent.click(row().getByRole("button", { name: "重试扫描" }))
+  await waitFor(() => expect(attempts()).toEqual([{ storageLocationId: registered.locationId }]))
+  expect(persistedStatus).toBe("missing")
+
+  first.unmount()
+  await visit()
+  expect(listReads()).toBe(2)
+  expect(row().getByText("暂不可访问")).toBeTruthy()
+  expect(row().queryByText("可用")).toBeNull()
+
+  await act(async () => probe.resolve(undefined))
+  await waitFor(() => expect(scanCallbackId).not.toBeNull())
+  expect(persistedStatus).toBe("connected")
+  complete("completed", 1)
+  expect(await row().findByText(/扫描完成 · 已见 2 · 新增 1/)).toBeTruthy()
+  expect(await row().findByText("可用")).toBeTruthy()
+  expect(attempts()).toEqual([{ storageLocationId: registered.locationId }])
+  expect(invoke.mock.calls.some(([command]) => /rebind|pick|remove/.test(command))).toBe(false)
+})
+
+it("keeps deliberate rebind cancellation distinct from retrying the already registered directory", async () => {
+  persistedStatus = "missing"
+  expectRebindCancellation = true
+  await visit()
+  fireEvent.click(row().getByLabelText(`${registered.displayName}的更多操作`))
+  fireEvent.click(row().getByRole("button", { name: "重新绑定" }))
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith("storage_location_rebind_local_directory", { storageLocationId: registered.locationId }, undefined))
+  expect(attempts()).toEqual([])
+  expect(row().getByText("暂不可访问")).toBeTruthy()
+  expect(row().queryByText("可用")).toBeNull()
+  expect(notice).not.toHaveBeenCalled()
+
+  fireEvent.click(row().getByRole("button", { name: "重试扫描" }))
+  await waitFor(() => expect(scanCallbackId).not.toBeNull())
+  expect(attempts()).toEqual([{ storageLocationId: registered.locationId }])
+  expect(await row().findByText("可用")).toBeTruthy()
+  expect(invoke.mock.calls.filter(([command]) => command === "storage_location_rebind_local_directory")).toHaveLength(1)
 })
