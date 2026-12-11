@@ -1,3 +1,4 @@
+import { useRef, type KeyboardEvent } from "react"
 import { useNavigate } from "react-router"
 import { cn } from "@/lib/utils"
 import { artworkSrcSet } from "@/lib/artwork-url"
@@ -44,6 +45,7 @@ export function MediaCard({
   artworkCategory,
 }: MediaCardProps) {
   const navigate = useNavigate()
+  const spacePressed = useRef(false)
   const srcSet = (() => {
     if (!imageUrl) return undefined
     // haven 受控海报：补 w 参数占位，后端后续按 w 转码
@@ -59,6 +61,34 @@ export function MediaCard({
       onClick()
     } else {
       navigate(`/work/${id}`)
+    }
+  }
+
+  const ownsActivationKey = (event: KeyboardEvent<HTMLDivElement>) =>
+    event.target === event.currentTarget &&
+    !event.defaultPrevented &&
+    !event.nativeEvent.isComposing &&
+    event.keyCode !== 229 &&
+    !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey
+
+  const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (!ownsActivationKey(event)) return
+    if (event.key === "Enter") {
+      event.preventDefault()
+      if (!event.repeat) handleClick()
+    } else if (event.key === " ") {
+      event.preventDefault()
+      if (!event.repeat) spacePressed.current = true
+    }
+  }
+
+  const handleKeyUp = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (event.key !== " ") return
+    const shouldActivate = spacePressed.current && ownsActivationKey(event)
+    spacePressed.current = false
+    if (shouldActivate) {
+      event.preventDefault()
+      handleClick()
     }
   }
 
@@ -96,13 +126,16 @@ export function MediaCard({
   return (
     <div 
       className={cn(
-        "group relative flex flex-col gap-3 cursor-pointer outline-none shrink-0",
+        "group relative flex flex-col gap-3 cursor-pointer outline-none shrink-0 focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-inset",
         layout === "portrait" 
           ? "w-[140px] md:w-[160px] lg:w-[200px]" 
           : "w-[240px] md:w-[280px] lg:w-[340px]",
         className
       )}
       onClick={handleClick}
+      onKeyDown={handleKeyDown}
+      onKeyUp={handleKeyUp}
+      onBlur={() => { spacePressed.current = false }}
       tabIndex={0}
       role="button"
     >
