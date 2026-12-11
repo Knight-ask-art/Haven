@@ -51,6 +51,9 @@ def main():
               "applicationSha256": hashlib.sha256(args.application.read_bytes()).hexdigest(),
               "scope": "Windows native smoke; not full PR audit acceptance",
               "cases": [{"id": identifier, "result": "not-run"} for identifier in CASE_IDS]}
+    pe = args.application.read_bytes()
+    pe_offset = int.from_bytes(pe[60:64], "little")
+    report["peMachine"] = hex(int.from_bytes(pe[pe_offset + 4:pe_offset + 6], "little"))
     driver = None
     server_log = (args.output / "tauri-driver.log").open("w", encoding="utf-8")
     # No GitHub token is inherited by the application/test driver.

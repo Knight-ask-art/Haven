@@ -11,7 +11,8 @@ $version = $webviews[0].VersionInfo.FileVersion
 $driverRoot = Join-Path $env:RUNNER_TEMP 'haven-edge-driver'
 New-Item -ItemType Directory -Force -Path $driverRoot | Out-Null
 $archive = Join-Path $driverRoot 'driver.zip'
-Invoke-WebRequest "https://msedgedriver.microsoft.com/$version/edgedriver_win64.zip" -OutFile $archive
+$driverArchitecture = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'win64' }
+Invoke-WebRequest "https://msedgedriver.microsoft.com/$version/edgedriver_$driverArchitecture.zip" -OutFile $archive
 Expand-Archive -LiteralPath $archive -DestinationPath $driverRoot -Force
 $driver = Join-Path $driverRoot 'msedgedriver.exe'
 $signature = Get-AuthenticodeSignature $driver
@@ -19,6 +20,7 @@ if ($signature.Status -ne 'Valid') { throw 'Microsoft Edge driver signature vali
 @{
   os = (Get-CimInstance Win32_OperatingSystem | Select-Object Caption,Version,BuildNumber)
   webview2 = $version
+  architecture = $env:PROCESSOR_ARCHITECTURE
   edgeDriverSha256 = (Get-FileHash $driver -Algorithm SHA256).Hash.ToLowerInvariant()
   applicationSha256 = (Get-FileHash $Application -Algorithm SHA256).Hash.ToLowerInvariant()
   sourceCommit = '6840a69bfcbe1ee9b1cbd7e432d89479220858d7'
