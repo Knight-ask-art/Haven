@@ -18,7 +18,9 @@ import traceback
 EXPECTED_SHA = "6840a69bfcbe1ee9b1cbd7e432d89479220858d7"
 CASE_IDS = ["WIN-NATIVE-BOOT", "WIN-FIRST-DIALOG", "WIN-FIRST-GEOMETRY-KEYBOARD",
             "WIN-NATIVE-FOLDER-CANCEL", "WIN-PDF-SAMPLE-C04-BOUNDS",
-            "WIN-REAL-PDF-IMPORT", "WIN-REAL-PDF-RESTART-RESUME"]
+            "WIN-REAL-PDF-IMPORT", "WIN-REAL-PDF-RESTART-RESUME",
+            "WIN-D14-NATIVE-CTRL-K", "WIN-D01-NATIVE-FILTER-COLLAPSE",
+            "WIN-D17-NATIVE-DRAFT-GUARD", "WIN-D23-NATIVE-CONFIRMED-SUMMARIES"]
 
 
 def main():
@@ -51,6 +53,7 @@ def main():
               "applicationSha256": hashlib.sha256(args.application.read_bytes()).hexdigest(),
               "scope": "Windows native smoke; not full PR audit acceptance",
               "cases": [{"id": identifier, "result": "not-run"} for identifier in CASE_IDS]}
+    report["plannedCaseCount"] = len(CASE_IDS)
     pe = args.application.read_bytes()
     pe_offset = int.from_bytes(pe[60:64], "little")
     report["peMachine"] = hex(int.from_bytes(pe[pe_offset + 4:pe_offset + 6], "little"))
@@ -80,10 +83,11 @@ def main():
                     driver.save_screenshot(str(args.output / f"{identifier}-failure.png"))
                 except Exception:
                     pass
-            raise
+            return False
         finally:
             record["seconds"] = round(time.monotonic() - started, 2)
             write_report()
+        return True
 
     def connect():
         options = webdriver.EdgeOptions()
@@ -104,7 +108,11 @@ def main():
 
     def button(text):
         return wait(lambda: next((e for e in driver.find_elements(By.TAG_NAME, "button")
-                                 if e.is_displayed() and e.text.strip() == text), None))
+                                 if e.is_displayed() and e.is_enabled() and e.text.strip() == text), None))
+
+    def click(element):
+        driver.execute_script("arguments[0].scrollIntoView({block:'center'})", element)
+        element.click()
 
     def label(text):
         return wait(lambda: next((e for e in driver.find_elements(By.CSS_SELECTOR, "[aria-label]")
@@ -149,13 +157,68 @@ def main():
     def canvas_page(page):
         elements = driver.find_elements(By.CSS_SELECTOR, f'canvas[aria-label="PDF 第 {page} 页"]')
         return bool(elements) and driver.execute_script(
-            "return arguments[0].width>0 && arguments[0].height>0", elements[0])
+            """const c=arguments[0]; if(!c.width||!c.height)return false;
+            const p=c.getContext('2d').getImageData(0,0,c.width,c.height).data;
+            for(let i=0;i<p.length;i+=4)if(p[i+3]>0&&(p[i]<240||p[i+1]<240||p[i+2]<240))return true;
+            return false;""", elements[0])
+
+    def raster_hash(page):
+        element = driver.find_element(By.CSS_SELECTOR, f'canvas[aria-label="PDF 第 {page} 页"]')
+        image = driver.execute_script("return arguments[0].toDataURL('image/png')", element)
+        return hashlib.sha256(image.encode()).hexdigest()
 
     def open_fixture():
         entry = wait(lambda: next((e for e in driver.find_elements(By.XPATH,
-                     "//*[text()='Haven Windows Fixture']") if e.is_displayed()), None), 60)
-        entry.click()
+                     "//*[@role='button'][.//*[text()='Haven Windows Fixture']]") if e.is_displayed()), None), 60)
+        click(entry)
+        # Library cards open the authoritative Work detail, not the reader directly.
+        wait(lambda: '/work/' in driver.current_url or '/reader/' in driver.current_url, 60)
+        if '/work/' in driver.current_url:
+            primary = wait(lambda: next((e for e in driver.find_elements(By.TAG_NAME, 'button')
+                            if e.is_displayed() and e.is_enabled()
+                            and e.text.strip() in ('开始', '继续', '打开')), None), 60)
+            click(primary)
         wait(lambda: canvas_page(1) or canvas_page(2), 60)
+
+    def go_path(path):
+        from urllib.parse import urlsplit
+        current = urlsplit(driver.current_url)
+        driver.get(current.scheme + '://' + current.netloc + path)
+        wait(lambda: driver.execute_script('return !!window.__TAURI_INTERNALS__'))
+
+    def settings_section(prefix):
+        navigation = label('设置分类')
+        target = wait(lambda: next((e for e in navigation.find_elements(By.TAG_NAME, 'button')
+                                   if e.text.strip().startswith(prefix)), None))
+        click(target)
+
+    def saved_form_ready():
+        wait(lambda: '所有设置已保存' in driver.find_element(By.TAG_NAME, 'body').text)
+
+    def choose_library_draft():
+        saved_form_ready()
+        radio = wait(lambda: next((e for e in driver.find_elements(By.CSS_SELECTOR,
+                       'input[name="general-launch-page"][value="library"]') if e.is_enabled()), None))
+        click(radio.find_element(By.XPATH, './ancestor::label[1]'))
+        wait(lambda: radio.is_selected())
+        wait(lambda: '有未保存的修改' in driver.find_element(By.TAG_NAME, 'body').text)
+        return radio
+
+    def dock_library():
+        dock = label('全局浮动导航栏')
+        target = next(e for e in dock.find_elements(By.TAG_NAME, 'a') if e.text.strip() == '媒体库')
+        click(target)
+
+    def restore_first_guide():
+        for native in Desktop(backend='uia').windows(class_name='#32770', visible_only=True):
+            native.set_focus()
+            native.type_keys('{ESC}')
+        go_path('/')
+        wait(lambda: driver.find_elements(By.CSS_SELECTOR, '[role="dialog"]')
+             or driver.find_elements(By.XPATH, "//button[normalize-space()='打开入门指引']"))
+        if not any(e.is_displayed() for e in driver.find_elements(By.CSS_SELECTOR, '[role="dialog"]')):
+            click(button('打开入门指引'))
+        dialog()
 
     try:
         embedded = json.loads(subprocess.check_output([str(args.application), "--verify-bundle"],
@@ -166,8 +229,9 @@ def main():
         driver = connect()
         report["webDriverCapabilities"] = {k: v for k, v in driver.capabilities.items()
                                          if k in ["browserName", "browserVersion", "platformName"]}
-        case("WIN-NATIVE-BOOT", lambda: wait(lambda: driver.execute_script(
-             "return !!window.__TAURI_INTERNALS__ && document.body.innerText.includes('栖阅')")))
+        if not case("WIN-NATIVE-BOOT", lambda: wait(lambda: driver.execute_script(
+             "return !!window.__TAURI_INTERNALS__ && document.body.innerText.includes('栖阅')"))):
+            raise RuntimeError('Native boot failed; dependent UI scenarios cannot execute')
         case("WIN-FIRST-DIALOG", dialog)
 
         def geometry_and_focus():
@@ -201,10 +265,12 @@ def main():
         case("WIN-NATIVE-FOLDER-CANCEL", cancel_picker)
 
         def sample():
+            restore_first_guide()
             button("用示例 PDF 试读").click()
             wait(lambda: canvas_page(1), 60)
+            first_raster = raster_hash(1)
             label("下一页").click()
-            wait(lambda: canvas_page(2))
+            wait(lambda: canvas_page(2) and raster_hash(2) != first_raster)
             page = label("跳转到指定页")
             page.send_keys(Keys.CONTROL, "a")
             page.send_keys("999", Keys.ENTER)
@@ -217,6 +283,7 @@ def main():
         case("WIN-PDF-SAMPLE-C04-BOUNDS", sample)
 
         def real_import():
+            restore_first_guide()
             button("添加本地文件夹").click()
             native_folder()
             button("查看媒体库").click()
@@ -227,7 +294,7 @@ def main():
             # Wait for observable save acknowledgement rather than sleeping and claiming persistence.
             wait(lambda: "保存中" not in driver.find_element(By.TAG_NAME, "body").text)
             driver.save_screenshot(str(args.output / "native-import-page2.png"))
-        case("WIN-REAL-PDF-IMPORT", real_import)
+        imported = case("WIN-REAL-PDF-IMPORT", real_import)
 
         def restart():
             nonlocal driver
@@ -249,7 +316,116 @@ def main():
             wait(lambda: label("跳转到指定页").get_attribute("value") == "2", 60)
             wait(lambda: canvas_page(2))
             driver.save_screenshot(str(args.output / "native-restart-resume-page2.png"))
-        case("WIN-REAL-PDF-RESTART-RESUME", restart)
+        if imported:
+            case("WIN-REAL-PDF-RESTART-RESUME", restart)
+        else:
+            pending = next(c for c in report['cases'] if c['id']=='WIN-REAL-PDF-RESTART-RESUME')
+            pending.update(result='blocked', error='A successfully rendered/saved page-two import is required')
+
+        def native_ctrl_k():
+            go_path('/')
+            for e in driver.find_elements(By.TAG_NAME, 'button'):
+                if e.is_displayed() and e.text.strip() == '稍后再说':
+                    click(e)
+                    break
+            ActionChains(driver).key_down(Keys.CONTROL).send_keys('k').key_up(Keys.CONTROL).perform()
+            search = wait(lambda: next((e for e in driver.find_elements(By.CSS_SELECTOR, 'input')
+                         if e.is_displayed() and e.get_attribute('placeholder') == '搜索媒体库和已启用的在线来源'), None))
+            wait(lambda: driver.switch_to.active_element == search)
+            search.send_keys('native-keyboard-draft')
+            before = driver.current_url
+            ActionChains(driver).key_down(Keys.CONTROL).send_keys('k').key_up(Keys.CONTROL).perform()
+            wait(lambda: driver.switch_to.active_element == search)
+            assert_true(search.get_attribute('value') == 'native-keyboard-draft', 'Ctrl+K cleared the live native input')
+            assert_true(driver.current_url == before, 'Ctrl+K replaced the current search entry')
+            driver.save_screenshot(str(args.output / 'D14-native-ctrl-k.png'))
+        case('WIN-D14-NATIVE-CTRL-K', native_ctrl_k)
+
+        def native_filters():
+            go_path('/library/browse/book')
+            click(button('展开更多筛选'))
+            year = label('自定义年份')
+            year.send_keys('2024')
+            click(button('筛选年份'))
+            wait(lambda: '2024' in driver.current_url)
+            year = label('自定义年份')
+            year.send_keys(Keys.CONTROL, 'a')
+            year.send_keys('2023')
+            before = driver.current_url
+            click(button('收起更多筛选'))
+            assert_true(not year.is_displayed(), 'Collapsed native filter is still visible')
+            for _ in range(18):
+                driver.switch_to.active_element.send_keys(Keys.TAB)
+                assert_true(driver.switch_to.active_element != year, 'Tab entered a collapsed native year field')
+            assert_true(driver.current_url == before, 'Collapsing filters changed the query')
+            click(button('展开更多筛选'))
+            assert_true(label('自定义年份').get_attribute('value') == '2023', 'Collapsed filter discarded its draft')
+            driver.save_screenshot(str(args.output / 'D01-native-filters.png'))
+        case('WIN-D01-NATIVE-FILTER-COLLAPSE', native_filters)
+
+        def native_leave_guard():
+            go_path('/settings/general')
+            baseline = invoke('settings_get', {'section':'general'})
+            radio = choose_library_draft()
+            dock_library()
+            dialog()
+            assert_true('/settings/general' in driver.current_url, 'Native navigation discarded the unsaved draft')
+            wait(lambda: driver.switch_to.active_element.text.strip() == '继续编辑')
+            click(button('继续编辑'))
+            assert_true(radio.is_selected(), 'Rejecting navigation lost the draft')
+            dock_library()
+            dialog()
+            click(button('放弃并离开'))
+            wait(lambda: driver.current_url.rstrip('/').endswith('/library'))
+            assert_true(invoke('settings_get', {'section':'general'}) == baseline, 'Discard unexpectedly wrote settings')
+            driver.save_screenshot(str(args.output / 'D17-native-leave.png'))
+        case('WIN-D17-NATIVE-DRAFT-GUARD', native_leave_guard)
+
+        def native_saved_summaries():
+            go_path('/settings')
+            names = ('当前主题','阅读字体','启动页','默认播放倍速')
+            def preferences():
+                panel = label('当前偏好')
+                values = {}
+                for name in names:
+                    item = next((e for e in panel.find_elements(By.TAG_NAME, 'button') if e.text.strip().startswith(name)), None)
+                    if item is None:
+                        return None
+                    values[name] = item.find_elements(By.TAG_NAME, 'p')[1].text
+                if any(any(s in value for s in ['读取','不可用','未确认','…','—']) for value in values.values()):
+                    return None
+                return values
+            baseline = wait(preferences)
+            sections = ('general','appearance','reading','playback')
+            saved = {s:invoke('settings_get', {'section':s}) for s in sections}
+            settings_section('通用')
+            choose_library_draft()
+            settings_section('总览')
+            assert_true(wait(preferences)==baseline, 'General draft leaked into native summaries')
+            settings_section('外观')
+            saved_form_ready()
+            group = label('主题')
+            click(next(e for e in group.find_elements(By.TAG_NAME,'button') if e.text.strip()=='深色'))
+            settings_section('总览')
+            assert_true(wait(preferences)==baseline, 'Appearance draft leaked into native summaries')
+            settings_section('阅读')
+            saved_form_ready()
+            click(label('默认字体'))
+            click(button('系统无衬线'))
+            settings_section('总览')
+            assert_true(wait(preferences)==baseline, 'Reading font draft leaked into native summaries')
+            settings_section('播放')
+            saved_form_ready()
+            group=label('默认倍速')
+            click(next(e for e in group.find_elements(By.TAG_NAME,'button') if e.text.strip()=='1.5x'))
+            settings_section('总览')
+            assert_true(wait(preferences)==baseline, 'Playback draft leaked into native summaries')
+            assert_true({s:invoke('settings_get', {'section':s}) for s in sections} == saved,
+                        'Unsaved native drafts changed backend settings')
+            driver.save_screenshot(str(args.output / 'D23-native-confirmed-summaries.png'))
+            dock_library()
+            click(button('放弃并离开'))
+        case('WIN-D23-NATIVE-CONFIRMED-SUMMARIES', native_saved_summaries)
     except Exception:
         report["fatal"] = traceback.format_exc()[-6000:]
         raise
@@ -266,6 +442,8 @@ def main():
             server.kill()
         server_log.close()
         write_report()
+    if any(item['result'] != 'pass' for item in report['cases']):
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

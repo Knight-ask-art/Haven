@@ -11,7 +11,7 @@ checks its embedded source identity, and exercises a real Tauri/WebView2 window.
 The Microsoft Edge driver must pass Authenticode verification. Only generated
 PDF content and a fresh hosted-runner profile are used.
 
-The seven bounded checks cover native boot, the first-content dialog, its two
+The bounded checks cover native boot, the first-content dialog, its two
 window sizes and native Tab/Shift+Tab, native folder-picker cancellation, sample
 PDF page rendering and out-of-range page entry (part of C04), real folder import,
 and real PDF page-two resume after closing/relaunching the application. Results
@@ -19,13 +19,28 @@ distinguish pass, fail and not-run. A check run and downloadable JSON/screenshot
 are produced, including source/candidate/installer hashes and Windows/WebView2
 versions. A hosted Windows Server runner is not Windows 10/11 desktop certification.
 
+The audit stage also exercises real native Ctrl+K preservation (D14), expanded
+year-filter collapse with an applied filter and retained draft (D01), the actual
+settings keep/discard navigation dialog (D17), and all four confirmed summaries
+while real settings forms hold unsaved drafts (D23). It uses production IPC for
+read-only settings verification, never a mock bridge. Independent UI checks
+continue after a failed PDF scenario; dependent resume is explicitly blocked if
+the required saved page was not established. Raster checks require nonblank
+canvas pixels, and the sample's second raster must differ from its first.
+
+`windows_runner=windows-11-arm` selects an actual Windows 11 ARM hosted VM. Keep
+architecture/OS evidence separate from the x64 hosted Windows Server run.
+Once a candidate has been preserved, `reuse_candidate_run_id` reuses that exact
+installed tree for subsequent UI checks. Its clean embedded PR identity is
+verified again, and the report labels this as restored content, not a new install.
+
 `pr75-matrix.json` preserves all 77 audit rows mentioning Windows/native gaps.
 Only 35 rows explicitly record changes included in PR #75. The other rows include
 unpublished fixes and unresolved defects. The cited unpublished combination
 `2fb0301` is not available through this repository's commit API. Do not silently
 test unrelated remote branches as if they contained that combination.
 
-These seven smoke checks **do not** close all audit rows. Real Chinese IME,
+These checks **do not** close all audit rows. Real Chinese IME,
 external players, removable-disk/reparse-point behavior, actual provider faults,
 installation on the supported Windows 10/11 OS versions and unpublished patches
 need their own evidence. The runtime/release film-TV matrix is also separate.
