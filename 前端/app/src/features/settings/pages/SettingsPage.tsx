@@ -36,7 +36,7 @@ import { AboutSettings, GeneralSettings, UpdateSettings } from "../components/Sy
 import { SystemSettingsRow, SystemSettingsSection } from "../components/SystemSettingsLayout"
 import { toHavenError } from "@/lib/ipc/errors"
 import { getHavenClientMode } from "@/lib/ipc/runtime"
-import type { AppearanceAssetKindWire, AppearanceAssetWire, ComicSettingsValue, GeneralSettingsValue, AppearanceSettingsValue, PlaybackSettingsValue, PreferenceComicPatchWire, PreferenceGetResult, PreferenceReadingPatchWire, PreferenceTargetWire, PrivacySettingsValue, ReadingFontFamilyWire, ReadingPatchWire, ReadingSettingsValue, SettingsSectionWire, SettingsValue, ThemeWire, UiFontPresetWire, WallpaperSelection } from "@/lib/ipc/settings-wire"
+import type { AppearanceAssetKindWire, AppearanceAssetWire, ComicSettingsValue, AppearanceSettingsValue, PlaybackSettingsValue, PreferenceComicPatchWire, PreferenceGetResult, PreferenceReadingPatchWire, PreferenceTargetWire, PrivacySettingsValue, ReadingFontFamilyWire, ReadingPatchWire, ReadingSettingsValue, SettingsSectionWire, SettingsValue, ThemeWire, UiFontPresetWire, WallpaperSelection } from "@/lib/ipc/settings-wire"
 import type { SettingsFormController } from "@/features/settings/lib/useSettingsForm"
 import { useSettingsForm } from "@/features/settings/lib/useSettingsForm"
 import { useAiProviderSettings, type AiProviderSettingsController } from "@/features/settings/lib/useAiProviderSettings"
@@ -626,6 +626,13 @@ const OVERVIEW_UNAVAILABLE_VALUE = "不可用"
 const OVERVIEW_ERROR_TITLE = "统计暂时不可用"
 const OVERVIEW_ERROR_HINT = "读取失败，请重试。"
 
+/** A current preference needs a same-section saved snapshot, not the form's draft or default fallback. */
+function overviewSavedPreference(form: SettingsFormController, label: (saved: SettingsValue) => string | null): string {
+  const { state } = form
+  if (state.status === "loading") return "正在读取…"
+  return ("saved" in state ? label(state.saved) : null) ?? "未能读取"
+}
+
 /**
  * 总览渲染器：页头 + 按**已保存布局**排列的模块。
  *
@@ -645,15 +652,15 @@ export function SettingsOverview({ state, forms, layout, onSelectSection, onRetr
   const hasData = state.status === "ready" && hasReadingOverviewData(stats)
   const isLoading = state.status === "loading"
   const isError = state.status === "error"
-  const appearance = appearanceDisplayValue(forms.appearance)
-  const reading = readingDisplayValue(forms.reading)
-  const general = generalDisplayValue(forms.general)
-  const playback = playbackDisplayValue(forms.playback)
   const preferences = [
-    { label: "当前主题", value: optionLabel(THEME_OPTIONS, appearance.theme), section: "appearance" as const },
-    { label: "阅读字体", value: readingFontLabel(reading.fontFamily), section: "reading" as const },
-    { label: "启动页", value: optionLabel(LAUNCH_PAGE_OPTIONS, general.launchPage), section: "general" as const },
-    { label: "默认播放倍速", value: optionLabel(PLAYBACK_RATE_OPTIONS, playback.defaultPlaybackRate), section: "playback" as const },
+    { label: "当前主题", value: overviewSavedPreference(forms.appearance, (saved) =>
+      saved.section === "appearance" ? optionLabel(THEME_OPTIONS, saved.theme) : null), section: "appearance" as const },
+    { label: "阅读字体", value: overviewSavedPreference(forms.reading, (saved) =>
+      saved.section === "reading" ? readingFontLabel(saved.fontFamily) : null), section: "reading" as const },
+    { label: "启动页", value: overviewSavedPreference(forms.general, (saved) =>
+      saved.section === "general" ? optionLabel(LAUNCH_PAGE_OPTIONS, saved.launchPage) : null), section: "general" as const },
+    { label: "默认播放倍速", value: overviewSavedPreference(forms.playback, (saved) =>
+      saved.section === "playback" ? optionLabel(PLAYBACK_RATE_OPTIONS, saved.defaultPlaybackRate) : null), section: "playback" as const },
   ]
   // 四种状态各自的取值/脚注：loading 说在读、error 说读不到、ready 有数据才下结论、
   // empty 才是真正的「暂无记录」。
@@ -1158,12 +1165,6 @@ function SettingRow({ title, description, children, icon, danger = false }: { ti
       <div className="shrink-0 sm:ml-8">{children}</div>
     </div>
   )
-}
-
-function generalDisplayValue(form: SettingsFormController): GeneralSettingsValue {
-  const value = form.displayValue
-  if (value.section === "general") return value
-  return { section: "general", launchPage: "home", restoreSession: false, language: "zh_cn", notifications: true }
 }
 
 function appearanceDisplayValue(form: SettingsFormController): AppearanceSettingsValue {
