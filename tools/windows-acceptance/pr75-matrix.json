@@ -1,0 +1,621 @@
+{
+  "sourceCommit": "6840a69bfcbe1ee9b1cbd7e432d89479220858d7",
+  "rows": [
+    {
+      "id": "A01",
+      "issue": "多季剧错集（P1 · 易 · 可执行复现）",
+      "prScope": "第 1 批 · 已在草稿；同一版本按季再按集自动续播，未知季/集保留既有确定规则",
+      "localOnlyScope": "—",
+      "limitation": "外部播放器与 Windows 原生实播未验；不代表跨版本自动切换。",
+      "nativeAcceptance": "not-run"
+    },
+    {
+      "id": "A05",
+      "issue": "写不进进度却无提示（P2 · 中 · 可执行复现）",
+      "prScope": "第 5 批 · 已在草稿",
+      "localOnlyScope": "—",
+      "limitation": "已核范围之外不判定；未做原生 Windows 验收。",
+      "nativeAcceptance": "not-run"
+    },
+    {
+      "id": "A06",
+      "issue": "直播时长显示损坏并错误跳零（P2 · 易 · 可执行复现）",
+      "prScope": "第 3 批 · 已在草稿",
+      "localOnlyScope": "—",
+      "limitation": "已核范围之外不判定；未做原生 Windows 验收。",
+      "nativeAcceptance": "not-run"
+    },
+    {
+      "id": "A07",
+      "issue": "设置读取失败违背已关自动行为（P2 · 中 · 源码核实）",
+      "prScope": "第 4 批 · 已在草稿",
+      "localOnlyScope": "—",
+      "limitation": "已核范围之外不判定；未做原生 Windows 验收。",
+      "nativeAcceptance": "not-run"
+    },
+    {
+      "id": "A08",
+      "issue": "不同影视一律显示固定播出时间（P3 · 易 · 源码核实）",
+      "prScope": "—",
+      "localOnlyScope": "第 17 轮 · 本地已验、未推送",
+      "limitation": "已核范围之外不判定；未做原生 Windows 验收。",
+      "nativeAcceptance": "not-run"
+    },
+    {
+      "id": "A09",
+      "issue": "已看或部分观看进度在选集不标（P3 · 易 · 源码核实）",
+      "prScope": "—",
+      "localOnlyScope": "第 13 轮 · 本地已验、未推送",
+      "limitation": "已核范围之外不判定；未做原生 Windows 验收。",
+      "nativeAcceptance": "not-run"
+    },
+    {
+      "id": "A10",
+      "issue": "换源无条件承诺保留播放位置（P3 · 易 · 源码核实）",
+      "prScope": "—",
+      "localOnlyScope": "第 15 轮 · 本地已验、未推送",
+      "limitation": "已核范围之外不判定；未做原生 Windows 验收。",
+      "nativeAcceptance": "not-run"
+    },
+    {
+      "id": "A11",
+      "issue": "合法 WebVTT cue ID 被当注释丢弃（P2 · 易 · 可执行复现）",
+      "prScope": "第 1 批 · 已在草稿；合法 cue ID 及真正指令分隔已核；解析与净化的控制用例通过",
+      "localOnlyScope": "—",
+      "limitation": "未验实际 Windows 播放器与外部字幕源。",
+      "nativeAcceptance": "not-run"
+    },
+    {
+      "id": "A13",
+      "issue": "部分被丢弃的字幕仍称“已加载”（P3 · 中 · 源码核实）",
+      "prScope": "—",
+      "localOnlyScope": "第 29 轮 · 本地已验、未推送；当前外挂字幕部分有效，保留有效字幕并注明部分失败",
+      "limitation": "已核范围之外不判定；未做原生 Windows 验收。",
+      "nativeAcceptance": "not-run"
+    },
+    {
+      "id": "A15",
+      "issue": "重选已加载 HLS 字幕一直显示加载（P3 · 易 · 源码核实）",
+      "prScope": "—",
+      "localOnlyScope": "第 18 轮 · 本地已验、未推送",
+      "limitation": "已核范围之外不判定；未做原生 Windows 验收。",
+      "nativeAcceptance": "not-run"
+    },
+    {
+      "id": "A16",
+      "issue": "另一剪辑的同前缀文件被当外挂字幕（P3 · 易 · 源码核实）",
+      "prScope": "—",
+      "localOnlyScope": "第 32 轮 · 本地已验、未推送；仅同目录可确认的同扩展长文件存在时，不把另剪辑的明确字幕串给短版",
+      "limitation": "异扩展、未知命名的兼容分支不扩大；无真实原生播放。",
+      "nativeAcceptance": "not-run"
+    },
+    {
+      "id": "A20",
+      "issue": "同集成功恢复后旧失败状态常驻（P3 · 中 · 源码核实）",
+      "prScope": "—",
+      "localOnlyScope": "第 11 轮 · 本地已验、未推送",
+      "limitation": "已核范围之外不判定；未做原生 Windows 验收。",
+      "nativeAcceptance": "not-run"
+    },
+    {
+      "id": "A22",
+      "issue": "菜单把本站已知不支持的外字幕伪装成可选（P3 · 易 · 源码核实）",
+      "prScope": "—",
+      "localOnlyScope": "第 12 轮 · 本地已验、未推送",
+      "limitation": "已核范围之外不判定；未做原生 Windows 验收。",
+      "nativeAcceptance": "not-run"
+    },
+    {
+      "id": "A23",
+      "issue": "媒体的位置尚未知时能保存误导书签（P2 · 易 · 源码核实）",
+      "prScope": "第 9 批 · 已在草稿",
+      "localOnlyScope": "—",
+      "limitation": "已核范围之外不判定；未做原生 Windows 验收。",
+      "nativeAcceptance": "not-run"
+    },
+    {
+      "id": "A24",
+      "issue": "重看已结束影片可能直接定位结尾（P2 · 易 · 源码核实）",
+      "prScope": "第 7 批 · 已在草稿",
+      "localOnlyScope": "—",
+      "limitation": "已核范围之外不判定；未做原生 Windows 验收。",
+      "nativeAcceptance": "not-run"
+    },
+    {
+      "id": "A25",
+      "issue": "键盘 Tab 聚焦到已隐藏的播放器控件（P3 · 易 · 源码核实）",
+      "prScope": "—",
+      "localOnlyScope": "第 10 轮 · 本地已验、未推送",
+      "limitation": "已核范围之外不判定；未做原生 Windows 验收。",
+      "nativeAcceptance": "not-run"
+    },
+    {
+      "id": "B02",
+      "issue": "同库一个坏 EPUB 可让别处已改名的正常文件永久分家（P1 · 易 · 可执行复现）",
+      "prScope": "第 3 批 · 已在草稿；明确扫描不确定状态及重查改名候选，保留同绑定唯一完整哈希条件",
+      "localOnlyScope": "—",
+      "limitation": "未做 Windows 重解析点和外盘原生验收。",
+      "nativeAcceptance": "not-run"
+    },
+    {
+      "id": "B03",
+      "issue": "绑上父目录和一个子目录，实为一份文件却入库两次（P2 · 易 · 可执行复现）",
+      "prScope": "—",
+      "localOnlyScope": "—",
+      "limitation": "合成真实注册和 SQLite 扫描证实父子目录可重复；安全预检、确认、不同副本与 Windows 路径策略未交付。",
+      "nativeAcceptance": "not-run"
+    },
+    {
+      "id": "B04",
+      "issue": "拔盘触发「需要重新绑定」后，插回原盘不能直接重扫恢复（P2 · 易 · 源码核实）",
+      "prScope": "第 14 批 · 已在草稿；同已登记绑定的手动重扫、无自动扫描或重绑",
+      "localOnlyScope": "—",
+      "limitation": "已核范围之外不判定；未做原生 Windows 验收。",
+      "nativeAcceptance": "not-run"
+    },
+    {
+      "id": "B06",
+      "issue": "图片漫画页全移走后，空文件夹仍占用一个「可用」作品（P2 · 易 · 可执行复现）",
+      "prScope": "—",
+      "localOnlyScope": "W51/W52 · 已本地验收未推送；确认登记的图片漫画目录为空时给扫描提示，补回图片并重扫即清除，身份与续读不变",
+      "limitation": "详情页可用状态与实际缺页仍不一致；读取失败不等于空，未做 Windows 实机验证。",
+      "nativeAcceptance": "not-run"
+    },
+    {
+      "id": "B07",
+      "issue": "影视 HLS 离线下载成功后被判「无法确认」，不能定位、删除（P1 · 易 · 可执行复现）",
+      "prScope": "第 1 批 · 已在草稿",
+      "localOnlyScope": "—",
+      "limitation": "已核范围之外不判定；未做原生 Windows 验收。",
+      "nativeAcceptance": "not-run"
+    },
+    {
+      "id": "B08",
+      "issue": "在同一个下载页点「刷新」，仍看不到已经移走或接回的离线副本（P1 · 易 · 可执行复现）",
+      "prScope": "第 3 批 · 已在草稿",
+      "localOnlyScope": "—",
+      "limitation": "已核范围之外不判定；未做原生 Windows 验收。",
+      "nativeAcceptance": "not-run"
+    },
+    {
+      "id": "B11",
+      "issue": "下载一批全部取消后，批次标题仍像在进行，只展示 0/N 及百分比（P3 · 易 · 可执行复现）",
+      "prScope": "—",
+      "localOnlyScope": "第 8 轮 · 本地已验、未推送",
+      "limitation": "已核范围之外不判定；未做原生 Windows 验收。",
+      "nativeAcceptance": "not-run"
+    },
+    {
+      "id": "B20",
+      "issue": "后台扫描进“正在索引”瞬间已扫描和新增计数倒退到 0（P3 · 易 · 源码核实）",
+      "prScope": "第 12 批 · 已在草稿",
+      "localOnlyScope": "—",
+      "limitation": "已核范围之外不判定；未做原生 Windows 验收。",
+      "nativeAcceptance": "not-run"
+    },
+    {
+      "id": "B21",
+      "issue": "扫描中途失败会把刚已入库的部分报告成“新增 0”（P2 · 中 · 源码核实）",
+      "prScope": "第 13 批 · 已在草稿",
+      "localOnlyScope": "—",
+      "limitation": "已核范围之外不判定；未做原生 Windows 验收。",
+      "nativeAcceptance": "not-run"
+    },
+    {
+      "id": "B23",
+      "issue": "本地库可成功登记零字节 MP4/CBZ，打开时才知道完全不可用（P2 · 易 · 源码核实）",
+      "prScope": "第 17 批 · 已在草稿；仅普通扫描中新遇MP4/CBZ 0B；旧已登记身份/可用性不改；普通 MP4/CBZ 加上九种已识别的本地剧集后缀：0B 不写入持久剧集索引；同集有多候选仍判冲突，补全且无冲突后可重扫；精确 Public CI/CodeQL 双绿（6840a69）",
+      "localOnlyScope": "—",
+      "limitation": "不迁移已入库的旧空记录，无原生 Windows 播放",
+      "nativeAcceptance": "not-run"
+    },
+    {
+      "id": "B24",
+      "issue": "“部分媒体库已加载”时按新扫描刷新，分页会悄悄撤掉后页的待移出选择（P2 · 中 · 源码核实）",
+      "prScope": "第 8 批 · 已在草稿",
+      "localOnlyScope": "—",
+      "limitation": "已核范围之外不判定；未做原生 Windows 验收。",
+      "nativeAcceptance": "not-run"
+    },
+    {
+      "id": "B25",
+      "issue": "下载“需处理”横幅叫用户查看任务提示，但“重试”按钮常只刷新列表（P3 · 易 · 源码核实）",
+      "prScope": "—",
+      "localOnlyScope": "第 18 轮 · 本地已验、未推送",
+      "limitation": "已核范围之外不判定；未做原生 Windows 验收。",
+      "nativeAcceptance": "not-run"
+    },
+    {
+      "id": "B29",
+      "issue": "下载页后续页加载失败，会把第一批已经读取的任务全藏起来（P2 · 中 · 源码核实）",
+      "prScope": "第 9 批 · 已在草稿；保留首批、部分失败、从头重读，不承诺快照",
+      "localOnlyScope": "—",
+      "limitation": "已核范围之外不判定；未做原生 Windows 验收。",
+      "nativeAcceptance": "not-run"
+    },
+    {
+      "id": "B31",
+      "issue": "空间不足后提示「下载已暂停」，任务实际是终止失败而非暂停（P3 · 易 · 源码核实）",
+      "prScope": "第 10 批 · 已在草稿",
+      "localOnlyScope": "—",
+      "limitation": "已核范围之外不判定；未做原生 Windows 验收。",
+      "nativeAcceptance": "not-run"
+    },
+    {
+      "id": "C01",
+      "issue": "PDF 文本提取失败连带隐藏已画好的页面（P1 · 跨文本提取失败 · 可执行复现）",
+      "prScope": "第 1 批 · 已在草稿",
+      "localOnlyScope": "—",
+      "limitation": "已核范围之外不判定；未做原生 Windows 验收。",
+      "nativeAcceptance": "not-run"
+    },
+    {
+      "id": "C02",
+      "issue": "关闭 PDF 查找后迟到结果仍跳页（P2 · 容易 · 可执行复现）",
+      "prScope": "第 1 批 · 已在草稿",
+      "localOnlyScope": "—",
+      "limitation": "已核范围之外不判定；未做原生 Windows 验收。",
+      "nativeAcceptance": "not-run"
+    },
+    {
+      "id": "C04",
+      "issue": "跳页框超范围后不回填有效页码（P3 · 容易 · 可执行复现）",
+      "prScope": "第 6 批 · 已在草稿",
+      "localOnlyScope": "—",
+      "limitation": "已核范围之外不判定；未做原生 Windows 验收。",
+      "nativeAcceptance": "not-run"
+    },
+    {
+      "id": "C05",
+      "issue": "PDF 进度写失败后停在原页无重试提示（P2 · 临时写失败 · 可执行复现）",
+      "prScope": "第 2 批 · 已在草稿",
+      "localOnlyScope": "—",
+      "limitation": "已核范围之外不判定；未做原生 Windows 验收。",
+      "nativeAcceptance": "not-run"
+    },
+    {
+      "id": "C06",
+      "issue": "Markdown 代码围栏被拆成假章节（P2 · 容易 · 可执行复现）",
+      "prScope": "第 7 批 · 已在草稿",
+      "localOnlyScope": "—",
+      "limitation": "已核范围之外不判定；未做原生 Windows 验收。",
+      "nativeAcceptance": "not-run"
+    },
+    {
+      "id": "C07",
+      "issue": "EPUB 显示未解码的标点实体（P3 · 英文 EPUB · 可执行复现）",
+      "prScope": "—",
+      "localOnlyScope": "第 16 轮 · 本地已验、未推送",
+      "limitation": "已核范围之外不判定；未做原生 Windows 验收。",
+      "nativeAcceptance": "not-run"
+    },
+    {
+      "id": "C10",
+      "issue": "阅读器不跟随运行中的系统明暗切换（P3 · 容易 · 源码核实）",
+      "prScope": "—",
+      "localOnlyScope": "第 25 轮 · 本地已验、未推送；只让已确认跟随系统的文章和图书调整纸色，明确手动色与固定暖色不改",
+      "limitation": "未改保存、滚动或其他阅读器；未验 Windows 系统切色。",
+      "nativeAcceptance": "not-run"
+    },
+    {
+      "id": "C13",
+      "issue": "点已有文章高亮会直接删除（P1 · 容易误触 · 源码核实）",
+      "prScope": "第 1 批 · 已在草稿",
+      "localOnlyScope": "—",
+      "limitation": "已核范围之外不判定；未做原生 Windows 验收。",
+      "nativeAcceptance": "not-run"
+    },
+    {
+      "id": "C14",
+      "issue": "长选区无法定位且提示不清楚（P2 · 容易 · 可执行复现）",
+      "prScope": "第 10 批 · 已在草稿",
+      "localOnlyScope": "—",
+      "limitation": "已核范围之外不判定；未做原生 Windows 验收。",
+      "nativeAcceptance": "not-run"
+    },
+    {
+      "id": "C16",
+      "issue": "一个失败版本压掉健康镜像和版本（P2 · 部分来源失败 · 可执行复现）",
+      "prScope": "第 11 批 · 已在草稿",
+      "localOnlyScope": "—",
+      "limitation": "已核范围之外不判定；未做原生 Windows 验收。",
+      "nativeAcceptance": "not-run"
+    },
+    {
+      "id": "C17",
+      "issue": "正文打不开后无法切到健康镜像（P1 · 坏正文时 · 源码核实）",
+      "prScope": "第 8 批 · 已在草稿",
+      "localOnlyScope": "—",
+      "limitation": "已核范围之外不判定；未做原生 Windows 验收。",
+      "nativeAcceptance": "not-run"
+    },
+    {
+      "id": "C18",
+      "issue": "漫画缩略图抽屉无法访问后半页（P2 · 超49页 · 源码核实）",
+      "prScope": "—",
+      "localOnlyScope": "第 9 轮 · 本地已验、未推送",
+      "limitation": "已核范围之外不判定；未做原生 Windows 验收。",
+      "nativeAcceptance": "not-run"
+    },
+    {
+      "id": "C21",
+      "issue": "漫画书签操作失败仅回滚图标（P2 · 写失败 · 源码核实）",
+      "prScope": "—",
+      "localOnlyScope": "第 13 轮 · 本地已验、未推送",
+      "limitation": "已核范围之外不判定；未做原生 Windows 验收。",
+      "nativeAcceptance": "not-run"
+    },
+    {
+      "id": "C23",
+      "issue": "Ctrl+F 在漫画中误触发全屏（P3 · 易触发 · 源码核实）",
+      "prScope": "—",
+      "localOnlyScope": "第 19 轮 · 本地已验、未推送",
+      "limitation": "已核范围之外不判定；未做原生 Windows 验收。",
+      "nativeAcceptance": "not-run"
+    },
+    {
+      "id": "C24",
+      "issue": "漫画页数缩短后旧续读位置失效（P2 · 页数收缩 · 源码核实）",
+      "prScope": "—",
+      "localOnlyScope": "第 7 轮 · 本地已验、未推送；超出当前漫画章节的显式书签不盖掉进度，无效翻页不解锁预览",
+      "limitation": "不延伸到所有漫画结构变更、原生设备。",
+      "nativeAcceptance": "not-run"
+    },
+    {
+      "id": "C25",
+      "issue": "PDF 同页目录目标都跳到页顶（P2 · 有同页目录项 · 源码核实）",
+      "prScope": "第 12 批 · 已在草稿",
+      "localOnlyScope": "—",
+      "limitation": "已核范围之外不判定；未做原生 Windows 验收。",
+      "nativeAcceptance": "not-run"
+    },
+    {
+      "id": "C29",
+      "issue": "深层 HTML 标题不跟随实际目录高亮（P3 · 多级 HTML · 源码核实）",
+      "prScope": "—",
+      "localOnlyScope": "第 8 轮 · 本地已验、未推送",
+      "limitation": "已核范围之外不判定；未做原生 Windows 验收。",
+      "nativeAcceptance": "not-run"
+    },
+    {
+      "id": "D01",
+      "issue": "点击「收起筛选」不收起（P3 · 易遇 · 可执行复现）",
+      "prScope": "第 6 批 · 已在草稿",
+      "localOnlyScope": "—",
+      "limitation": "已核范围之外不判定；未做原生 Windows 验收。",
+      "nativeAcceptance": "not-run"
+    },
+    {
+      "id": "D02",
+      "issue": "全局本地搜索后页读失败时，连已经读到的本地结果一起消失（P2 · 边缘 · 可执行复现）",
+      "prScope": "—",
+      "localOnlyScope": "第 4 轮 · 本地已验、未推送",
+      "limitation": "已核范围之外不判定；未做原生 Windows 验收。",
+      "nativeAcceptance": "not-run"
+    },
+    {
+      "id": "D03",
+      "issue": "中文输入法还在组词，库内浏览已经反复切换结果（P2 · 易遇 · 可执行复现）",
+      "prScope": "第 4 批 · 已在草稿",
+      "localOnlyScope": "—",
+      "limitation": "已核范围之外不判定；未做原生 Windows 验收。",
+      "nativeAcceptance": "not-run"
+    },
+    {
+      "id": "D04",
+      "issue": "库内搜索把已加载数说成找到的总数（P3 · 易遇 · 可执行复现）",
+      "prScope": "—",
+      "localOnlyScope": "第 14 轮 · 本地已验、未推送",
+      "limitation": "已核范围之外不判定；未做原生 Windows 验收。",
+      "nativeAcceptance": "not-run"
+    },
+    {
+      "id": "D05",
+      "issue": "保留旧浏览链接可触发 Windows 不显示的筛选（P3 · 边缘 · 可执行复现）",
+      "prScope": "—",
+      "localOnlyScope": "第 12 轮 · 本地已验、未推送",
+      "limitation": "已核范围之外不判定；未做原生 Windows 验收。",
+      "nativeAcceptance": "not-run"
+    },
+    {
+      "id": "D06",
+      "issue": "Dock 的「更多」打开后，Escape 无法关闭，展开状态也未暴露（P3 · 中等 · 可执行复现）",
+      "prScope": "—",
+      "localOnlyScope": "第 16 轮 · 本地已验、未推送",
+      "limitation": "已核范围之外不判定；未做原生 Windows 验收。",
+      "nativeAcceptance": "not-run"
+    },
+    {
+      "id": "D07",
+      "issue": "主搜索输入没有持久标签，只靠 placeholder（P3 · 中等 · 可执行复现）",
+      "prScope": "—",
+      "localOnlyScope": "第 9 轮 · 本地已验、未推送",
+      "limitation": "已核范围之外不判定；未做原生 Windows 验收。",
+      "nativeAcceptance": "not-run"
+    },
+    {
+      "id": "D08",
+      "issue": "本地搜索历史写入失败没有提示（P3 · 边缘 · 可执行复现）",
+      "prScope": "—",
+      "localOnlyScope": "第 24 轮 · 本地已验、未推送；仅明确授权本地历史更新失败反馈",
+      "limitation": "已核范围之外不判定；未做原生 Windows 验收。",
+      "nativeAcceptance": "not-run"
+    },
+    {
+      "id": "D09",
+      "issue": "设置搜索把中文候选提交键当成打开设置（P2 · 易遇 · 可执行复现）",
+      "prScope": "第 2 批 · 已在草稿",
+      "localOnlyScope": "—",
+      "limitation": "已核范围之外不判定；未做原生 Windows 验收。",
+      "nativeAcceptance": "not-run"
+    },
+    {
+      "id": "D10",
+      "issue": "引导读不到已绑定目录时静默当作列表为空（P2 · 中等 · 可执行复现）",
+      "prScope": "—",
+      "localOnlyScope": "第 3 轮 · 本地已验、未推送",
+      "limitation": "已核范围之外不判定；未做原生 Windows 验收。",
+      "nativeAcceptance": "not-run"
+    },
+    {
+      "id": "D11",
+      "issue": "媒体库分类仅鼠标能展开，Tab 会落进看不见的按钮（P2 · 中等 · 可执行复现）",
+      "prScope": "—",
+      "localOnlyScope": "第 2 轮 · 本地已验、未推送；媒体库键盘展开分类及焦点收起",
+      "limitation": "已核范围之外不判定；未做原生 Windows 验收。",
+      "nativeAcceptance": "not-run"
+    },
+    {
+      "id": "D13",
+      "issue": "本地作品未知年份被显示为「0」（P3 · 易遇 · 可执行复现）",
+      "prScope": "—",
+      "localOnlyScope": "第 10 轮 · 本地已验、未推送",
+      "limitation": "已核范围之外不判定；未做原生 Windows 验收。",
+      "nativeAcceptance": "not-run"
+    },
+    {
+      "id": "D14",
+      "issue": "已在搜索页时按 Ctrl+K 会清掉现有搜索，不会聚焦输入（P2 · 易遇 · 可执行复现）",
+      "prScope": "第 1 批 · 已在草稿；原搜索页保留查询；并入场景 D12 首页 Ctrl+K 空搜索框聚焦且不写历史，实际页面链合成 8/8（6840a69）",
+      "localOnlyScope": "—",
+      "limitation": "未做原生 Windows 键盘或输入法",
+      "nativeAcceptance": "not-run"
+    },
+    {
+      "id": "D17",
+      "issue": "离开设置页会无提示丢掉未保存普通设置（P2 · 易遇 · 源码核实）",
+      "prScope": "第 16 批 · 已在草稿",
+      "localOnlyScope": "—",
+      "limitation": "已核范围之外不判定；未做原生 Windows 验收。",
+      "nativeAcceptance": "not-run"
+    },
+    {
+      "id": "D19",
+      "issue": "外观引导称首页模块可调，实际没有对应控制且首页不读取布局（P3 · 易遇 · 源码核实）",
+      "prScope": "—",
+      "localOnlyScope": "第 30 轮 · 本地已验、未推送；只更正外观实际支持项，不恢复首页模块编辑",
+      "limitation": "已核范围之外不判定；未做原生 Windows 验收。",
+      "nativeAcceptance": "not-run"
+    },
+    {
+      "id": "D20",
+      "issue": "重新生成诊断报告失败后，还允许确认上一次报告（P2 · 中等 · 可执行复现）",
+      "prScope": "—",
+      "localOnlyScope": "第 22 轮 · 本地已验、未推送",
+      "limitation": "已核范围之外不判定；未做原生 Windows 验收。",
+      "nativeAcceptance": "not-run"
+    },
+    {
+      "id": "D21",
+      "issue": "无关的字体资产读盘拖住启动页与所有外观设置（P2 · 边缘 · 源码核实）",
+      "prScope": "—",
+      "localOnlyScope": "第 31 轮 · 本地已验、未推送；启动页和主题不等待字体目录，保留保存与归属",
+      "limitation": "已核范围之外不判定；未做原生 Windows 验收。",
+      "nativeAcceptance": "not-run"
+    },
+    {
+      "id": "D22",
+      "issue": "库内年份/字母及排序选中状态只通过颜色呈现（P3 · 易遇 · 源码核实）",
+      "prScope": "—",
+      "localOnlyScope": "第 19 轮 · 本地已验、未推送",
+      "limitation": "已核范围之外不判定；未做原生 Windows 验收。",
+      "nativeAcceptance": "not-run"
+    },
+    {
+      "id": "D23",
+      "issue": "总览把未保存的预设当作“当前主题/启动页/播放倍速”（P3 · 易遇 · 源码核实）",
+      "prScope": "第 18 批 · 已在草稿；仅四个确认设置摘要；无默认伪装",
+      "localOnlyScope": "—",
+      "limitation": "已核范围之外不判定；未做原生 Windows 验收。",
+      "nativeAcceptance": "not-run"
+    },
+    {
+      "id": "D24",
+      "issue": "阅读总览把所有图书偏好标成“小说”（P3 · 易遇 · 源码核实）",
+      "prScope": "—",
+      "localOnlyScope": "第 28 轮 · 本地已验、未推送；阅读总览图书标签，不推断体裁、不改统计",
+      "limitation": "已核范围之外不判定；未做原生 Windows 验收。",
+      "nativeAcceptance": "not-run"
+    },
+    {
+      "id": "D25",
+      "issue": "首页、设置、媒体库嵌套多个 main，破坏读屏唯一主区域（P3 · 易遇 · 源码核实）",
+      "prScope": "—",
+      "localOnlyScope": "第 33 轮 · 本地已验、未推送；只验媒体库总览、设置和下载三处唯一主地标；保留原滚动与焦点",
+      "limitation": "首页、其他页面与原生浏览器跳转/读屏未完成；不能关闭整项。",
+      "nativeAcceptance": "not-run"
+    },
+    {
+      "id": "D27",
+      "issue": "正常空分类被当成搜索筛选失败，还展示没有内容的「查看更多」（P3 · 易遇 · 可执行复现）",
+      "prScope": "—",
+      "localOnlyScope": "第 3 轮 · 本地已验、未推送",
+      "limitation": "已核范围之外不判定；未做原生 Windows 验收。",
+      "nativeAcceptance": "not-run"
+    },
+    {
+      "id": "D28",
+      "issue": "设置左栏切换分区继承上个长页的滚动位置（P3 · 易遇 · 可执行复现）",
+      "prScope": "—",
+      "localOnlyScope": "第 15 轮 · 本地已验、未推送",
+      "limitation": "已核范围之外不判定；未做原生 Windows 验收。",
+      "nativeAcceptance": "not-run"
+    },
+    {
+      "id": "E01",
+      "issue": "浏览记录恰满 200 条时会翻到假空页（P3 · 容易（记录数恰为一页） · 可执行复现）",
+      "prScope": "—",
+      "localOnlyScope": "第 4 轮 · 本地已验、未推送",
+      "limitation": "已核范围之外不判定；未做原生 Windows 验收。",
+      "nativeAcceptance": "not-run"
+    },
+    {
+      "id": "E04",
+      "issue": "足迹的「继续」和「最近活动」加载失败时看上去像没有记录（P2 · 中等（IPC 或本地库短暂失败） · 源码核实）",
+      "prScope": "—",
+      "localOnlyScope": "已验收祖先 · 本地已验、未推送；足迹继续与最近活动区分失败及空状态，分别重试；夜间轮次索引缺项补记",
+      "limitation": "已核范围之外不判定；未做原生 Windows 验收。",
+      "nativeAcceptance": "not-run"
+    },
+    {
+      "id": "E05",
+      "issue": "一条无关分批元数据失败，会把整个历史/书签页的有效标题一起隐藏（P2 · 中等（多页媒体库遇到局部临时读错） · 源码核实）",
+      "prScope": "第 11 批 · 已在草稿",
+      "localOnlyScope": "—",
+      "limitation": "已核范围之外不判定；未做原生 Windows 验收。",
+      "nativeAcceptance": "not-run"
+    },
+    {
+      "id": "E08",
+      "issue": "媒体架前后翻动按钮在纯键盘焦点下仍透明（P3 · 容易（桌面架可滚动且未悬停鼠标） · 源码核实）",
+      "prScope": "—",
+      "localOnlyScope": "第 17 轮 · 本地已验、未推送",
+      "limitation": "已核范围之外不判定；未做原生 Windows 验收。",
+      "nativeAcceptance": "not-run"
+    },
+    {
+      "id": "E09",
+      "issue": "足迹的操作结果提示没有关闭入口，会一直悬浮到离开页面（P3 · 容易（成功或失败操作后停留足迹页） · 源码核实）",
+      "prScope": "—",
+      "localOnlyScope": "第 23 轮 · 本地已验、未推送",
+      "limitation": "已核范围之外不判定；未做原生 Windows 验收。",
+      "nativeAcceptance": "not-run"
+    },
+    {
+      "id": "E10",
+      "issue": "隐私设置读取失败时，会把关闭的「播放历史」当成开启（P1 · 边缘（隐私设置临时读取失败，历史存储仍可写） · 源码核实）",
+      "prScope": "第 1 批 · 已在草稿",
+      "localOnlyScope": "—",
+      "limitation": "已核范围之外不判定；未做原生 Windows 验收。",
+      "nativeAcceptance": "not-run"
+    },
+    {
+      "id": "E11",
+      "issue": "打开足迹作品失败的提示出现在历史长页末尾（P3 · 容易（历史页靠前项目资源不可用） · 源码核实）",
+      "prScope": "—",
+      "localOnlyScope": "第 14 轮 · 本地已验、未推送",
+      "limitation": "已核范围之外不判定；未做原生 Windows 验收。",
+      "nativeAcceptance": "not-run"
+    }
+  ]
+}

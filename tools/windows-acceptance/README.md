@@ -1,0 +1,31 @@
+# PR #75 Windows native acceptance
+
+Application target: `6840a69bfcbe1ee9b1cbd7e432d89479220858d7` (PR #75 final head).
+The harness is kept separate from that checkout. No application source or test
+assertions are weakened. Nothing is released or signed by this workflow.
+
+Run the existing Public CI workflow on this harness branch with the boolean
+`windows_acceptance_only=true`. This builds an exact-source NSIS candidate,
+installs it into a disposable path containing spaces and Chinese characters,
+checks its embedded source identity, and exercises a real Tauri/WebView2 window.
+The Microsoft Edge driver must pass Authenticode verification. Only generated
+PDF content and a fresh hosted-runner profile are used.
+
+The seven bounded checks cover native boot, the first-content dialog, its two
+window sizes and native Tab/Shift+Tab, native folder-picker cancellation, sample
+PDF page rendering and out-of-range page entry (part of C04), real folder import,
+and real PDF page-two resume after closing/relaunching the application. Results
+distinguish pass, fail and not-run. A check run and downloadable JSON/screenshots
+are produced, including source/candidate/installer hashes and Windows/WebView2
+versions. A hosted Windows Server runner is not Windows 10/11 desktop certification.
+
+`pr75-matrix.json` preserves all 77 audit rows mentioning Windows/native gaps.
+Only 35 rows explicitly record changes included in PR #75. The other rows include
+unpublished fixes and unresolved defects. The cited unpublished combination
+`2fb0301` is not available through this repository's commit API. Do not silently
+test unrelated remote branches as if they contained that combination.
+
+These seven smoke checks **do not** close all audit rows. Real Chinese IME,
+external players, removable-disk/reparse-point behavior, actual provider faults,
+installation on the supported Windows 10/11 OS versions and unpublished patches
+need their own evidence. The runtime/release film-TV matrix is also separate.
