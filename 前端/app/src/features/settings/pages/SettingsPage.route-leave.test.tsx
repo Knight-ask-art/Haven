@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
-import { createMemoryRouter, Link, Outlet, RouterProvider } from "react-router"
+import { createBrowserRouter, createMemoryRouter, Link, Outlet, RouterProvider } from "react-router"
 import { afterEach, beforeEach, expect, it, vi } from "vitest"
 import { defaultOverviewLayout, defaultSettingsValue, type SettingsUpdateRequest, type SettingsUpdateResult } from "@/lib/ipc/settings-wire"
 import { SettingsPage } from "./SettingsPage"
@@ -69,14 +69,17 @@ afterEach(async () => {
 function Layout() {
   return <><Outlet/><Link to="/downloads">合成另一站内目的地</Link><HavenBottomNav onSearch={() => { throw new Error("No source actions in this probe") }} /></>
 }
-function open(start: string[] = ["/settings/general"]) {
-  const router = createMemoryRouter([{
+function fixtureRoutes() {
+  return [{
     element: <Layout/>, children: [
       {path:"/settings/:section?", element:<SettingsPage protectRouteLeave/>},
       {path:"/library", element:<><h1>合成媒体库目的地</h1><Link to="/settings/general">从资料回设置</Link></>},
       {path:"/downloads", element:<h1>合成下载目的地</h1>},
     ],
-  }], {initialEntries:start})
+  }]
+}
+function open(start: string[] = ["/settings/general"]) {
+  const router = createMemoryRouter(fixtureRoutes(), {initialEntries:start})
   render(<RouterProvider router={router}/>)
   return router
 }
@@ -209,6 +212,69 @@ it("does not let the old confirmation authorize a different destination before t
   await act(async () => { await router.navigate(-1) })
   await screen.findByText(cleanText)
   expect(router.state.location.pathname).toBe("/settings/general")
+})
+
+
+it("rejects the earlier discard when browser Back selects another history entry at the same pathname", async () => {
+  const savedUrl = window.location.href
+  const savedState = window.history.state
+  window.history.replaceState(null, "", "/library")
+  const router = createBrowserRouter(fixtureRoutes())
+  try {
+    await router.navigate("/library?entry=older", {replace: true})
+    await router.navigate("/library?entry=nearer")
+    await router.navigate("/settings/general")
+    render(<RouterProvider router={router}/>)
+    await chooseLibraryDraft()
+
+    await act(async () => { await router.navigate(-1) })
+    const first = await screen.findByRole("dialog")
+    const firstTarget = [...router.state.blockers.values()][0]
+    expect(firstTarget.state).toBe("blocked")
+    expect(firstTarget.location?.search).toBe("?entry=nearer")
+    await waitFor(() => expect(window.location.pathname).toBe("/settings/general"))
+
+    const earlierDiscard = discard(first)
+    let calledOnStillRenderedDialog = false
+    const unsubscribe = router.subscribe(({blockers}) => {
+      const current = [...blockers.values()][0]
+      if (!calledOnStillRenderedDialog && current?.state === "blocked"
+        && current.location.search === "?entry=older" && earlierDiscard.isConnected) {
+        // Model an old activation after the router knows the new target but
+        // before React can replace the old controls. No physical key is sent.
+        calledOnStillRenderedDialog = true
+        earlierDiscard.click()
+      }
+    })
+    try {
+      await act(async () => { await router.navigate(-2) })
+    } finally {
+      unsubscribe()
+    }
+
+    expect(calledOnStillRenderedDialog).toBe(true)
+    expect(router.state.location.pathname).toBe("/settings/general")
+    const secondTarget = [...router.state.blockers.values()][0]
+    expect(secondTarget.state).toBe("blocked")
+    expect(secondTarget.location?.pathname).toBe(firstTarget.location?.pathname)
+    expect(secondTarget.location?.key).not.toBe(firstTarget.location?.key)
+    expect(secondTarget.location?.search).toBe("?entry=older")
+    const second = await screen.findByRole("dialog")
+    expect(second).not.toBe(first)
+    expect(document.activeElement).toBe(keep(second))
+    expect(libraryChoice().checked).toBe(true)
+    await waitFor(() => expect(window.location.pathname).toBe("/settings/general"))
+
+    fireEvent.click(discard(second), {detail: 0})
+    expect(await screen.findByRole("heading", {name: "合成媒体库目的地"})).toBeTruthy()
+    expect(router.state.historyAction).toBe("POP")
+    expect(router.state.location.search).toBe("?entry=older")
+    expect(update).not.toHaveBeenCalled()
+  } finally {
+    cleanup()
+    router.dispose()
+    window.history.replaceState(savedState, "", savedUrl)
+  }
 })
 
 function deferred<T>() {

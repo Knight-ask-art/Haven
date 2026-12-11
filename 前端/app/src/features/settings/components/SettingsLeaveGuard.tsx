@@ -20,8 +20,8 @@ export function SettingsLeaveGuard({ dirty, saving }: { dirty: boolean; saving: 
   const shouldBlock = useCallback<BlockerFunction>(({ currentLocation, nextLocation }) => {
     const leaving = Boolean(matchPath(SETTINGS_PATH, currentLocation.pathname))
       && !matchPath(SETTINGS_PATH, nextLocation.pathname)
-    // React Router can replace a blocked navigation before React paints its
-    // next dialog. Record the actual attempt synchronously in its callback.
+    // The production createBrowserRouter can replace a blocked destination before
+    // React paints its dialog. Record what this callback sees synchronously.
     latestAttempt.current = leaving && (dirty || saving) ? nextLocation : null
     return latestAttempt.current !== null
   }, [dirty, saving])
@@ -38,8 +38,8 @@ export function SettingsLeaveGuard({ dirty, saving }: { dirty: boolean; saving: 
 
   if (blocker.state !== "blocked" || (!dirty && !saving)) return null
   const decide = (leave: boolean) => {
-    // Compare the actual router attempt, not its pathname: a new destination
-    // (even another POP to the same entry) never inherits an old dialog click.
+    // In this app’s browser data router, the blocked Location is passed to
+    // the predicate. Only act if this dialog still owns that destination.
     if (latestAttempt.current !== blocker.location || (leave && (saving || !dirty))) return
     latestAttempt.current = null
     if (leave) blocker.proceed()
