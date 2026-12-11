@@ -547,6 +547,7 @@ mod empty_media {
         services::scan::{ScanObserver, ScanProgress, ScanReport},
         wire::ScanPhase,
     };
+    use haven_domain::contracts::ProgressRepository;
     use std::{fs, io::Write, path::Path, sync::Mutex};
     use zip::{ZipWriter, write::SimpleFileOptions};
 
