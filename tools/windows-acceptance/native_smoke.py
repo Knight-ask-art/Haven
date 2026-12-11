@@ -25,10 +25,15 @@ CASE_IDS = ["WIN-NATIVE-BOOT", "WIN-FIRST-DIALOG", "WIN-FIRST-GEOMETRY-KEYBOARD"
 
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument("--expected-sha", default=EXPECTED_SHA)
     parser.add_argument("--application", type=Path, required=True)
     parser.add_argument("--edge-driver", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
+    import re
+    if not re.fullmatch(r"[a-f0-9]{40}", args.expected_sha):
+        parser.error("A full application source commit is required")
+    expected_sha = args.expected_sha
     if platform.system() != "Windows":
         parser.error("This suite requires actual Windows; Linux/Wine is not evidence.")
     from selenium import webdriver
@@ -53,7 +58,7 @@ def main():
         pdf.drawString(72, 680, "Synthetic disposable content; no personal media.")
         pdf.showPage()
     pdf.save()
-    report = {"sourceCommit": EXPECTED_SHA, "platform": platform.platform(),
+    report = {"sourceCommit": expected_sha, "platform": platform.platform(),
               "applicationSha256": hashlib.sha256(args.application.read_bytes()).hexdigest(),
               "scope": "Windows native smoke; not full PR audit acceptance",
               "cases": [{"id": identifier, "result": "not-run"} for identifier in CASE_IDS]}
@@ -636,6 +641,11 @@ def main():
                 press('添加本地文件夹')
             native_folder()
             press('查看媒体库')
+            count=database_rows('SELECT COUNT(*) FROM resources')[0][0]
+            zeros=database_rows('SELECT COUNT(*) FROM resources WHERE size=0')[0][0]
+            assert_true(count==1 and zeros==0,'New empty MP4/CBZ claimed a persistent native resource')
+            report['nativeImportFixture']={'result':'pass','pdfPages':3,'ordinaryZeroByteFiles':['MP4','cbz'],'resourceCount':count,'zeroByteResources':zeros}
+            report['nativeResourceProbe']=database_rows('SELECT locator_kind,mime_type,size,availability FROM resources')
             open_native_fixture()
             wait(lambda:page_image(1),60)
             press('下一页')
@@ -645,10 +655,6 @@ def main():
                 return any((v:=json.loads(row[0])).get('kind')=='pdf'
                            and v.get('data',{}).get('page_index')==1 for row in rows)
             wait(saved_page_two,20)
-            count=database_rows('SELECT COUNT(*) FROM resources')[0][0]
-            zeros=database_rows('SELECT COUNT(*) FROM resources WHERE size=0')[0][0]
-            assert_true(count==1 and zeros==0,'New empty MP4/CBZ claimed a persistent native resource')
-            report['nativeImportFixture']={'pdfPages':3,'ordinaryZeroByteFiles':['MP4','cbz'],'resourceCount':count,'zeroByteResources':zeros}
             report['nativeSavedProgress']=json.loads(database_rows('SELECT locator_json FROM progress')[0][0])
             native.capture_as_image().save(args.output/'UIA-native-import-page2.png')
         imported=case('WIN-REAL-PDF-IMPORT',real_pdf)
@@ -681,8 +687,8 @@ def main():
     try:
         embedded = json.loads(subprocess.check_output([str(args.application), "--verify-bundle"],
                                                        text=True, encoding="utf-8", env=env))
-        assert_true(embedded["commit"] == EXPECTED_SHA and not embedded["dirty"],
-                    "Candidate does not embed clean PR #75 source assets")
+        assert_true(embedded["commit"] == expected_sha and not embedded["dirty"],
+                    "Candidate does not embed the requested clean source assets")
         report["embeddedFrontend"] = {k: embedded[k] for k in ["version", "commit", "dirty"]}
         server.start()
         driver = connect()

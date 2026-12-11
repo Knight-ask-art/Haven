@@ -13,6 +13,10 @@ on:
         description: 'Run exact PR #75 Windows installer/WebView2 acceptance smoke'
         type: boolean
         default: false
+      application_commit:
+        description: 'Exact application SHA; default is final PR 75 head'
+        type: string
+        default: '6840a69bfcbe1ee9b1cbd7e432d89479220858d7'
       diagnose_run_id:
         description: 'Read failure evidence from this repository Actions run; skips native rebuild'
         type: string
@@ -29,12 +33,15 @@ on:
         type: string
         default: ''
 
+env:
+  HAVEN_APPLICATION_COMMIT: ${{ inputs.application_commit || '6840a69bfcbe1ee9b1cbd7e432d89479220858d7' }}
+
 permissions:
   contents: read
   actions: read
 
 concurrency:
-  group: public-ci-${{ github.workflow }}-${{ github.ref }}-${{ inputs.windows_runner || 'default' }}-${{ inputs.diagnose_run_id || 'native' }}
+  group: public-ci-${{ github.workflow }}-${{ github.ref }}-${{ inputs.windows_runner || 'default' }}-${{ inputs.diagnose_run_id || 'native' }}-${{ inputs.application_commit || 'pr75' }}
   cancel-in-progress: true
 
 jobs:
@@ -76,7 +83,7 @@ jobs:
           # Remove signed URL query strings if a dependency failure printed one.
           tail=re.sub(r'(https://[^\s?]+)\?[^\s]+',r'\1?[query redacted]',tail)
           payload={'name':'PR 75 Windows acceptance build diagnostics',
-            'head_sha':'6840a69bfcbe1ee9b1cbd7e432d89479220858d7',
+            'head_sha':os.environ['HAVEN_APPLICATION_COMMIT'],
             'status':'completed','conclusion':'neutral',
             'output':{'title':'Failed Windows acceptance build evidence',
               'summary':f'Source Actions run: {run}. Diagnostic evidence; no acceptance pass.',
@@ -101,10 +108,10 @@ jobs:
         with:
           path: harness
           persist-credentials: false
-      - name: Checkout exact PR 75 application
+      - name: Checkout exact application candidate
         uses: actions/checkout@v7
         with:
-          ref: 6840a69bfcbe1ee9b1cbd7e432d89479220858d7
+          ref: ${{ inputs.application_commit || '6840a69bfcbe1ee9b1cbd7e432d89479220858d7' }}
           path: app
           persist-credentials: false
       - name: Setup pinned Node
@@ -126,6 +133,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          if ($env:HAVEN_APPLICATION_COMMIT -notmatch '^[a-f0-9]{40}$') { throw 'A full application SHA is required' }
           foreach ($base in @($env:APPDATA, $env:LOCALAPPDATA)) {
             if (Test-Path (Join-Path $base 'com.haven.reader')) {
               throw 'Existing Haven profile found; refuse to touch it.'
@@ -165,12 +173,14 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Frontend build failed' }
           Pop-Location
           Push-Location 'src-tauri'
+          cargo test --locked --features custom-protocol resource_protocol::tests
+          if ($LASTEXITCODE -ne 0) { throw 'Resource protocol contract regressions failed' }
           cargo build --locked --features custom-protocol
           if ($LASTEXITCODE -ne 0) { throw 'Locked native build failed' }
           Pop-Location
           $binary = Join-Path $env:CARGO_TARGET_DIR 'debug/haven-tauri.exe'
           $manifest = & $binary --verify-bundle | ConvertFrom-Json
-          if ($LASTEXITCODE -ne 0 -or $manifest.dirty -or $manifest.commit -ne '6840a69bfcbe1ee9b1cbd7e432d89479220858d7') { throw 'Native binary source identity mismatch' }
+          if ($LASTEXITCODE -ne 0 -or $manifest.dirty -or $manifest.commit -ne $env:HAVEN_APPLICATION_COMMIT) { throw 'Native binary source identity mismatch' }
           npx --yes --package=@tauri-apps/cli@2.13.0 tauri bundle --debug --bundles nsis --features custom-protocol --no-sign --config $config
           if ($LASTEXITCODE -ne 0) { throw 'Candidate installer build failed' }
           $generated = @('src-tauri/gen/schemas/desktop-schema.json','src-tauri/gen/schemas/windows-schema.json','src-tauri/gen/schemas/acl-manifests.json','src-tauri/gen/schemas/capabilities.json')
@@ -198,7 +208,7 @@ jobs:
           $applications = @(@('haven-tauri.exe','栖阅 Haven.exe') | ForEach-Object { Join-Path $installRoot $_ } | Where-Object { Test-Path $_ })
           if ($applications.Count -ne 1) { throw 'Installed native application is missing or ambiguous' }
           if (!(Test-Path -LiteralPath $applications[0] -PathType Leaf)) { throw 'Installed application path is not a file' }
-          @{installerSha256=(Get-FileHash $installer -Algorithm SHA256).Hash.ToLowerInvariant();sourceCommit='6840a69bfcbe1ee9b1cbd7e432d89479220858d7'} | ConvertTo-Json | Set-Content "$out/installer.json"
+          @{installerSha256=(Get-FileHash $installer -Algorithm SHA256).Hash.ToLowerInvariant();sourceCommit=$env:HAVEN_APPLICATION_COMMIT} | ConvertTo-Json | Set-Content "$out/installer.json"
           "HAVEN_ACCEPTANCE_APPLICATION=$($applications[0])" >> $env:GITHUB_ENV
           "HAVEN_ACCEPTANCE_OUTPUT=$out" >> $env:GITHUB_ENV
           "HAVEN_ACCEPTANCE_ROOT=$installRoot" >> $env:GITHUB_ENV
@@ -235,14 +245,14 @@ jobs:
           $applications = @(@('haven-tauri.exe','栖阅 Haven.exe') | ForEach-Object { Join-Path $root $_ } | Where-Object { Test-Path $_ })
           if ($applications.Count -ne 1) { throw 'Restored native candidate is missing or ambiguous' }
           $manifest = & $applications[0] --verify-bundle | ConvertFrom-Json
-          if ($LASTEXITCODE -ne 0 -or $manifest.dirty -or $manifest.commit -ne '6840a69bfcbe1ee9b1cbd7e432d89479220858d7') { throw 'Restored candidate source identity mismatch' }
+          if ($LASTEXITCODE -ne 0 -or $manifest.dirty -or $manifest.commit -ne $env:HAVEN_APPLICATION_COMMIT) { throw 'Restored candidate source identity mismatch' }
           @{sourceRun=$env:CANDIDATE_RUN;applicationSha256=(Get-FileHash $applications[0] -Algorithm SHA256).Hash.ToLowerInvariant();mode='restored-installed-tree-not-a-new-install'} | ConvertTo-Json | Set-Content "$out/candidate-origin.json"
           "HAVEN_ACCEPTANCE_APPLICATION=$($applications[0])" >> $env:GITHUB_ENV
           "HAVEN_ACCEPTANCE_OUTPUT=$out" >> $env:GITHUB_ENV
       - name: Exercise real Windows WebView2 and native folder dialog
         timeout-minutes: 12
         shell: pwsh
-        run: ./harness/tools/windows-acceptance/run.ps1 -Application $env:HAVEN_ACCEPTANCE_APPLICATION -Output $env:HAVEN_ACCEPTANCE_OUTPUT
+        run: ./harness/tools/windows-acceptance/run.ps1 -Application $env:HAVEN_ACCEPTANCE_APPLICATION -Output $env:HAVEN_ACCEPTANCE_OUTPUT -ExpectedSha $env:HAVEN_APPLICATION_COMMIT
       - name: Record bounded acceptance results on target commit
         if: always()
         shell: pwsh
@@ -257,7 +267,7 @@ jobs:
           $conclusion = 'failure'
           if (Test-Path $record) {
             $result = Get-Content $record -Raw | ConvertFrom-Json
-            $lines = @('Exact source: 6840a69bfcbe1ee9b1cbd7e432d89479220858d7', '', 'Bounded Windows native checks; does not close all 77 audit rows or certify IME/removable disks/every Windows version.', '')
+            $lines = @("Exact source: $env:HAVEN_APPLICATION_COMMIT", '', 'Bounded Windows native checks; does not close all 77 audit rows or certify IME/removable disks/every Windows version.', '')
             $lines += "Platform: $($result.platform). Runner: $env:WINDOWS_RUNNER. PE machine: $($result.peMachine)."
             $lines += "Application SHA256: $($result.applicationSha256)"
             if (Test-Path (Join-Path $out 'windows-environment.json')) { $lines += Get-Content (Join-Path $out 'windows-environment.json') -Raw }
@@ -275,6 +285,7 @@ jobs:
             if ($result.fallbackError) { $lines += $result.fallbackError }
             if ($result.nativeForeground) { $lines += ($result.nativeForeground | ConvertTo-Json) }
             if ($result.foregroundActivationError) { $lines += $result.foregroundActivationError }
+            if ($result.nativeResourceProbe) { $lines += ($result.nativeResourceProbe | ConvertTo-Json -Depth 4) }
             if ($result.nativeImportFixture) { $lines += ($result.nativeImportFixture | ConvertTo-Json -Depth 4) }
             if ($result.nativeSavedProgress) { $lines += ($result.nativeSavedProgress | ConvertTo-Json -Depth 5) }
             if ($result.nativeProcesses) { $lines += $result.nativeProcesses }
@@ -286,7 +297,7 @@ jobs:
           }
           while ([Text.Encoding]::UTF8.GetByteCount($summary) -gt 58000) { $summary = $summary.Substring(0, $summary.Length - 1000) }
           $summary >> $env:GITHUB_STEP_SUMMARY
-          $payload = @{name="PR 75 Windows native smoke evidence ($env:WINDOWS_RUNNER)";head_sha='6840a69bfcbe1ee9b1cbd7e432d89479220858d7';status='completed';conclusion=$conclusion;output=@{title='Windows installer/WebView2 smoke (bounded scope)';summary=$summary}}
+          $payload = @{name="PR 75 Windows native smoke evidence ($env:WINDOWS_RUNNER)";head_sha=$env:HAVEN_APPLICATION_COMMIT;status='completed';conclusion=$conclusion;output=@{title='Windows installer/WebView2 smoke (bounded scope)';summary=$summary}}
           $body = Join-Path $env:RUNNER_TEMP 'haven-check-result.json'
           $payload | ConvertTo-Json -Depth 8 | Set-Content $body -Encoding utf8
           gh api --method POST "repos/$env:TARGET_REPOSITORY/check-runs" --input $body

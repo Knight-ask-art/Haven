@@ -57,3 +57,11 @@ connection to the disposable application database. A failed prerequisite keeps
 its dependent scenario blocked. Successful UIA recovery is recorded separately
 from the unavailable WebDriver transport. UIA window
 measurements record requested outer dimensions and actual native/document bounds.
+
+The optional `application_commit` input must be a full source commit. It permits
+a separately recorded repair candidate without changing the default PR #75
+baseline. Build/manifest guards, runtime provenance and check-run target all use
+that exact commit. Fresh builds run the resource protocol Rust contract tests.
+The import fixture includes new empty MP4/CBZ alongside the healthy PDF; the
+resource-count assertion is recorded before reader startup so a separate PDF
+render failure does not erase successful scan evidence.

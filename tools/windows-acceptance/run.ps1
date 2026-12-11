@@ -1,5 +1,6 @@
 param([Parameter(Mandatory=$true)][string]$Application,
-      [Parameter(Mandatory=$true)][string]$Output)
+      [Parameter(Mandatory=$true)][string]$Output,
+      [string]$ExpectedSha = '6840a69bfcbe1ee9b1cbd7e432d89479220858d7')
 $ErrorActionPreference = 'Stop'
 if (!(Test-Path -LiteralPath $Application -PathType Leaf)) { throw 'Installed application path is not a file.' }
 New-Item -ItemType Directory -Force -Path $Output | Out-Null
@@ -24,7 +25,7 @@ if ($signature.Status -ne 'Valid') { throw 'Microsoft Edge driver signature vali
   architecture = $env:PROCESSOR_ARCHITECTURE
   edgeDriverSha256 = (Get-FileHash $driver -Algorithm SHA256).Hash.ToLowerInvariant()
   applicationSha256 = (Get-FileHash $Application -Algorithm SHA256).Hash.ToLowerInvariant()
-  sourceCommit = '6840a69bfcbe1ee9b1cbd7e432d89479220858d7'
+  sourceCommit = $ExpectedSha
 } | ConvertTo-Json -Depth 5 | Set-Content (Join-Path $Output 'windows-environment.json') -Encoding utf8
-python "$PSScriptRoot/native_smoke.py" --application $Application --edge-driver $driver --output $Output
+python "$PSScriptRoot/native_smoke.py" --application $Application --edge-driver $driver --output $Output --expected-sha $ExpectedSha
 exit $LASTEXITCODE
