@@ -52,7 +52,8 @@ jobs:
           if result.returncode:
               raise SystemExit('Unable to read the selected repository Actions log')
           lines=result.stdout.splitlines()
-          tail='\n'.join(lines[-160:])
+          important=[line for line in lines if re.search(r'diff --git|error|failed|Built |Finished |Exception:',line,re.I)]
+          tail='\n'.join(important[-100:]+lines[-25:])
           # Remove signed URL query strings if a dependency failure printed one.
           tail=re.sub(r'(https://[^\s?]+)\?[^\s]+',r'\1?[query redacted]',tail)
           payload={'name':'PR 75 Windows acceptance build diagnostics',
@@ -113,6 +114,11 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Acceptance dependencies failed' }
           cargo install tauri-driver --version 2.2.0 --locked
           if ($LASTEXITCODE -ne 0) { throw 'Tauri driver install failed' }
+      - name: Cache exact-source native build artifacts
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: ${{ runner.temp }}/haven-native-target
+          key: pr75-native-windows-rust1941-${{ hashFiles('app/后端/Cargo.lock', 'app/src-tauri/Cargo.lock') }}
       - name: Install locked frontend dependencies
         working-directory: app/前端/app
         run: npm ci --no-audit --no-fund
@@ -124,10 +130,30 @@ jobs:
         working-directory: app
         run: |
           $ErrorActionPreference = 'Stop'
+          $out = Join-Path $env:RUNNER_TEMP 'haven-native-evidence'
+          New-Item -ItemType Directory -Force $out | Out-Null
           $config = Join-Path $env:RUNNER_TEMP 'haven-acceptance-bundle.json'
           '{"bundle":{"createUpdaterArtifacts":false}}' | Set-Content $config -Encoding utf8
-          npx --yes --package=@tauri-apps/cli@2.13.0 tauri build --debug --bundles nsis --no-sign --config $config
+          Push-Location '前端/app'
+          npm run build
+          if ($LASTEXITCODE -ne 0) { throw 'Frontend build failed' }
+          Pop-Location
+          Push-Location 'src-tauri'
+          cargo build --locked --features custom-protocol
+          if ($LASTEXITCODE -ne 0) { throw 'Locked native build failed' }
+          Pop-Location
+          $binary = Join-Path $env:CARGO_TARGET_DIR 'debug/haven-tauri.exe'
+          $manifest = & $binary --verify-bundle | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $manifest.dirty -or $manifest.commit -ne '6840a69bfcbe1ee9b1cbd7e432d89479220858d7') { throw 'Native binary source identity mismatch' }
+          npx --yes --package=@tauri-apps/cli@2.13.0 tauri bundle --debug --bundles nsis --features custom-protocol --no-sign --config $config
           if ($LASTEXITCODE -ne 0) { throw 'Candidate installer build failed' }
+          $generated = @('src-tauri/gen/schemas/desktop-schema.json','src-tauri/gen/schemas/windows-schema.json','src-tauri/gen/schemas/acl-manifests.json','src-tauri/gen/schemas/capabilities.json')
+          $changed = @(git diff --name-only)
+          $unexpected = @($changed | Where-Object { $_ -notin $generated })
+          if ($unexpected.Count) { throw "Candidate build changed source inputs: $unexpected" }
+          git diff -- $generated | Set-Content (Join-Path $out 'generated-schema.diff') -Encoding utf8
+          # Restore only outputs generated during this clean disposable build.
+          git restore --source=HEAD -- $generated
           git diff --exit-code
           if ($LASTEXITCODE -ne 0) { throw 'Candidate build changed tracked source inputs' }
       - name: Install candidate into disposable path with spaces
