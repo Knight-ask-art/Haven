@@ -31,13 +31,21 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Self {
+        Self::with_series_mode(false).await
+    }
+
+    async fn with_series_mode(series: bool) -> Self {
         let root = tempfile::tempdir().unwrap();
         let db = Arc::new(Db::open_in_memory().unwrap());
         let storage = StorageLocationService::new(Arc::new(SqliteStorageUoW::new(db.clone())));
-        let id = storage
-            .add_local("合成目录".into(), root.path())
-            .await
-            .unwrap();
+        let id = if series {
+            storage
+                .add_local_with_series_mode("合成目录".into(), root.path(), true)
+                .await
+        } else {
+            storage.add_local("合成目录".into(), root.path()).await
+        }
+        .unwrap();
         let repos = SqliteRepositories::new(db.clone());
         let scanner = LocalLibraryScanner::new(db);
         Self {
@@ -745,5 +753,109 @@ mod empty_media {
                 .unwrap(),
             Some(progress)
         );
+    }
+}
+
+mod series_empty_media {
+    use super::{Availability, Fixture, ProgressRepository};
+    const BLUE: &[u8] = include_bytes!("fixtures/episode-blue.mp4");
+    const RED: &[u8] = include_bytes!("fixtures/episode-red.mp4");
+    const ITEM: &str = "Show/Season 01/S01E01.mp4";
+
+    #[tokio::test]
+    async fn empty_then_valid_same_path_should_not_poison_the_new_slot() {
+        let f = Fixture::with_series_mode(true).await;
+        let path = f.file(ITEM, b"");
+        let first = f.scan().await;
+        let initial = f.resource(&path).await;
+        std::fs::write(&path, BLUE).unwrap();
+        let second = f.scan().await;
+        let final_row = f.resource(&path).await;
+        assert_eq!((first.new, first.skipped, first.errors), (0, 0, 1));
+        assert_eq!(
+            (
+                initial.is_some(),
+                final_row.as_ref().and_then(|x| x.size),
+                second.new
+            ),
+            (false, Some(BLUE.len() as u64), 1)
+        );
+        assert_eq!(final_row.unwrap().availability, Availability::Available);
+    }
+
+    #[tokio::test]
+    async fn known_blue_temporary_empty_then_blue_retains_identity_and_progress() {
+        let f = Fixture::with_series_mode(true).await;
+        let path = f.file(ITEM, BLUE);
+        assert_eq!(f.scan().await.new, 1);
+        let original = f.resource(&path).await.unwrap();
+        let progress = f.keep_progress(&original).await;
+        std::fs::write(&path, b"").unwrap();
+        let empty = f.scan().await;
+        assert_eq!(empty.new, 0);
+        let during = f.resource(&path).await.unwrap();
+        assert_eq!(
+            (during.id, during.media_item_id, &during.hash, during.size),
+            (
+                original.id,
+                original.media_item_id,
+                &original.hash,
+                original.size
+            )
+        );
+        std::fs::write(&path, BLUE).unwrap();
+        assert_eq!(f.scan().await.new, 0);
+        let after = f.resource(&path).await.unwrap();
+        assert_eq!(
+            (after.id, after.media_item_id, after.availability),
+            (original.id, original.media_item_id, Availability::Available)
+        );
+        assert_eq!(
+            f.repos
+                .progress
+                .get_for_media_item(after.media_item_id)
+                .await
+                .unwrap(),
+            Some(progress)
+        );
+    }
+
+    #[tokio::test]
+    async fn nonempty_different_bytes_at_same_path_must_not_take_old_progress() {
+        assert_ne!(BLUE, RED);
+        let f = Fixture::with_series_mode(true).await;
+        let path = f.file(ITEM, BLUE);
+        assert_eq!(f.scan().await.new, 1);
+        let old = f.resource(&path).await.unwrap();
+        let progress = f.keep_progress(&old).await;
+        std::fs::write(&path, RED).unwrap();
+        let report = f.scan().await;
+        assert_eq!(report.new, 0);
+        let after = f.resource(&path).await.unwrap();
+        assert_eq!(
+            (after.id, after.media_item_id, after.hash),
+            (old.id, old.media_item_id, old.hash)
+        );
+        assert_eq!(
+            f.repos
+                .progress
+                .get_for_media_item(old.media_item_id)
+                .await
+                .unwrap(),
+            Some(progress)
+        );
+    }
+
+    #[tokio::test]
+    async fn two_nonempty_files_and_zero_valid_siblings_keep_ambiguous_slot_unclaimed() {
+        for left in [BLUE, &[]] {
+            let f = Fixture::with_series_mode(true).await;
+            let path = f.file(ITEM, left);
+            let peer = f.file("Show/Season 01/Show.S01E01.mp4", RED);
+            let scan = f.scan().await;
+            assert_eq!(scan.new, 0);
+            assert!(f.resource(&path).await.is_none());
+            assert!(f.resource(&peer).await.is_none());
+        }
     }
 }

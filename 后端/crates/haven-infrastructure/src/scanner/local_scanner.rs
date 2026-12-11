@@ -700,10 +700,9 @@ impl LocalLibraryScanner {
             ));
         }
         let file_size = meta.len();
-        // Do not extend this policy to other formats, image sequences, or
-        // the opt-in series slot pipeline.
+        // Empty MP4/CBZ files never claim an index entry, including an opt-in
+        // episode. Slot ambiguity has already been recorded during enumeration.
         if !is_image_sequence
-            && episode.is_none()
             && file_size == 0
             && path
                 .extension()
