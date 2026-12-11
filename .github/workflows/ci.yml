@@ -133,8 +133,6 @@ jobs:
           "CARGO_BUILD_JOBS=2" >> $env:GITHUB_ENV
           python -m pip install selenium==4.27.1 pywinauto==0.6.9 reportlab==4.2.5
           if ($LASTEXITCODE -ne 0) { throw 'Acceptance dependencies failed' }
-          cargo install tauri-driver --version 2.2.0 --locked
-          if ($LASTEXITCODE -ne 0) { throw 'Tauri driver install failed' }
       - name: Cache exact-source native build artifacts
         if: inputs.reuse_candidate_run_id == ''
         id: native-cache
@@ -263,6 +261,7 @@ jobs:
             if (Test-Path (Join-Path $out 'windows-environment.json')) { $lines += Get-Content (Join-Path $out 'windows-environment.json') -Raw }
             foreach ($case in $result.cases) { $lines += "- $($case.id): $($case.result) $($case.error)" }
             if ($result.fatal) { $lines += $result.fatal }
+            if ($result.visibleApplicationWindows) { $lines += ($result.visibleApplicationWindows | ConvertTo-Json -Depth 3) }
             if ($result.driverLogTail) { $lines += $result.driverLogTail }
             $planned = if ($result.plannedCaseCount) { $result.plannedCaseCount } else { 7 }
             if (!$result.fatal -and $result.cases.Count -eq $planned -and @($result.cases | Where-Object result -ne 'pass').Count -eq 0) { $conclusion = 'success' }

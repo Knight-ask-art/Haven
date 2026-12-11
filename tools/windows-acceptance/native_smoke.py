@@ -37,6 +37,7 @@ def main():
     from selenium.webdriver.common.action_chains import ActionChains
     from selenium.webdriver.support.ui import WebDriverWait
     from selenium.webdriver.remote.client_config import ClientConfig
+    from selenium.webdriver.edge.service import Service as EdgeService
     from pywinauto import Desktop
     from reportlab.pdfgen import canvas
 
@@ -63,8 +64,10 @@ def main():
     # No GitHub token is inherited by the application/test driver.
     env = {k: v for k, v in os.environ.items()
            if not any(s in k.upper() for s in ("TOKEN", "SECRET", "PASSWORD", "API_KEY"))}
-    server = subprocess.Popen(["tauri-driver", "--native-driver", str(args.edge_driver)],
-                              stdout=server_log, stderr=subprocess.STDOUT, env=env)
+    env.update(TAURI_WEBVIEW_AUTOMATION="true", TAURI_AUTOMATION="true")
+    server = EdgeService(executable_path=str(args.edge_driver), service_args=["--verbose"],
+                         log_output=server_log, env=env)
+    report["connectionMode"] = "Microsoft Edge WebDriver direct WebView2; actual installed application"
 
     def write_report():
         (args.output / "native-acceptance.json").write_text(
@@ -92,12 +95,14 @@ def main():
 
     def connect():
         options = webdriver.EdgeOptions()
-        options.set_capability("tauri:options", {"application": str(args.application)})
+        options.use_webview = True
+        options.binary_location = str(args.application)
+        options.set_capability("ms:edgeChromium", True)
         last = None
         for _ in range(2):
             try:
-                result = webdriver.Remote("http://127.0.0.1:4444", options=options,
-                    client_config=ClientConfig(remote_server_addr="http://127.0.0.1:4444", timeout=30))
+                result = webdriver.Remote(server.service_url, options=options,
+                    client_config=ClientConfig(remote_server_addr=server.service_url, timeout=45))
                 result.set_script_timeout(30)
                 return result
             except Exception as exc:
@@ -229,6 +234,7 @@ def main():
         assert_true(embedded["commit"] == EXPECTED_SHA and not embedded["dirty"],
                     "Candidate does not embed clean PR #75 source assets")
         report["embeddedFrontend"] = {k: embedded[k] for k in ["version", "commit", "dirty"]}
+        server.start()
         driver = connect()
         report["webDriverCapabilities"] = {k: v for k, v in driver.capabilities.items()
                                          if k in ["browserName", "browserVersion", "platformName"]}
@@ -431,6 +437,13 @@ def main():
         case('WIN-D23-NATIVE-CONFIRMED-SUMMARIES', native_saved_summaries)
     except Exception:
         report["fatal"] = traceback.format_exc()[-6000:]
+        try:
+            windows = Desktop(backend="uia").windows(title_re=".*栖阅.*", visible_only=True)
+            report["visibleApplicationWindows"] = [{"title": w.window_text(), "rectangle": str(w.rectangle())} for w in windows]
+            from PIL import ImageGrab
+            ImageGrab.grab().save(args.output / "native-desktop-at-failure.png")
+        except Exception as snapshot_error:
+            report["desktopCaptureError"] = str(snapshot_error)[:1000]
         raise
     finally:
         if driver:
@@ -438,11 +451,7 @@ def main():
                 driver.quit()
             except Exception:
                 pass
-        server.terminate()
-        try:
-            server.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            server.kill()
+        server.stop()
         server_log.close()
         report["driverLogTail"] = (args.output / "tauri-driver.log").read_text(encoding="utf-8", errors="replace")[-10000:]
         write_report()
