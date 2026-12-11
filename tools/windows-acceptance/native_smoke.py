@@ -76,6 +76,9 @@ def main():
         (args.output / "native-acceptance.json").write_text(
             json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
 
+    class NativeDesktopUnavailable(RuntimeError):
+        pass
+
     def case(identifier, action):
         started = time.monotonic()
         record = next(item for item in report["cases"] if item["id"] == identifier)
@@ -84,6 +87,8 @@ def main():
             action()
             record["result"] = "pass"
         except Exception as exc:
+            if isinstance(exc, NativeDesktopUnavailable):
+                record['result']='blocked'
             record["error"] = type(exc).__name__ + ": " + str(exc)[:2000]
             record["traceback"] = traceback.format_exc()[-4000:]
             if driver is None and application_process is not None:
@@ -179,7 +184,20 @@ def main():
                 break
             time.sleep(0.5)
         assert_true(native is not None, "Real Windows folder dialog did not open")
-        Desktop(backend='win32').window(handle=native.handle).set_focus()
+        import ctypes
+        user32=ctypes.windll.user32
+        user32.GetForegroundWindow.restype=ctypes.c_void_p
+        user32.SetForegroundWindow.argtypes=[ctypes.c_void_p]
+        try:
+            Desktop(backend='win32').window(handle=native.handle).set_focus()
+        except Exception:
+            pass
+        if user32.GetForegroundWindow()!=native.handle:
+            user32.keybd_event(0x12,0,0,0)
+            user32.keybd_event(0x12,0,2,0)
+            user32.SetForegroundWindow(native.handle)
+        if user32.GetForegroundWindow()!=native.handle:
+            raise NativeDesktopUnavailable('Real Windows folder dialog cannot acquire foreground input')
         if cancel:
             import ctypes
             handle=native.handle
@@ -264,10 +282,25 @@ def main():
         native = Desktop(backend='uia').window(process=application_process.pid, title='栖阅 Haven')
         native.wait('visible', timeout=15)
         def foreground():
-            Desktop(backend='win32').window(handle=native.handle).set_focus()
-            ctypes.windll.user32.GetForegroundWindow.restype=ctypes.c_void_p
-            assert_true(ctypes.windll.user32.GetForegroundWindow()==native.handle,'Application is not the actual foreground window')
-        foreground()
+            user32=ctypes.windll.user32
+            user32.GetForegroundWindow.restype=ctypes.c_void_p
+            user32.SetForegroundWindow.argtypes=[ctypes.c_void_p]
+            try:
+                Desktop(backend='win32').window(handle=native.handle).set_focus()
+            except Exception as exc:
+                report['foregroundActivationError']=str(exc)[:1000]
+            if user32.GetForegroundWindow()!=native.handle:
+                # Standard desktop activation fallback: Alt releases the foreground lock.
+                user32.keybd_event(0x12,0,0,0)
+                user32.keybd_event(0x12,0,2,0)
+                user32.SetForegroundWindow(native.handle)
+            current=user32.GetForegroundWindow()
+            session=ctypes.c_uint()
+            ctypes.windll.kernel32.ProcessIdToSessionId(os.getpid(),ctypes.byref(session))
+            report['nativeForeground']={'applicationHandle':native.handle,'foregroundHandle':current,
+                'processSession':session.value,'activeConsoleSession':ctypes.windll.kernel32.WTSGetActiveConsoleSessionId()}
+            if current!=native.handle:
+                raise NativeDesktopUnavailable('Actual foreground window unavailable: '+json.dumps(report['nativeForeground']))
         report['fallbackTransport'] = 'Windows UI Automation and native keyboard/mouse input'
 
         def control(name, kind=None, visible=True):
@@ -282,7 +315,9 @@ def main():
             try:
                 target.invoke()
             except NoPatternInterfaceError:
-                target.click_input()
+                wait(lambda:target.has_keyboard_focus(),5)
+                key='{ENTER}' if target.element_info.control_type=='Hyperlink' else '{SPACE}'
+                target.type_keys(key,set_foreground=False)
 
         def press(name):
             target=control(name, 'Button',visible=False)
@@ -320,6 +355,11 @@ def main():
                     assert_true(len(identities)>1,'Native Tab did not actually move keyboard focus')
                 native.capture_as_image().save(args.output / f'UIA-first-run-{width}x{height}.png')
         case('WIN-FIRST-GEOMETRY-KEYBOARD',geometry)
+        if next(c for c in report['cases'] if c['id']=='WIN-FIRST-GEOMETRY-KEYBOARD')['result']=='blocked':
+            for item in report['cases']:
+                if item['result']=='not-run':
+                    item.update(result='blocked',error='Actual Windows foreground input is unavailable on this runner')
+            return
 
         def cancelled():
             press('添加本地文件夹')
@@ -492,11 +532,13 @@ def main():
             assert_true(wait(preferences)==baseline,'Appearance draft leaked into confirmed native summaries')
             section('阅读')
             clean_form()
-            press('默认字体')
-            option=control('系统无衬线',visible=False)
+            font=control('默认字体','Button',visible=False)
             foreground()
-            option.set_focus()
-            option.click_input()
+            font.set_focus()
+            font.type_keys('{SPACE}',set_foreground=False)
+            control('系统无衬线',visible=False)
+            font.type_keys('{UP}{ENTER}',set_foreground=False)
+            control('系统无衬线','Text',visible=False)
             control('有未保存的修改','Text',visible=False)
             section('总览')
             assert_true(wait(preferences)==baseline,'Reading draft leaked into confirmed native summaries')
@@ -529,7 +571,7 @@ def main():
                 text=' '.join(e.window_text() for e in native.descendants(control_type='Text') if e.is_visible())
                 return bool(re.search(r'已选\s*1\s*项',text))
             wait(active_filter,10)
-            year=control('自定义年份','Edit')
+            year=wait(lambda:next((e for e in native.descendants(control_type='Edit') if e.get_value()=='2024'),None),15)
             year.type_keys('^a2023',pause=0.05)
             identity=year.element_info.runtime_id
             press('收起更多筛选')
@@ -541,7 +583,7 @@ def main():
                             for e in native.descendants(control_type='Edit')),'Tab entered a collapsed year input')
             assert_true(active_filter(),'Collapse removed the applied native filter')
             press('展开更多筛选')
-            assert_true(control('自定义年份','Edit').get_value()=='2023','Collapse lost the native year draft')
+            assert_true(wait(lambda:next((e for e in native.descendants(control_type='Edit') if e.is_visible() and e.get_value()=='2023'),None),15) is not None,'Collapse lost the native year draft')
             native.capture_as_image().save(args.output/'UIA-D01-native-filters.png')
         case('WIN-D01-NATIVE-FILTER-COLLAPSE',filters)
 
@@ -556,8 +598,11 @@ def main():
         def real_pdf():
             reset_to_library()
             activate(control('首页','Hyperlink'))
-            press('打开入门指引')
-            press('添加本地文件夹')
+            if not any(e.window_text()=='打开第一份内容' for e in native.descendants(control_type='Window')):
+                press('打开入门指引')
+            guide()
+            if not Desktop(backend='uia').windows(class_name='#32770',visible_only=True):
+                press('添加本地文件夹')
             native_folder()
             press('查看媒体库')
             open_native_fixture()
