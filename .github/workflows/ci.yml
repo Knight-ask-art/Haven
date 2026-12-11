@@ -259,7 +259,11 @@ jobs:
             $lines += "Platform: $($result.platform). Runner: $env:WINDOWS_RUNNER. PE machine: $($result.peMachine)."
             $lines += "Application SHA256: $($result.applicationSha256)"
             if (Test-Path (Join-Path $out 'windows-environment.json')) { $lines += Get-Content (Join-Path $out 'windows-environment.json') -Raw }
-            foreach ($case in $result.cases) { $lines += "- $($case.id): $($case.result) $($case.error)" }
+            foreach ($case in $result.cases) {
+              $lines += "- $($case.id): $($case.result) $($case.error)"
+              if ($case.traceback) { $lines += $case.traceback }
+              if ($case.uiaControls) { $lines += ($case.uiaControls | ConvertTo-Json -Depth 3 -Compress) }
+            }
             if ($result.fatal) { $lines += $result.fatal }
             if ($result.visibleApplicationWindows) { $lines += ($result.visibleApplicationWindows | ConvertTo-Json -Depth 3) }
             if ($result.fallbackTransport) { $lines += $result.fallbackTransport }

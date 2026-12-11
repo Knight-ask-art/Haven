@@ -85,6 +85,15 @@ def main():
             record["result"] = "pass"
         except Exception as exc:
             record["error"] = type(exc).__name__ + ": " + str(exc)[:2000]
+            record["traceback"] = traceback.format_exc()[-4000:]
+            if driver is None and application_process is not None:
+                try:
+                    root=Desktop(backend='uia').window(process=application_process.pid,title='栖阅 Haven')
+                    record['uiaControls']=[{'type':e.element_info.control_type,'name':e.window_text()[:180]}
+                                           for e in root.descendants()[:120]]
+                    root.capture_as_image().save(args.output / f'{identifier}-UIA-failure.png')
+                except Exception:
+                    pass
             if driver:
                 try:
                     driver.save_screenshot(str(args.output / f"{identifier}-failure.png"))
@@ -317,14 +326,39 @@ def main():
             press('下一页')
             second=wait(lambda:page_image(2),60)
             wait(lambda:hashlib.sha256(page_image(2).tobytes()).hexdigest()!=digest,15)
-            edit=control('跳转到指定页','Edit')
+            edit=control('跳转到指定页')
             edit.type_keys('^a999{ENTER}',pause=0.05)
-            wait(lambda:edit.get_value()=='2',10)
+            def bounded_value():
+                try:
+                    return float(edit.iface_value.CurrentValue)==2
+                except Exception:
+                    return edit.iface_range_value.CurrentValue==2
+            wait(bounded_value,10)
             second.save(args.output/'UIA-native-sample-page2.png')
             press('返回入门指引')
             guide()
             wait(lambda:control('用示例 PDF 试读','Button').has_keyboard_focus(),10)
         case('WIN-PDF-SAMPLE-C04-BOUNDS',sample_pdf)
+
+        def ctrl_k():
+            returns=[e for e in native.descendants(control_type='Button')
+                     if e.window_text()=='返回入门指引' and e.is_visible()]
+            if returns:
+                returns[0].click_input()
+            press('稍后再说')
+            native.type_keys('^k',pause=0.05)
+            def focused_search():
+                return next((e for e in native.descendants(control_type='Edit')
+                             if e.is_visible() and e.has_keyboard_focus()),None)
+            search=wait(focused_search,15)
+            identity=search.element_info.runtime_id
+            search.type_keys('native-keyboard-draft',pause=0.02)
+            native.type_keys('^k',pause=0.05)
+            current=wait(focused_search,15)
+            assert_true(current.get_value()=='native-keyboard-draft','Native Ctrl+K cleared the draft')
+            assert_true(current.element_info.runtime_id==identity,'Native Ctrl+K replaced the search field')
+            native.capture_as_image().save(args.output/'UIA-D14-native-ctrl-k.png')
+        case('WIN-D14-NATIVE-CTRL-K',ctrl_k)
         for item in report['cases']:
             if item['result']=='not-run':
                 item.update(result='blocked',error='WebDriver transport unavailable; UIA fallback covers first-content baseline only')
