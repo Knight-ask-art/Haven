@@ -1,6 +1,7 @@
 param([Parameter(Mandatory=$true)][string]$Application,
       [Parameter(Mandatory=$true)][string]$Output)
 $ErrorActionPreference = 'Stop'
+if (!(Test-Path -LiteralPath $Application -PathType Leaf)) { throw 'Installed application path is not a file.' }
 New-Item -ItemType Directory -Force -Path $Output | Out-Null
 $webviews = @(
   Get-ChildItem 'C:\Program Files (x86)\Microsoft\EdgeWebView\Application\*\msedgewebview2.exe' -ErrorAction SilentlyContinue
