@@ -26,5 +26,19 @@ if ($signature.Status -ne 'Valid') { throw 'Microsoft Edge driver signature vali
   applicationSha256 = (Get-FileHash $Application -Algorithm SHA256).Hash.ToLowerInvariant()
   sourceCommit = '6840a69bfcbe1ee9b1cbd7e432d89479220858d7'
 } | ConvertTo-Json -Depth 5 | Set-Content (Join-Path $Output 'windows-environment.json') -Encoding utf8
-python "$PSScriptRoot/native_smoke.py" --application $Application --edge-driver $driver --output $Output
-exit $LASTEXITCODE
+# This disposable runner's WebView2 ignores process browser-argument overrides.
+# Use the documented per-executable policy, refusing to overwrite an existing one.
+$debugPolicy = 'HKCU:\Software\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments'
+$executablePolicy = [IO.Path]::GetFileName($Application)
+if ((Test-Path $debugPolicy) -and $null -ne (Get-ItemProperty -Path $debugPolicy -Name $executablePolicy -ErrorAction SilentlyContinue)) {
+  throw 'Existing per-executable WebView2 policy found; refuse to overwrite it.'
+}
+New-Item -Path $debugPolicy -Force | Out-Null
+New-ItemProperty -Path $debugPolicy -Name $executablePolicy -Value '--remote-debugging-port=9222' -PropertyType String | Out-Null
+try {
+  python "$PSScriptRoot/native_smoke.py" --application $Application --edge-driver $driver --output $Output
+  $nativeExit = $LASTEXITCODE
+} finally {
+  Remove-ItemProperty -Path $debugPolicy -Name $executablePolicy -ErrorAction SilentlyContinue
+}
+exit $nativeExit
