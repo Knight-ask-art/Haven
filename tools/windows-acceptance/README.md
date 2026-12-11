@@ -8,7 +8,9 @@ Run the existing Public CI workflow on this harness branch with the boolean
 `windows_acceptance_only=true`. This builds an exact-source NSIS candidate,
 installs it into a disposable path containing spaces and Chinese characters,
 checks its embedded source identity, and exercises a real Tauri/WebView2 window.
-The Microsoft Edge driver must pass Authenticode verification. Only generated
+The Microsoft Edge driver must pass Authenticode verification. The harness uses
+its native WebView2 capability directly, with bounded session timeouts and verbose
+driver diagnostics; the application is not replaced by an Edge browser tab. Only generated
 PDF content and a fresh hosted-runner profile are used.
 
 The bounded checks cover native boot, the first-content dialog, its two

@@ -60,14 +60,16 @@ def main():
     pe_offset = int.from_bytes(pe[60:64], "little")
     report["peMachine"] = hex(int.from_bytes(pe[pe_offset + 4:pe_offset + 6], "little"))
     driver = None
+    application_process = None
     server_log = (args.output / "tauri-driver.log").open("w", encoding="utf-8")
     # No GitHub token is inherited by the application/test driver.
     env = {k: v for k, v in os.environ.items()
            if not any(s in k.upper() for s in ("TOKEN", "SECRET", "PASSWORD", "API_KEY"))}
-    env.update(TAURI_WEBVIEW_AUTOMATION="true", TAURI_AUTOMATION="true")
+    env.update(TAURI_WEBVIEW_AUTOMATION="true", TAURI_AUTOMATION="true",
+               WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--remote-debugging-port=9222")
     server = EdgeService(executable_path=str(args.edge_driver), service_args=["--verbose"],
                          log_output=server_log, env=env)
-    report["connectionMode"] = "Microsoft Edge WebDriver direct WebView2; actual installed application"
+    report["connectionMode"] = "Attach Microsoft Edge WebDriver to actual installed application WebView2 on loopback"
 
     def write_report():
         (args.output / "native-acceptance.json").write_text(
@@ -94,9 +96,24 @@ def main():
         return True
 
     def connect():
+        nonlocal application_process
+        import urllib.request
+        application_process = subprocess.Popen([str(args.application)], env=env,
+                                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        started = time.monotonic()
+        endpoint = None
+        while time.monotonic() - started < 40:
+            try:
+                with urllib.request.urlopen('http://127.0.0.1:9222/json/version', timeout=2) as response:
+                    endpoint = json.load(response)
+                break
+            except Exception:
+                time.sleep(0.5)
+        assert_true(endpoint is not None, 'The real application did not expose its loopback WebView2 debugger')
+        report['nativeWebViewVersion'] = {k:v for k,v in endpoint.items() if k in ('Browser','Protocol-Version')}
         options = webdriver.EdgeOptions()
         options.use_webview = True
-        options.binary_location = str(args.application)
+        options.add_experimental_option("debuggerAddress", "127.0.0.1:9222")
         options.set_capability("ms:edgeChromium", True)
         last = None
         for _ in range(2):
@@ -452,6 +469,8 @@ def main():
             except Exception:
                 pass
         server.stop()
+        if application_process is not None and application_process.poll() is None:
+            application_process.terminate()
         server_log.close()
         report["driverLogTail"] = (args.output / "tauri-driver.log").read_text(encoding="utf-8", errors="replace")[-10000:]
         write_report()
