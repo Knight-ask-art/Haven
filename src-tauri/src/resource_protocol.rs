@@ -1527,6 +1527,13 @@ fn push_allowed_origin(headers: &mut Vec<(&'static str, String)>, origin: Option
         origin.filter(|origin| matches!(*origin, "tauri://localhost" | "http://tauri.localhost"))
     {
         headers.push(("Access-Control-Allow-Origin", origin.to_owned()));
+        // Windows WebView2 fetches session resources from a different HTTP
+        // origin. Content-Range is not CORS-safelisted, so PDF range probes
+        // cannot observe it without an explicit exposure declaration.
+        headers.push((
+            "Access-Control-Expose-Headers",
+            "Content-Range, Accept-Ranges".to_owned(),
+        ));
     }
 }
 
@@ -3158,6 +3165,10 @@ mod tests {
                 .unwrap(),
             "tauri://localhost"
         );
+        assert_eq!(
+            response.headers()["access-control-expose-headers"],
+            "Content-Range, Accept-Ranges"
+        );
     }
 
     #[test]
@@ -3719,12 +3730,35 @@ mod tests {
             &Method::GET,
             File::open(&path).unwrap(),
             &path,
+            Some("bytes=1-3"),
+            Some("http://tauri.localhost"),
+        );
+        assert_eq!(response.status().as_u16(), 206);
+        assert_eq!(response.body(), b"ell");
+        assert_eq!(response.headers()["content-range"], "bytes 1-3/5");
+        assert_eq!(
+            response.headers()["access-control-allow-origin"],
+            "http://tauri.localhost"
+        );
+        assert_eq!(
+            response.headers()["access-control-expose-headers"],
+            "Content-Range, Accept-Ranges"
+        );
+
+        let response = response_for_open_file_with_origin(
+            &Method::GET,
+            File::open(&path).unwrap(),
+            &path,
             None,
             Some("https://evil.example"),
         );
         assert!(response
             .headers()
             .get("access-control-allow-origin")
+            .is_none());
+        assert!(response
+            .headers()
+            .get("access-control-expose-headers")
             .is_none());
         assert_eq!(response.headers().get("vary").unwrap(), "Origin");
     }
