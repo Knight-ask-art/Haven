@@ -700,16 +700,17 @@ impl LocalLibraryScanner {
             ));
         }
         let file_size = meta.len();
-        // Empty MP4/CBZ files never claim an index entry, including an opt-in
-        // episode. Slot ambiguity has already been recorded during enumeration.
+        // Empty recognized episodes never claim an index entry. Slot ambiguity
+        // has already been recorded; outside series keep the existing MP4/CBZ rule.
         if !is_image_sequence
             && file_size == 0
-            && path
-                .extension()
-                .and_then(|ext| ext.to_str())
-                .is_some_and(|ext| {
-                    ext.eq_ignore_ascii_case("mp4") || ext.eq_ignore_ascii_case("cbz")
-                })
+            && (episode.is_some()
+                || path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| {
+                        ext.eq_ignore_ascii_case("mp4") || ext.eq_ignore_ascii_case("cbz")
+                    }))
         {
             return Err(AppError::new(
                 FORMAT_EMPTY_MEDIA,

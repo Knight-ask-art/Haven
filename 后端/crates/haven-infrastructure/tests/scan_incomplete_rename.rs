@@ -859,3 +859,74 @@ mod series_empty_media {
         }
     }
 }
+
+mod series_empty_video_containers {
+    use super::{Availability, Fixture};
+    // This scanner regression checks recognized suffix, size and identity,
+    // not the decoder or container structure.
+    const PAYLOAD: &[u8] = b"synthetic completed episode payload";
+
+    #[tokio::test]
+    async fn series_all_recognized_empty_video_formats_do_not_claim_slots() {
+        let mut claimed = Vec::new();
+        for ext in [
+            "mp4", "mkv", "avi", "mov", "wmv", "webm", "flv", "ts", "m2ts",
+        ] {
+            let f = Fixture::with_series_mode(true).await;
+            let path = f.file(&format!("Show/Season 01/S01E01.{ext}"), b"");
+            let scan = f.scan().await;
+            let row = f.resource(&path).await;
+            if (scan.new, scan.skipped, scan.errors, row.is_some()) != (0, 0, 1, false) {
+                claimed.push((
+                    ext,
+                    scan.new,
+                    scan.skipped,
+                    scan.errors,
+                    row.map(|r| r.size),
+                ));
+            }
+        }
+        assert!(
+            claimed.is_empty(),
+            "unexpected empty-episode result: {claimed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn series_mkv_empty_then_nonempty_at_same_path_imports_episode() {
+        let f = Fixture::with_series_mode(true).await;
+        let path = f.file("Show/Season 01/S01E01.mkv", b"");
+        let before = f.scan().await;
+        let prior = f.resource(&path).await.map(|r| r.size);
+        std::fs::write(&path, PAYLOAD).unwrap();
+        let after = f.scan().await;
+        let row = f.resource(&path).await.unwrap();
+        assert_eq!(
+            (
+                before.new,
+                before.errors,
+                prior,
+                after.new,
+                row.size,
+                row.availability
+            ),
+            (
+                0,
+                1,
+                None,
+                1,
+                Some(PAYLOAD.len() as u64),
+                Availability::Available
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn generic_empty_mkv_keeps_its_existing_admission_policy() {
+        let f = Fixture::new().await;
+        let path = f.file("Movie.mkv", b"");
+        let scan = f.scan().await;
+        assert_eq!((scan.new, scan.errors), (1, 0));
+        assert_eq!(f.resource(&path).await.unwrap().size, Some(0));
+    }
+}
