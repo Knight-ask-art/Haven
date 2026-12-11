@@ -583,6 +583,8 @@ struct CachedOpdsEntry {
 #[derive(Clone)]
 pub struct OpdsClient {
     cached_entries: Arc<Mutex<HashMap<String, CachedOpdsEntry>>>,
+    #[cfg(test)]
+    test_candidate_cache_now: Arc<Mutex<Option<std::time::Instant>>>,
     /// 每个端点的 OpenSearch atom 模板（含 `{searchTerms}` 与 Url 级 `indexOffset`/
     /// `pageOffset`）及**发现它的描述文件地址**。模板可能是相对 `results.opds?...`：
     /// 二次搜索必须仍以描述文件为解析基准，不能改用登记端点（否则会落到端点所在的目录下）。
@@ -605,11 +607,25 @@ impl OpdsClient {
         Ok(Self {
             search_templates: Arc::new(Mutex::new(HashMap::new())),
             cached_entries: Arc::new(Mutex::new(HashMap::new())),
+            #[cfg(test)]
+            test_candidate_cache_now: Arc::new(Mutex::new(None)),
             credential_resolver: None,
             source_registry: None,
             #[cfg(test)]
             allow_loopback_fixture: false,
         })
+    }
+
+    fn candidate_cache_now(&self) -> std::time::Instant {
+        #[cfg(test)]
+        if let Some(now) = *self
+            .test_candidate_cache_now
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+        {
+            return now;
+        }
+        std::time::Instant::now()
     }
 
     /// 注入自定义源凭据解析器：sourceId → Basic Auth 密码（内存即取即用）。
@@ -1124,7 +1140,7 @@ impl OpdsClient {
                             .cached_entries
                             .lock()
                             .unwrap_or_else(|error| error.into_inner());
-                        let now = std::time::Instant::now();
+                        let now = self.candidate_cache_now();
                         cache.retain(|_, value| {
                             now.duration_since(value.created) < std::time::Duration::from_secs(600)
                         });
@@ -1751,7 +1767,11 @@ impl SourceCatalogProvider for OpdsCatalogProvider {
                 .ok_or_else(|| invalid_feed("搜索候选已过期，请重新搜索"))?;
             if !context.is_registered_custom_opds()
                 || cached.context != context
-                || cached.created.elapsed() >= std::time::Duration::from_secs(600)
+                || self
+                    .client
+                    .candidate_cache_now()
+                    .duration_since(cached.created)
+                    >= std::time::Duration::from_secs(600)
             {
                 return Err(invalid_feed("搜索候选已失效，请重新搜索"));
             }
