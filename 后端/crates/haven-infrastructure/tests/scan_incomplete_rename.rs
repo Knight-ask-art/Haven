@@ -539,3 +539,210 @@ async fn a_non_followed_link_at_the_old_file_path_does_not_split_the_moved_media
         Some(progress)
     );
 }
+
+// B23: reuse the production scanner setup and synthetic media directory above.
+mod empty_media {
+    use super::{Availability, Fixture};
+    use haven_application::{
+        services::scan::{ScanObserver, ScanProgress, ScanReport},
+        wire::ScanPhase,
+    };
+    use std::{fs, io::Write, path::Path, sync::Mutex};
+    use zip::{ZipWriter, write::SimpleFileOptions};
+
+    const MP4: &[u8] = include_bytes!("fixtures/episode-red.mp4");
+    // One generated red pixel, wrapped in a real CBZ in these fixtures.
+    const PNG: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
+        0x77, 0x53, 0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8,
+        0xcf, 0xc0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0xc9, 0xfe, 0x92, 0xef, 0x00, 0x00, 0x00,
+        0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+
+    #[derive(Default)]
+    struct Observer(Mutex<Vec<String>>);
+
+    impl ScanObserver for Observer {
+        fn on_phase(&self, _: ScanPhase) {}
+        fn on_progress(&self, _: ScanProgress) {}
+        fn on_warning(&self, message: String, _: ScanProgress) {
+            self.0.lock().unwrap().push(message);
+        }
+        fn is_cancelled(&self) -> bool {
+            false
+        }
+    }
+
+    async fn scan_with_warnings(f: &Fixture) -> (ScanReport, Vec<String>) {
+        let target = f.storage.get_scan_target(f.id).await.unwrap();
+        let observer = Observer::default();
+        let report = f
+            .scanner
+            .scan_target_observed(&target, &observer)
+            .await
+            .unwrap();
+        (report, observer.0.into_inner().unwrap())
+    }
+
+    fn complete_cbz(path: &Path) {
+        let mut archive = ZipWriter::new(fs::File::create(path).unwrap());
+        archive
+            .start_file("page01.png", SimpleFileOptions::default())
+            .unwrap();
+        archive.write_all(PNG).unwrap();
+        archive.finish().unwrap();
+    }
+
+    #[tokio::test]
+    async fn b23_new_zero_byte_mp4_and_cbz_warn_and_import_only_after_completion() {
+        let f = Fixture::new().await;
+        let film = f.file("unfinished-film.mp4", b"");
+        let comic = f.file("unfinished-comic.cbz", b"");
+        let healthy = f.file("healthy-neighbor.txt", b"ordinary note");
+        let (first, warnings) = scan_with_warnings(&f).await;
+        let advertised_before_completion = [f.resource(&film).await, f.resource(&comic).await]
+            .into_iter()
+            .flatten()
+            .filter(|r| r.availability == Availability::Available)
+            .count();
+        let present_before_completion = [f.resource(&film).await, f.resource(&comic).await]
+            .into_iter()
+            .flatten()
+            .count();
+        assert_eq!(
+            f.resource(&healthy).await.unwrap().availability,
+            Availability::Available
+        );
+        assert_eq!(first.recognized, 3);
+
+        fs::write(&film, MP4).unwrap();
+        complete_cbz(&comic);
+        let (completed, completed_warnings) = scan_with_warnings(&f).await;
+        assert!(completed_warnings.is_empty());
+        for path in [film, comic] {
+            let row = f.resource(&path).await.unwrap();
+            assert_eq!(row.availability, Availability::Available);
+            assert!(row.size.is_some_and(|size| size > 0));
+        }
+        assert_eq!(
+            (
+                first.new,
+                first.errors,
+                warnings.len(),
+                present_before_completion,
+                advertised_before_completion,
+                completed.new,
+                completed.errors
+            ),
+            (1, 2, 2, 0, 0, 2, 0),
+            "zero-byte media must not create records; new records come only after completion",
+        );
+        for name in ["unfinished-film.mp4", "unfinished-comic.cbz"] {
+            assert!(
+                warnings
+                    .iter()
+                    .any(|warning| warning.contains(name) && warning.contains("0 字节"))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn b23_control_empty_text_and_markdown_can_still_be_indexed() {
+        let f = Fixture::new().await;
+        let text = f.file("blank.txt", b"");
+        let markdown = f.file("blank-notebook.md", b"");
+        let (report, warnings) = scan_with_warnings(&f).await;
+        assert_eq!((report.new, report.errors, warnings.len()), (2, 0, 0));
+        for path in [text, markdown] {
+            let row = f.resource(&path).await.unwrap();
+            assert_eq!(
+                (row.size, row.availability),
+                (Some(0), Availability::Available)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn b23_control_complete_mp4_and_cbz_rescan_without_duplicate_identity() {
+        let f = Fixture::new().await;
+        let film = f.file("completed-film.mp4", MP4);
+        let comic = f.root.path().join("completed-comic.cbz");
+        complete_cbz(&comic);
+        let (first, warnings) = scan_with_warnings(&f).await;
+        assert_eq!((first.new, first.errors, warnings.len()), (2, 0, 0));
+        let old_ids = [
+            f.resource(&film).await.unwrap().id,
+            f.resource(&comic).await.unwrap().id,
+        ];
+        let (again, warnings) = scan_with_warnings(&f).await;
+        assert_eq!(
+            (again.new, again.skipped, again.errors, warnings.len()),
+            (0, 2, 0, 0)
+        );
+        let new_ids = [
+            f.resource(&film).await.unwrap().id,
+            f.resource(&comic).await.unwrap().id,
+        ];
+        assert_eq!(new_ids, old_ids);
+    }
+
+    #[tokio::test]
+    async fn b23_existing_truncated_media_keeps_prior_metadata_and_progress_and_other_missing() {
+        let f = Fixture::new().await;
+        let film = f.file("saved-film.MP4", MP4);
+        let vanished = f.file("vanished-note.txt", b"unrelated and later genuinely absent");
+        let (first, warnings) = scan_with_warnings(&f).await;
+        assert_eq!((first.new, first.errors, warnings.len()), (2, 0, 0));
+        let original = f.resource(&film).await.unwrap();
+        let old_note = f.resource(&vanished).await.unwrap();
+        let progress = f.keep_progress(&original).await;
+
+        fs::write(&film, b"").unwrap();
+        fs::remove_file(&vanished).unwrap();
+        let neighbor = f.file("new-neighbor.txt", b"uncompromised neighbor");
+        let (rescan, warnings) = scan_with_warnings(&f).await;
+        assert_eq!(
+            (rescan.new, rescan.updated, rescan.errors, warnings.len()),
+            (1, 0, 1, 1)
+        );
+        assert!(warnings[0].contains("saved-film.MP4") && warnings[0].contains("暂不可用"));
+        // Preserve even the stored availability fact, not only the primary keys;
+        // the scan warning is the current report, not a promise that the card plays.
+        assert_eq!(f.resource(&film).await.unwrap(), original);
+        let missing = f.resource(&vanished).await.unwrap();
+        assert_eq!(
+            (missing.id, missing.availability),
+            (old_note.id, Availability::Missing)
+        );
+        assert_eq!(
+            f.resource(&neighbor).await.unwrap().availability,
+            Availability::Available
+        );
+        assert_eq!(
+            f.repos
+                .progress
+                .get_for_media_item(original.media_item_id)
+                .await
+                .unwrap(),
+            Some(progress.clone())
+        );
+
+        fs::write(&film, MP4).unwrap();
+        let (restored, warnings) = scan_with_warnings(&f).await;
+        assert_eq!((restored.new, restored.errors, warnings.len()), (0, 0, 0));
+        let recovered = f.resource(&film).await.unwrap();
+        assert_eq!(
+            (recovered.id, recovered.media_item_id, recovered.hash),
+            (original.id, original.media_item_id, original.hash)
+        );
+        assert_eq!(
+            f.repos
+                .progress
+                .get_for_media_item(recovered.media_item_id)
+                .await
+                .unwrap(),
+            Some(progress)
+        );
+    }
+}

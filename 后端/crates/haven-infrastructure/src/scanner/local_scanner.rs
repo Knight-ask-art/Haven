@@ -7,7 +7,7 @@
 //! - D1 全量扫描协调（两阶段）：
 //!   1. 扫描开始时一次性快照本存储位置上已有 local_path 资源（不持锁跨 IO）；
 //!   2. 枚举并准备指纹，记录被观察到的路径身份；完整清单确定后逐项事务写入；
-//!   3. 仅在**完整成功**（无取消、无枚举/文件级/索引错误）且 token/根目录复核通过时，
+//!   3. 仅在**完整观察**（无取消、无令观察不确定的枚举/文件级/索引错误）且 token/根目录复核通过时，
 //!      把快照中"根内路径正向 NotFound 且未被观察"的 Available 资源标记为 Missing/Storage；
 //!      User/Unknown 显式非可用状态、OfflineAvailable（下载归属）一律不动。
 //! - D1 保守改名复用：**整次扫描结束后**（已知全部新条目）才尝试匹配：
@@ -56,6 +56,10 @@ use crate::scanner::detect::{
 use crate::scanner::fingerprint::{
     FileFingerprint, fast_fingerprint, full_hash_sha256_cancellable,
 };
+
+// A positively statted zero-length MP4/CBZ in an ordinary directory is
+// a rejected item, not an incomplete enumeration or a transient read error.
+const FORMAT_EMPTY_MEDIA: &str = "FORMAT_EMPTY_MEDIA";
 
 /// 单次扫描的统计结果。
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -261,7 +265,7 @@ impl LocalLibraryScanner {
                 _ => false,
             })
             .collect();
-        // D1：枚举是否成功去过所有条目（不存在 = 有取消 / 有枚举或文件级错误）。
+        // D1：是否完整观察（无取消、无令观察不确定的枚举或读取失败）。
         let mut scan_complete = true;
         // D1：所有实际访问到的条目身份（含剪枝目录、临时文件、未知扩展名、符号链接、
         // 图片页文件）——这些路径绝不能被标记 Missing。
@@ -392,6 +396,21 @@ impl LocalLibraryScanner {
             {
                 Ok(Some(prepared)) => deferred.push((path.to_path_buf(), prepared)),
                 Ok(None) => report.skipped += 1,
+                Err(e) if e.code().as_str() == FORMAT_EMPTY_MEDIA => {
+                    report.errors += 1;
+                    // The path is already observed. Do not create, change, or
+                    // mark this record missing; do not suppress reconciliation
+                    // for other positively absent paths.
+                    if let Some(o) = observer {
+                        o.on_warning(
+                            format!(
+                                "0 字节媒体暂不可用，未写入索引；写入完成后请重扫：{}",
+                                file_name(path)
+                            ),
+                            to_progress(&report, Some(path)),
+                        );
+                    }
+                }
                 // R-MAIN-09B 返工（阻塞 2）错误分类：
                 // - 仅**明确的文件级 IO/解析/内容类错误**（SCAN_STAT_FAILED / 指纹哈希类）
                 //   计入 report.errors，并作为 Warning 事件上报（§14.4：单文件失败不终止）；
@@ -681,6 +700,25 @@ impl LocalLibraryScanner {
             ));
         }
         let file_size = meta.len();
+        // Do not extend this policy to other formats, image sequences, or
+        // the opt-in series slot pipeline.
+        if !is_image_sequence
+            && episode.is_none()
+            && file_size == 0
+            && path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("mp4") || ext.eq_ignore_ascii_case("cbz")
+                })
+        {
+            return Err(AppError::new(
+                FORMAT_EMPTY_MEDIA,
+                haven_common::ErrorKind::Validation,
+                "0 字节媒体暂不可用",
+                true,
+            ));
+        }
         if !is_image_sequence && file_size > detected.max_size_bytes {
             return Err(AppError::new(
                 "FORMAT_FILE_TOO_LARGE",
