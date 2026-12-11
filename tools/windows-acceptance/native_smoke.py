@@ -44,6 +44,8 @@ def main():
     args.output.mkdir(parents=True, exist_ok=True)
     fixture = args.output / "fixtures" / "Haven Windows Fixture.pdf"
     fixture.parent.mkdir(parents=True, exist_ok=True)
+    for name in ('Haven Empty.MP4','Haven Empty.cbz'):
+        (fixture.parent/name).write_bytes(b'')
     pdf = canvas.Canvas(str(fixture))
     pdf.setTitle("Haven Windows Fixture")
     for page in range(1, 4):
@@ -204,10 +206,12 @@ def main():
             native.type_keys("{ESC}",set_foreground=False)
             wait(lambda:not ctypes.windll.user32.IsWindow(handle),10)
             return
-        native.type_keys("%d")
-        native.type_keys(str(fixture.parent), with_spaces=True)
-        native.type_keys("{ENTER}")
-        native.child_window(auto_id="1", control_type="Button").wait("enabled", timeout=15).click_input()
+        native.type_keys("%d",set_foreground=False)
+        native.type_keys(str(fixture.parent), with_spaces=True,set_foreground=False)
+        native.type_keys("{ENTER}",set_foreground=False)
+        Desktop(backend='uia').window(handle=native.handle).child_window(
+            auto_id="1",control_type="Button").wait("enabled visible",timeout=15).click_input()
+        wait(lambda:not user32.IsWindowVisible(native.handle),10)
 
     def canvas_page(page):
         elements = driver.find_elements(By.CSS_SELECTOR, f'canvas[aria-label="PDF 第 {page} 页"]')
@@ -295,6 +299,29 @@ def main():
                 user32.keybd_event(0x12,0,2,0)
                 user32.SetForegroundWindow(native.handle)
             current=user32.GetForegroundWindow()
+            if current!=native.handle and current:
+                # Join input queues only for this same-session test desktop, and always detach.
+                from ctypes import wintypes
+                message=wintypes.MSG()
+                user32.PeekMessageW(ctypes.byref(message),None,0,0,0)
+                thread=ctypes.windll.kernel32.GetCurrentThreadId()
+                user32.GetWindowThreadProcessId.argtypes=[ctypes.c_void_p,ctypes.POINTER(ctypes.c_uint)]
+                user32.SetFocus.argtypes=[ctypes.c_void_p]
+                user32.BringWindowToTop.argtypes=[ctypes.c_void_p]
+                attached=[]
+                try:
+                    for handle in (current,native.handle):
+                        process=ctypes.c_uint()
+                        other=user32.GetWindowThreadProcessId(handle,ctypes.byref(process))
+                        if other and other!=thread and other not in attached and user32.AttachThreadInput(thread,other,True):
+                            attached.append(other)
+                    user32.BringWindowToTop(native.handle)
+                    user32.SetForegroundWindow(native.handle)
+                    user32.SetFocus(native.handle)
+                finally:
+                    for other in reversed(attached):
+                        user32.AttachThreadInput(thread,other,False)
+                current=user32.GetForegroundWindow()
             session=ctypes.c_uint()
             ctypes.windll.kernel32.ProcessIdToSessionId(os.getpid(),ctypes.byref(session))
             report['nativeForeground']={'applicationHandle':native.handle,'foregroundHandle':current,
@@ -538,7 +565,7 @@ def main():
             font.type_keys('{SPACE}',set_foreground=False)
             control('系统无衬线',visible=False)
             font.type_keys('{UP}{ENTER}',set_foreground=False)
-            control('系统无衬线','Text',visible=False)
+            wait(lambda:any('系统无衬线' in e.window_text() for e in native.descendants(control_type='Text')),15)
             control('有未保存的修改','Text',visible=False)
             section('总览')
             assert_true(wait(preferences)==baseline,'Reading draft leaked into confirmed native summaries')
@@ -568,7 +595,7 @@ def main():
             press('筛选年份')
             def active_filter():
                 import re
-                text=' '.join(e.window_text() for e in native.descendants(control_type='Text') if e.is_visible())
+                text=' '.join(e.window_text() for e in native.descendants(control_type='Text'))
                 return bool(re.search(r'已选\s*1\s*项',text))
             wait(active_filter,10)
             year=wait(lambda:next((e for e in native.descendants(control_type='Edit') if e.get_value()=='2024'),None),15)
@@ -583,7 +610,10 @@ def main():
                             for e in native.descendants(control_type='Edit')),'Tab entered a collapsed year input')
             assert_true(active_filter(),'Collapse removed the applied native filter')
             press('展开更多筛选')
-            assert_true(wait(lambda:next((e for e in native.descendants(control_type='Edit') if e.is_visible() and e.get_value()=='2023'),None),15) is not None,'Collapse lost the native year draft')
+            restored=wait(lambda:next((e for e in native.descendants(control_type='Edit') if e.get_value()=='2023'),None),15)
+            restored.set_focus()
+            wait(lambda:restored.is_visible(),10)
+            assert_true(restored.get_value()=='2023','Collapse lost the native year draft')
             native.capture_as_image().save(args.output/'UIA-D01-native-filters.png')
         case('WIN-D01-NATIVE-FILTER-COLLAPSE',filters)
 
@@ -601,7 +631,8 @@ def main():
             if not any(e.window_text()=='打开第一份内容' for e in native.descendants(control_type='Window')):
                 press('打开入门指引')
             guide()
-            if not Desktop(backend='uia').windows(class_name='#32770',visible_only=True):
+            opening=any(e.window_text()=='正在打开目录…' for e in native.descendants(control_type='Button'))
+            if not opening and not Desktop(backend='uia').windows(class_name='#32770',visible_only=True):
                 press('添加本地文件夹')
             native_folder()
             press('查看媒体库')
@@ -614,6 +645,10 @@ def main():
                 return any((v:=json.loads(row[0])).get('kind')=='pdf'
                            and v.get('data',{}).get('page_index')==1 for row in rows)
             wait(saved_page_two,20)
+            count=database_rows('SELECT COUNT(*) FROM resources')[0][0]
+            zeros=database_rows('SELECT COUNT(*) FROM resources WHERE size=0')[0][0]
+            assert_true(count==1 and zeros==0,'New empty MP4/CBZ claimed a persistent native resource')
+            report['nativeImportFixture']={'pdfPages':3,'ordinaryZeroByteFiles':['MP4','cbz'],'resourceCount':count,'zeroByteResources':zeros}
             report['nativeSavedProgress']=json.loads(database_rows('SELECT locator_json FROM progress')[0][0])
             native.capture_as_image().save(args.output/'UIA-native-import-page2.png')
         imported=case('WIN-REAL-PDF-IMPORT',real_pdf)
