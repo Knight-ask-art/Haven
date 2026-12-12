@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import runpy
 import sqlite3
 import subprocess
@@ -433,15 +434,30 @@ class Lifecycle:
         self.step("normal-restored-close", self.close)
         self.step("uninstall-restored-v010", self.uninstall)
 
+    def msiexec(self, action, *properties):
+        # Keep raw Windows Installer properties on the ephemeral VM. Only
+        # action names and return codes are included in the evidence.
+        trace = self.temp / "haven-setup-trace.log"
+        args = ["msiexec.exe", action, self.msi, "/quiet", "/norestart", "/L*V", trace, *properties]
+        try:
+            subprocess.run(args, env=self.env, check=True, timeout=180)
+        finally:
+            if trace.is_file():
+                raw = trace.read_bytes()
+                text = raw.decode("utf-16" if raw.startswith(b"\xff\xfe") else "mbcs", errors="replace")
+                events = re.findall(r"Action (start|ended) [0-9:]+: ([A-Za-z0-9_.]+)\.(?: Return value ([0-9]+))?", text)
+                codes = re.findall(r"(?:MainEngineThread is returning |Error )([0-9]{3,5})", text)
+                self.data.setdefault("msiTrace", []).append({"operation": action, "lastActions": events[-12:],
+                                                            "codes": codes[-4:], "executable": self.app.is_file()})
+                self.save()
+
     def msi_install(self):
-        subprocess.run(["msiexec.exe", "/i", self.msi, "/quiet", "/norestart",
-                        f"INSTALLDIR={self.root}"], env=self.env, check=True, timeout=180)
+        self.msiexec("/i", f"INSTALLDIR={self.root}")
         wait(self.app.is_file, "MSI custom installation directory did not contain Haven")
         return self.provenance(self.msi, self.args.source)
 
     def msi_uninstall(self):
-        subprocess.run(["msiexec.exe", "/x", self.msi, "/quiet", "/norestart"],
-                       env=self.env, check=True, timeout=180)
+        self.msiexec("/x")
         require(not self.app.exists(), "MSI uninstall left the executable")
         return state(self.db)
 
