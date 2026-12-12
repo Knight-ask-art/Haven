@@ -78,10 +78,25 @@ jobs:
               raise SystemExit('A numeric Actions run ID is required')
           result=subprocess.run(['gh','run','view',run,'--repo',repo,'--log-failed'],capture_output=True,text=True)
           if result.returncode:
-              raise SystemExit('Unable to read the selected repository Actions log')
-          lines=result.stdout.splitlines()
-          important=[line for line in lines if re.search(r'diff --git|error|failed|Built |Finished |Exception:',line,re.I)]
-          tail='\n'.join(important[-100:]+lines[-25:])
+              # A completed job's own log can be read while unrelated matrix
+              # jobs in the same run are still active.
+              jobs=json.loads(subprocess.check_output(['gh','api',f'repos/{repo}/actions/runs/{run}/jobs'],text=True))
+              logs=[]
+              for job in jobs["jobs"]:
+                  if job["conclusion"]!="failure" or job["name"] not in ("Backend Rust checks", "Tauri checks", "Frontend checks", "Tauri Unix checks"):
+                      continue
+                  job_id=int(job["id"])
+                  logs.append(subprocess.check_output(['gh','api',f'repos/{repo}/actions/jobs/{job_id}/logs'],text=True,errors="replace"))
+              if not logs:
+                  raise SystemExit('No completed failed checks in the selected run')
+              lines='\n'.join(logs).splitlines()
+          else:
+              lines=result.stdout.splitlines()
+          selected=set()
+          for i,line in enumerate(lines):
+              if re.search(r'^(?:.*?Z )?(?:error(?:\[.+?\])?:|.*?panicked at |.*?test result: FAILED|.*?##\[error\])',line,re.I):
+                  selected.update(range(max(i-1,0),min(i+11,len(lines))))
+          tail='\n'.join([lines[i] for i in sorted(selected)[-220:]]+lines[-15:])
           evidence=tempfile.mkdtemp(prefix='haven-native-diagnostic-')
           artifact=subprocess.run(['gh','run','download',run,'--repo',repo,'--name',f'pr75-windows-native-{run}','--dir',evidence],capture_output=True,text=True)
           if artifact.returncode == 0:
