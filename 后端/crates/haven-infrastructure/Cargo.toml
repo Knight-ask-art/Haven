@@ -23,7 +23,8 @@ haven-domain = { path = "../haven-domain" }
 # 方 header。解码在 reqwest 的正文流内部完成，`chunk()` 已经给出解码后的字节，所以
 # 正文大小上限天然落在**解码后**的字节上。
 reqwest = { workspace = true, features = ["gzip", "brotli"] }
-rusqlite = { version = "0.43.0", features = ["bundled"] }
+rusqlite = { version = "0.43.0", features = ["bundled", "backup"] }
+tempfile = "3.27.0"
 serde = "1.0.229"
 serde_json = "1.0.151"
 sha2 = "0.11.0"
@@ -66,6 +67,5 @@ windows = { version = "=0.101.0", features = [
 windows-native-keyring-store = "1.1.0"
 
 [dev-dependencies]
-tempfile = "3.27.0"
 tokio = { version = "1.53.1", features = ["macros", "rt"] }
 uuid = { version = "1.24.0", features = ["v7"] }

@@ -2,11 +2,11 @@
 //!
 //! 规则：
 //! - 迁移文件只允许追加，不允许修改已发布文件。
-//! - 每个迁移在事务内执行，失败回滚。
+//! - 一次升级的全部待执行迁移共用事务，失败一起回滚。
 //! - `schema_migrations` 表记录已应用版本。
 //! - 迁移 SQL 通过 `include_str!` 编译期嵌入（路径相对本文件）。
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params};
 use sha2::{Digest, Sha256};
 
 use haven_common::AppError;
@@ -247,71 +247,100 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ),
 ];
 
+/// Hold a single writer reservation from the decision to back up until the
+/// last DDL commits. Another opener must re-read the migration log after waiting.
 pub fn run(conn: &mut Connection) -> Result<(), AppError> {
-    conn.execute_batch(
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(db_err("无法锁定资料库，请关闭其他栖阅窗口后重试"))?;
+    tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS schema_migrations (
             version    TEXT PRIMARY KEY,
-            applied_at INTEGER NOT NULL
+            applied_at INTEGER NOT NULL,
+            checksum   TEXT
         );",
     )
     .map_err(db_err("创建 schema_migrations 失败"))?;
 
-    let columns: Vec<String> = conn
-        .prepare("PRAGMA table_info(schema_migrations)")
-        .map_err(db_err("检查迁移表结构失败"))?
-        .query_map([], |row| row.get(1))
-        .map_err(db_err("读取迁移表结构失败"))?
-        .collect::<Result<_, _>>()
-        .map_err(db_err("读取迁移列失败"))?;
-    if !columns.iter().any(|column| column == "checksum") {
-        conn.execute("ALTER TABLE schema_migrations ADD COLUMN checksum TEXT", [])
+    let has_checksum: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('schema_migrations') WHERE name='checksum')",
+        [], |row| row.get(0),
+    ).map_err(db_err("检查迁移表结构失败"))?;
+    if !has_checksum {
+        tx.execute("ALTER TABLE schema_migrations ADD COLUMN checksum TEXT", [])
             .map_err(db_err("升级迁移表失败"))?;
     }
 
-    let known_versions = MIGRATIONS
-        .iter()
-        .map(|(version, _)| format!("'{}'", version.replace('\'', "''")))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let unknown_sql = format!(
-        "SELECT version FROM schema_migrations WHERE version NOT IN ({known_versions}) LIMIT 1"
-    );
-    let unknown: Option<String> = conn
-        .query_row(&unknown_sql, [], |row| row.get(0))
-        .optional()
-        .map_err(db_err("检查未知迁移失败"))?;
-    if let Some(version) = unknown {
-        return Err(AppError::new(
-            "UNKNOWN_MIGRATION_VERSION",
-            haven_common::ErrorKind::Database,
-            format!("数据库包含当前版本不认识的迁移 {version}"),
-            false,
-        ));
-    }
-
-    for (version, sql) in MIGRATIONS {
-        let checksum = checksum(sql);
-        let applied_checksum: Option<Option<String>> = conn
+    let applied = validated_prefix(&tx)?;
+    if applied == 0 {
+        let has_other_tables: bool = tx
             .query_row(
-                "SELECT checksum FROM schema_migrations WHERE version = ?1",
-                params![version],
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table'
+                AND name <> 'schema_migrations' AND name NOT GLOB 'sqlite_*')",
+                [],
                 |row| row.get(0),
             )
-            .optional()
-            .map_err(db_err("查询迁移状态失败"))?;
+            .map_err(db_err("检查现有资料库失败"))?;
+        if has_other_tables {
+            return Err(AppError::new(
+                "MIGRATION_HISTORY_MISSING",
+                haven_common::ErrorKind::Database,
+                "现有资料库缺少升级记录。为保护原有数据，已停止初始化，请从可信备份恢复。",
+                false,
+            ));
+        }
+    } else if applied < MIGRATIONS.len() {
+        super::migration_backup::save(&tx, MIGRATIONS[applied - 1].0)?;
+    }
+    for (version, sql) in &MIGRATIONS[applied..] {
+        tx.execute_batch(sql).map_err(|e| {
+            AppError::new(
+                "MIGRATION_FAILED",
+                haven_common::ErrorKind::Database,
+                format!(
+                    "资料库升级在 {version} 失败，本次更改已回滚。请保留应用数据目录和升级前备份。"
+                ),
+                false,
+            )
+            .with_source(e)
+        })?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, checksum, applied_at) VALUES (?1, ?2, ?3)",
+            params![version, checksum(sql), haven_common::UtcMillis::now().0],
+        )
+        .map_err(db_err("记录迁移版本失败"))?;
+    }
+    tx.commit().map_err(db_err("提交迁移失败"))
+}
 
-        if let Some(applied_checksum) = applied_checksum {
-            let applied_checksum = applied_checksum.ok_or_else(|| {
-                AppError::new(
-                    "MIGRATION_CHECKSUM_UNAVAILABLE",
-                    haven_common::ErrorKind::Database,
-                    format!("迁移 {version} 缺少校验值，请执行受控升级"),
-                    false,
-                )
-            })?;
-            if applied_checksum == checksum {
-                continue;
-            }
+/// Validate every applied entry before any new migration is executed. Numeric
+/// prefixes alone are ambiguous (two distinct migrations start with 045).
+fn validated_prefix(conn: &Connection) -> Result<usize, AppError> {
+    let mut query = conn
+        .prepare("SELECT version, checksum FROM schema_migrations ORDER BY rowid")
+        .map_err(db_err("查询迁移状态失败"))?;
+    let mut rows = query.query([]).map_err(db_err("查询迁移状态失败"))?;
+    let mut applied = 0;
+    while let Some(row) = rows.next().map_err(db_err("读取迁移状态失败"))? {
+        let version: String = row.get(0).map_err(db_err("读取迁移版本失败"))?;
+        let Some(index) = MIGRATIONS.iter().position(|(name, _)| *name == version) else {
+            return Err(AppError::new(
+                "UNKNOWN_MIGRATION_VERSION",
+                haven_common::ErrorKind::Database,
+                "此资料库包含当前版本不认识的迁移。请使用兼容的新版本，或恢复升级前的备份。",
+                false,
+            ));
+        };
+        let recorded: Option<String> = row.get(1).map_err(db_err("读取迁移校验值失败"))?;
+        let recorded = recorded.ok_or_else(|| {
+            AppError::new(
+                "MIGRATION_CHECKSUM_UNAVAILABLE",
+                haven_common::ErrorKind::Database,
+                format!("迁移 {version} 缺少校验值，请执行受控升级"),
+                false,
+            )
+        })?;
+        if recorded != checksum(MIGRATIONS[index].1) {
             return Err(AppError::new(
                 "MIGRATION_CHECKSUM_MISMATCH",
                 haven_common::ErrorKind::Database,
@@ -319,26 +348,21 @@ pub fn run(conn: &mut Connection) -> Result<(), AppError> {
                 false,
             ));
         }
-
-        let tx = conn.transaction().map_err(db_err("开启迁移事务失败"))?;
-        tx.execute_batch(sql).map_err(|e| {
-            AppError::new(
-                "MIGRATION_FAILED",
-                haven_common::ErrorKind::Database,
-                format!("迁移 {version} 执行失败"),
-                false,
-            )
-            .with_source(e)
-        })?;
-        tx.execute(
-            "INSERT INTO schema_migrations (version, checksum, applied_at) VALUES (?1, ?2, ?3)",
-            params![version, checksum, haven_common::UtcMillis::now().0],
-        )
-        .map_err(db_err("记录迁移版本失败"))?;
-        tx.commit().map_err(db_err("提交迁移失败"))?;
+        if index != applied {
+            return Err(history_gap());
+        }
+        applied += 1;
     }
+    Ok(applied)
+}
 
-    Ok(())
+fn history_gap() -> AppError {
+    AppError::new(
+        "MIGRATION_HISTORY_INCONSISTENT",
+        haven_common::ErrorKind::Database,
+        "资料库升级记录不连续或重复。已停止升级，请保留原库并从可信备份恢复。",
+        false,
+    )
 }
 
 fn checksum(sql: &str) -> String {
@@ -400,7 +424,7 @@ mod tests {
     /// 通用 legacy 构造：执行前 `count` 个迁移 SQL 并按生产 checksum 登记
     /// （带 checksum 列的 schema_migrations）；并开启 foreign_keys。
     /// 供 008/009 真实 runner 升级测试使用。
-    fn apply_legacy_through(conn: &mut Connection, count: usize) {
+    pub(super) fn apply_legacy_through(conn: &mut Connection, count: usize) {
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS schema_migrations (
                 version TEXT PRIMARY KEY,
@@ -3783,3 +3807,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "upgrade_tests.rs"]
+mod upgrade_tests;

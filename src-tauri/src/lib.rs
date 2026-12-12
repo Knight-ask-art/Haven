@@ -110,6 +110,59 @@ pub fn embedded_frontend_build_info() -> Option<String> {
     String::from_utf8(bytes.into_owned()).ok()
 }
 
+fn initialize_state(app: &tauri::App) -> Result<AppState, String> {
+    let data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|_| "无法定位应用数据目录。请确认当前用户配置文件可用。".to_owned())?;
+    std::fs::create_dir_all(&data_dir).map_err(|_| {
+        "无法打开应用数据目录。请检查磁盘空间和当前账户的写入权限后重试。".to_owned()
+    })?;
+    let db =
+        Db::open(&data_dir.join("haven.db")).map_err(|error| database_startup_message(&error))?;
+    AppState::try_new(Arc::new(db)).map_err(|_| {
+        "初始化应用服务失败。请关闭其他栖阅窗口后重试，并保留原有应用数据。".to_owned()
+    })
+}
+
+fn database_startup_message(error: &haven_common::AppError) -> String {
+    let code = error.code().as_str();
+    // Never interpolate arbitrary filesystem paths or SQLite error details.
+    let explanation = match code {
+        "MIGRATION_BACKUP_FAILED" | "MIGRATION_FAILED" | "MIGRATION_HISTORY_MISSING"
+        | "MIGRATION_HISTORY_INCONSISTENT" | "MIGRATION_CHECKSUM_UNAVAILABLE"
+        | "MIGRATION_CHECKSUM_MISMATCH" | "UNKNOWN_MIGRATION_VERSION" => error.user_message(),
+        _ => "无法打开资料库。请关闭其他栖阅窗口，检查磁盘空间与读写权限后重试。若仍失败，请保留原资料库和备份。",
+    };
+    format!("{explanation}\n\n错误代码：{code}")
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::database_startup_message;
+    use haven_common::{AppError, ErrorKind};
+
+    #[test]
+    fn startup_reports_recovery_actions_without_disclosing_database_paths() {
+        let error = AppError::new(
+            "DATABASE_OPEN_FAILED",
+            ErrorKind::Database,
+            "打开数据库失败: private-user/haven.db",
+            false,
+        );
+        let message = database_startup_message(&error);
+        assert!(message.contains("DATABASE_OPEN_FAILED") && message.contains("读写权限"));
+        assert!(!message.contains("private-user"));
+        let error = AppError::new(
+            "MIGRATION_BACKUP_FAILED",
+            ErrorKind::Database,
+            "备份失败，升级已停止",
+            true,
+        );
+        assert!(database_startup_message(&error).contains("备份失败，升级已停止"));
+    }
+}
+
 pub fn run() {
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_window_state::Builder::default().build())
@@ -186,20 +239,20 @@ pub fn run() {
         builder,
     ))
     .setup(|app| {
-        // 数据库在应用数据目录打开一次；后续全部复用（禁止第二套 DB）。
-        let data_dir = app
-            .path()
-            .app_data_dir()
-            .map_err(|e| tauri::Error::AssetNotFound(format!("无法解析应用数据目录: {e}")))?;
-        std::fs::create_dir_all(&data_dir)
-            .map_err(|e| tauri::Error::AssetNotFound(format!("无法创建应用数据目录: {e}")))?;
-        let db_path = data_dir.join("haven.db");
-        let db = Arc::new(Db::open(&db_path).map_err(|e| {
-            tauri::Error::AssetNotFound(format!("无法打开数据库: {}", e.user_message()))
-        })?);
-        let state = AppState::try_new(db).map_err(|e| {
-            tauri::Error::AssetNotFound(format!("无法初始化应用状态: {}", e.user_message()))
-        })?;
+        // Returning an error from Tauri's setup hook panics before a Windows
+        // GUI user can see stderr. Fail closed with a native recovery message.
+        let state = match initialize_state(app) {
+            Ok(state) => state,
+            Err(message) => {
+                rfd::MessageDialog::new()
+                    .set_level(rfd::MessageLevel::Error)
+                    .set_title("栖阅未能启动")
+                    .set_description(message)
+                    .show();
+                app.handle().exit(1);
+                return Ok(());
+            }
+        };
         // metadata.changed 广播出口绑定 AppHandle（契约 §36.8）。
         state.metadata_sink.bind(app.handle().clone());
         cloud_background::start_credential_cleanup(state.cloud_storage.clone());
