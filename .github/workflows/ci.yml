@@ -21,6 +21,11 @@ on:
         description: 'Read failure evidence from this repository Actions run; skips native rebuild'
         type: string
         default: ''
+      lifecycle_mode:
+        description: 'Installer lifecycle on an isolated Windows profile'
+        type: choice
+        options: [none, legacy]
+        default: none
       windows_runner:
         description: 'Windows native acceptance OS/architecture'
         type: choice
@@ -41,7 +46,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: public-ci-${{ github.workflow }}-${{ github.ref }}-${{ inputs.windows_runner || 'default' }}-${{ inputs.diagnose_run_id || 'native' }}-${{ inputs.application_commit || 'pr75' }}
+  group: public-ci-${{ inputs.lifecycle_mode || 'none' }}-${{ github.workflow }}-${{ github.ref }}-${{ inputs.windows_runner || 'default' }}-${{ inputs.diagnose_run_id || 'native' }}-${{ inputs.application_commit || 'pr75' }}
   cancel-in-progress: true
 
 jobs:
@@ -93,9 +98,87 @@ jobs:
           subprocess.run(['gh','api','--method','POST',f'repos/{repo}/check-runs','--input',path],check=True)
           PY
 
+  windows-lifecycle:
+    name: Windows package validation (${{ inputs.lifecycle_mode }})
+    if: github.event_name == 'workflow_dispatch' && inputs.windows_acceptance_only && inputs.diagnose_run_id == '' && inputs.lifecycle_mode != 'none'
+    runs-on: ${{ inputs.windows_runner || 'windows-latest' }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+      checks: write
+    env:
+      MODE: ${{ inputs.lifecycle_mode }}
+    steps:
+      - name: Checkout validation scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: harness
+          persist-credentials: false
+      - name: Checkout exact application for its CLI and migration registry
+        if: inputs.lifecycle_mode != 'legacy'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.application_commit }}
+          path: app
+          persist-credentials: false
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+          architecture: ${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
+      - name: Prepare isolated Windows UI automation
+        shell: pwsh
+        run: |
+          if ($env:HAVEN_APPLICATION_COMMIT -cnotmatch '^[a-f0-9]{40}$') { throw 'Full commit required' }
+          "EVIDENCE=$env:RUNNER_TEMP/haven-lifecycle" >> $env:GITHUB_ENV
+          python -m pip install pywinauto==0.6.9 reportlab==4.2.5
+          if ($LASTEXITCODE) { throw 'Automation dependencies failed' }
+      - name: Download official release for the old library
+        if: contains(fromJSON('["legacy","upgrade","failure"]'), inputs.lifecycle_mode)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          gh release download v0.1.0 -R $env:GITHUB_REPOSITORY -p 'Haven_0.1.0_x64-setup.exe' -D $env:RUNNER_TEMP
+          if ($LASTEXITCODE) { throw 'Unable to download official v0.1.0' }
+      - name: Install, exercise the native application and verify persistence
+        shell: pwsh
+        run: |
+          python harness/tools/windows-acceptance/lifecycle.py --mode $env:MODE --source $env:HAVEN_APPLICATION_COMMIT --out $env:EVIDENCE --legacy "$env:RUNNER_TEMP/Haven_0.1.0_x64-setup.exe" --checkout app
+          exit $LASTEXITCODE
+      - name: Attach scoped lifecycle evidence
+        if: always()
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $file = "$env:RUNNER_TEMP/haven-lifecycle/lifecycle.json"
+          $conclusion = 'failure'
+          $summary = 'The lifecycle test did not start. No acceptance result.'
+          if (Test-Path -LiteralPath $file) {
+            $summary = Get-Content -Raw -Encoding utf8 -LiteralPath $file
+            $result = $summary | ConvertFrom-Json
+            if ($result.result -eq 'pass' -and $result.steps.Count -gt 0 -and @($result.steps | Where-Object result -ne 'pass').Count -eq 0) { $conclusion = 'success' }
+          }
+          $sha = if ($env:MODE -eq 'legacy') { $env:GITHUB_SHA } else { $env:HAVEN_APPLICATION_COMMIT }
+          $payload = @{name="Windows installer lifecycle ($env:MODE, $env:RUNNER_ARCH)";head_sha=$sha;status='completed';conclusion=$conclusion;output=@{title="Windows $env:MODE evidence";summary=$summary}}
+          $body = "$env:RUNNER_TEMP/haven-lifecycle-check.json"
+          $payload | ConvertTo-Json -Depth 8 | Set-Content $body -Encoding utf8
+          gh api --silent --method POST "repos/$env:GITHUB_REPOSITORY/check-runs" --input $body
+          if ($LASTEXITCODE -or $conclusion -ne 'success') { throw 'Lifecycle evidence failed' }
+      - name: Upload lifecycle metadata and UI screenshots
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: haven-lifecycle-${{ inputs.lifecycle_mode }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/haven-lifecycle
+          if-no-files-found: warn
+          retention-days: 21
+
   windows-native-acceptance:
     name: PR 75 Windows installer and WebView2 smoke (${{ inputs.windows_runner || 'windows-latest' }})
-    if: github.event_name == 'workflow_dispatch' && inputs.windows_acceptance_only && inputs.diagnose_run_id == ''
+    if: github.event_name == 'workflow_dispatch' && inputs.windows_acceptance_only && inputs.diagnose_run_id == '' && inputs.lifecycle_mode == 'none'
     runs-on: ${{ inputs.windows_runner || 'windows-latest' }}
     timeout-minutes: 60
     permissions:
