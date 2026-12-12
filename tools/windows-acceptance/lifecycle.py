@@ -62,12 +62,13 @@ def state(path):
     require(not rowset(path, "PRAGMA foreign_key_check"), "foreign_key_check failed")
     migrations = rowset(path, "SELECT version FROM schema_migrations ORDER BY rowid")
     return {"migrations": len(migrations), "latest": migrations[-1][0],
+            "settingsSections": [name for (name,) in rowset(path, "SELECT section FROM settings ORDER BY section")],
             "counts": {table: count(path, table) for table in
                        ("works", "editions", "media_items", "resources", "storage_locations",
                         "favorites", "markers", "progress", "history_entries", "settings")}}
 
 
-def identity(path):
+def identity_parts(path):
     # Compare actual values, not counts alone. Neither titles nor paths leave the runner.
     queries = ["SELECT id, canonical_title FROM works", "SELECT id, work_id FROM editions",
                "SELECT id, edition_id FROM media_items", "SELECT id, media_item_id, locator_json FROM resources",
@@ -76,7 +77,12 @@ def identity(path):
                "SELECT id, media_item_id, locator_json, revision FROM progress",
                "SELECT id, media_item_id, last_active_at FROM history_entries",
                "SELECT section, revision, data_json FROM settings"]
-    return hashlib.sha256(json.dumps([rowset(path, q + " ORDER BY 1") for q in queries]).encode()).hexdigest()
+    return {q.split(" FROM ")[-1]: hashlib.sha256(json.dumps(rowset(path, q + " ORDER BY 1")).encode()).hexdigest()
+            for q in queries}
+
+
+def identity(path):
+    return hashlib.sha256(json.dumps(identity_parts(path), sort_keys=True).encode()).hexdigest()
 
 
 def seed_records(path):
@@ -102,6 +108,9 @@ def seed_records(path):
         db.execute("""INSERT INTO history_entries (id,work_id,edition_id,media_item_id,locator_json,
             started_at,last_active_at) VALUES ('0196f0d2-0000-7000-8000-000000000103',?,?,?,?,?,?)""",
                    (*record, locator, timestamp, timestamp))
+        db.execute("""INSERT INTO settings(section,schema_version,revision,data_json,updated_at)
+            VALUES ('privacy',1,'v010-user-choice',?,?)""",
+            (json.dumps({"section": "privacy", "searchHistory": False, "playbackHistory": False}), timestamp))
         db.commit()
     finally:
         db.close()
@@ -213,7 +222,7 @@ class Lifecycle:
         self.activate("设置", "Hyperlink")
         self.activate("存储", prefix=True)
         self.activate("添加本地目录")
-        picker = self.desktop.window(class_name="#32770", visible_only=True)
+        picker = self.desktop.window(process=self.process.pid, class_name="#32770", visible_only=True)
         picker.wait("visible", timeout=20)
         field = picker.child_window(auto_id="1148", control_type="Edit")
         from pywinauto import Desktop
@@ -269,6 +278,7 @@ class Lifecycle:
         self.step("official-v010-close", self.close)
         self.step("closed-synthetic-personal-records", lambda: seed_records(self.db))
         self.data["oldLibrary"] = state(self.db)
+        self.original = identity_parts(self.db)
         self.data["oldRecordDigest"] = identity(self.db)
         self.data["sourceFileDigest"] = digest(self.fixture)
 
@@ -311,7 +321,10 @@ class Lifecycle:
         else:
             require(current["latest"] == "052_cloud_drive_storage" and current["migrations"] == 53,
                     "unexpected v0.1.0 database schema")
-        require(identity(path) == self.data["oldRecordDigest"], "personal records or library identity changed")
+        actual = identity_parts(path)
+        changed = [table for table, previous in self.original.items() if actual[table] != previous]
+        require(not changed and identity(path) == self.data["oldRecordDigest"],
+                f"personal records or library identity changed: {changed}")
         require(digest(self.fixture) == self.data["sourceFileDigest"], "original file changed")
         return current
 
@@ -508,7 +521,7 @@ def main():
             try:
                 session.data["dialogs"] = [[e.element_info.control_type, e.element_info.automation_id,
                     e.is_enabled(), e.window_text()[:75]] for window in session.desktop.windows(
-                    class_name="#32770", visible_only=True) for e in window.descendants()[:90]]
+                    class_name="#32770", process=session.process.pid, visible_only=True) for e in window.descendants()[:90]]
                 session.data["controls"] = [[e.element_info.control_type, e.window_text()[:110]]
                                             for e in session.window.descendants()[:180] if e.window_text()]
                 session.screenshot("failure")

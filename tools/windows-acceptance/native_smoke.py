@@ -182,12 +182,21 @@ def main():
         if not value:
             raise AssertionError(message)
 
+    def owned_dialogs():
+        # No global input on a hosted desktop: a Windows system warning can
+        # coexist with the application's common file dialog.
+        if application_process is None or application_process.poll() is not None:
+            return []
+        return Desktop(backend="uia").windows(process=application_process.pid,
+                                               class_name="#32770", visible_only=True)
+
     def native_folder(cancel=False):
         native = None
         for _ in range(30):
-            windows = Desktop(backend="uia").windows(class_name="#32770", visible_only=True)
+            windows = owned_dialogs()
             if windows:
-                native = windows[-1]
+                assert_true(len(windows) == 1, "Ambiguous Haven folder dialog")
+                native = windows[0]
                 break
             time.sleep(0.5)
         assert_true(native is not None, "Real Windows folder dialog did not open")
@@ -214,8 +223,7 @@ def main():
         try:
             picker=Desktop(backend='uia').window(handle=native.handle)
             field=picker.child_window(auto_id='1148',control_type='Edit')
-            if field.exists(timeout=1):
-                field.wait('visible enabled',timeout=15)
+            if field.exists(timeout=2) and field.is_visible() and field.is_enabled():
                 field.set_edit_text(str(fixture.parent))
                 wait(lambda:field.get_value()==str(fixture.parent),10)
             else:
@@ -230,7 +238,7 @@ def main():
             report['nativeFolderDialogs']=[{'title':w.window_text(),'controls':[
                 {'type':e.element_info.control_type,'name':e.window_text()[:160],
                  'automationId':e.element_info.automation_id,'enabled':e.is_enabled()}
-                for e in w.descendants()[:80]]} for w in Desktop(backend='uia').windows(class_name='#32770',visible_only=True)]
+                for e in w.descendants()[:80]]} for w in owned_dialogs()]
             raise
 
     def canvas_page(page):
@@ -289,7 +297,7 @@ def main():
         click(target)
 
     def restore_first_guide():
-        for native in Desktop(backend='uia').windows(class_name='#32770', visible_only=True):
+        for native in owned_dialogs():
             native.set_focus()
             native.type_keys('{ESC}')
         go_path('/')
@@ -652,7 +660,7 @@ def main():
                 press('打开入门指引')
             guide()
             opening=any(e.window_text()=='正在打开目录…' for e in native.descendants(control_type='Button'))
-            if not opening and not Desktop(backend='uia').windows(class_name='#32770',visible_only=True):
+            if not opening and not owned_dialogs():
                 press('添加本地文件夹')
             native_folder()
             press('查看媒体库')
