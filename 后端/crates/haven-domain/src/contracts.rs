@@ -597,6 +597,13 @@ pub trait DownloadRepository {
     async fn get(&self, id: DownloadTaskId) -> Result<Option<DownloadTask>, AppError>;
     async fn save(&self, task: &DownloadTask) -> Result<(), AppError>;
     async fn list(&self, limit: u32, offset: u32) -> Result<Vec<DownloadTask>, AppError>;
+    /// Continue by the immutable sort key, even when the preceding row was deleted.
+    async fn list_before(
+        &self,
+        limit: u32,
+        created_at: haven_common::UtcMillis,
+        id: DownloadTaskId,
+    ) -> Result<Vec<DownloadTask>, AppError>;
     /// 查找同一来源和目标的可复用任务；失败/取消任务允许重新创建。
     async fn find_active(
         &self,

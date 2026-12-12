@@ -2664,6 +2664,10 @@ pub struct DownloadTaskDto {
     #[ts(type = "1")]
     pub schema_version: u32,
     pub task_id: String,
+    /// Opaque continuation of a full page. Never derive this from the displayed time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub page_cursor: Option<String>,
     pub work_id: Option<String>,
     pub edition_id: Option<String>,
     pub media_item_id: Option<String>,
@@ -2708,6 +2712,9 @@ pub struct DownloadCreateRequest {
 pub struct DownloadListRequest {
     pub limit: Option<u32>,
     pub offset: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub before: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

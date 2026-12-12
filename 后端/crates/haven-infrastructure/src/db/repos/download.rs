@@ -203,6 +203,30 @@ impl DownloadRepository for SqliteDownloadRepository {
             .map_err(map_db_error("查询下载列表失败"))
     }
 
+    async fn list_before(
+        &self,
+        limit: u32,
+        created_at: haven_common::UtcMillis,
+        id: DownloadTaskId,
+    ) -> Result<Vec<DownloadTask>, AppError> {
+        let conn = self.db.lock();
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT {SELECT_COLUMNS} FROM download_tasks
+             WHERE (created_at, id) < (?1, ?2)
+             ORDER BY created_at DESC, id DESC LIMIT ?3"
+            ))
+            .map_err(map_db_error("查询后续下载任务失败"))?;
+        let rows = stmt
+            .query_map(
+                rusqlite::params![created_at.0, id.to_string(), limit],
+                row_to_download_task,
+            )
+            .map_err(map_db_error("查询后续下载任务失败"))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(map_db_error("查询后续下载任务失败"))
+    }
+
     async fn find_active(
         &self,
         source_resource_id: ResourceId,
@@ -525,6 +549,43 @@ impl haven_domain::contracts::DownloadBatchRepository for SqliteDownloadBatchRep
 mod tests {
     use super::*;
     use haven_domain::contracts::DownloadRepository;
+
+    #[tokio::test]
+    async fn cursor_survives_tied_milliseconds_and_deleting_the_anchor_between_reads() {
+        let db = Arc::new(Db::open_in_memory().unwrap());
+        let repo = SqliteDownloadRepository::new(db.clone());
+        let ids = seed_dependencies(&db, haven_common::UtcMillis::now());
+        let insert = |time: i64| {
+            let id = DownloadTaskId::new();
+            db.lock()
+                .execute(
+                    "INSERT INTO download_tasks
+                (id,source_resource_id,target_storage_id,state,created_at,updated_at)
+                VALUES (?1,?2,?3,'failed',?4,?4)",
+                    rusqlite::params![id.to_string(), ids.3.to_string(), ids.4.to_string(), time],
+                )
+                .unwrap();
+            id
+        };
+        for time in [1023, 1023, 1023, 1022, 1021, 1020] {
+            insert(time);
+        }
+        let original = repo.list(10, 0).await.unwrap();
+        let page = repo.list(2, 0).await.unwrap();
+        assert_eq!(page, original[..2]);
+        let anchor = &page[1];
+        // Two deletions and one insertion shift the next offset down by one.
+        // This schedule would silently miss the first unconsumed task with OFFSET 2.
+        assert!(repo.delete_terminal(page[0].id).await.unwrap());
+        assert!(repo.delete_terminal(anchor.id).await.unwrap());
+        let newer = insert(1024);
+        let rest = repo
+            .list_before(10, anchor.created_at, anchor.id)
+            .await
+            .unwrap();
+        assert_eq!(rest, original[2..]);
+        assert_eq!(repo.list(1, 0).await.unwrap()[0].id, newer);
+    }
 
     #[tokio::test]
     async fn state_transition_is_compare_and_set() {

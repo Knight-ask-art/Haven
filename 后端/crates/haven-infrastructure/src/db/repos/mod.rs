@@ -1057,6 +1057,14 @@ impl haven_domain::contracts::DownloadRepository for SqliteRepositories {
     ) -> Result<Vec<haven_domain::entities::DownloadTask>, haven_common::AppError> {
         self.download.list(limit, offset).await
     }
+    async fn list_before(
+        &self,
+        limit: u32,
+        created_at: haven_common::UtcMillis,
+        id: haven_domain::ids::DownloadTaskId,
+    ) -> Result<Vec<haven_domain::entities::DownloadTask>, haven_common::AppError> {
+        self.download.list_before(limit, created_at, id).await
+    }
     async fn find_active(
         &self,
         source_resource_id: haven_domain::ids::ResourceId,

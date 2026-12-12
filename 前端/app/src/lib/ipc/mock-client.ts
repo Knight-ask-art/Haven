@@ -2019,7 +2019,8 @@ export class MockHavenClient implements HavenClient {
   }
 
   async downloadList(request: DownloadListRequest): Promise<DownloadTaskDto[]> {
-    return this.downloadTasks.slice(0, request.limit ?? 100);
+    const offset = request.offset ?? 0;
+    return this.downloadTasks.slice(offset, offset + (request.limit ?? 100));
   }
 
   async downloadPause(request: DownloadTaskActionRequest): Promise<DownloadTaskDto> {
