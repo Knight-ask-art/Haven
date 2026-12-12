@@ -1138,5 +1138,34 @@
     "repairCommit": "b90afad1cca8b05984ad205874a788f0dfb6431e"
   },
   "unpublishedCombination": "2fb0301",
-  "unpublishedCombinationAvailable": false
+  "unpublishedCombinationAvailable": false,
+  "repairValidation": {
+    "sourceCommit": "b90afad1cca8b05984ad205874a788f0dfb6431e",
+    "pullRequest": 76,
+    "platform": "Windows Server 2025 Datacenter 10.0.26100 x64",
+    "webview2": "158.0.4370.61",
+    "configuration": "debug custom-protocol; unsigned NSIS",
+    "installedApplicationSha256": "ce16dda91f3105d264532327ab6ad96c9cde3d806fdf5ba73af5ea57af1dc904",
+    "buildInstallRun": 48860746169,
+    "buildInstallNote": "Build, protocol tests and install passed. Original GUI run failed at the folder picker.",
+    "restoredApplicationRun": 48863985543,
+    "checkRun": 150264159236,
+    "nativeCases": {
+      "WIN-NATIVE-BOOT": "pass",
+      "WIN-FIRST-DIALOG": "pass",
+      "WIN-FIRST-GEOMETRY-KEYBOARD": "pass",
+      "WIN-NATIVE-FOLDER-CANCEL": "pass",
+      "WIN-PDF-SAMPLE-C04-BOUNDS": "pass",
+      "WIN-REAL-PDF-IMPORT": "pass",
+      "WIN-REAL-PDF-RESTART-RESUME": "pass",
+      "WIN-D14-NATIVE-CTRL-K": "pass",
+      "WIN-D01-NATIVE-FILTER-COLLAPSE": "pass",
+      "WIN-D17-NATIVE-DRAFT-GUARD": "pass",
+      "WIN-D23-NATIVE-CONFIRMED-SUMMARIES": "pass"
+    },
+    "savedPdfPageIndex": 1,
+    "ordinaryZeroByteResources": 0,
+    "publicCI": 48862241749,
+    "codeQL": 48862241465
+  }
 }

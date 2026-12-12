@@ -4,7 +4,13 @@
 
 结论：不能将 77 项全部标为验收通过。35 项明确随 PR 提交，41 项仅记录为本地未推送，1 项没有修复交付证据。以下按实际通过、失败或阻塞记录，不把测试脚本故障当产品修复结论。
 
-## 本轮真实 Windows 原生检查
+## PDF 修复后的复验
+
+[PR #76](https://github.com/Knight-ask-art/Haven/pull/76) 的 `b90afad` 在 Windows Server 2025 x64、WebView2 158.0.4370.61 上通过了表中全部 11 项。[构建与安装](https://github.com/Knight-ask-art/Haven/actions/runs/48860746169) 中的协议测试、编译、NSIS 打包和安装成功，首次交互因选择文件夹的自动化失败而中断。修正测试工具后，[复验](https://github.com/Knight-ask-art/Haven/actions/runs/48863985543) 复用了同一安装目录的内容。应用已成功读取本地三页 PDF，SQLite 中页码索引为 1，正常退出再启动后显示第 2 页。空 MP4 和 CBZ 未入库。
+
+[原生检查明细](https://github.com/Knight-ask-art/Haven/runs/150264159236) · [Public CI](https://github.com/Knight-ask-art/Haven/actions/runs/48862241749) · [CodeQL](https://github.com/Knight-ask-art/Haven/actions/runs/48862241465)。Linux 资源协议测试 41 项通过，1 项既有在线测试未运行。候选为未签名的 debug 自定义协议构建。此结果仅适用于所列修复提交和场景。
+
+## 原提交的真实 Windows 原生检查
 
 |检查|Windows Server 2025 x64|Windows 11 ARM64|
 |---|---|---|
