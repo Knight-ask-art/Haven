@@ -215,9 +215,31 @@ class Lifecycle:
         picker = self.desktop.window(class_name="#32770", visible_only=True)
         picker.wait("visible", timeout=20)
         field = picker.child_window(auto_id="1148", control_type="Edit")
-        field.wait("visible enabled", timeout=15)
-        field.set_edit_text(str(self.fixture.parent))
-        wait(lambda: field.get_value() == str(self.fixture.parent), "folder field rejected the complete path")
+        from pywinauto import Desktop
+        native = picker.wrapper_object()
+        user32 = ctypes.windll.user32
+        user32.GetForegroundWindow.restype = ctypes.c_void_p
+        user32.SetForegroundWindow.argtypes = [ctypes.c_void_p]
+        try:
+            Desktop(backend="win32").window(handle=native.handle).set_focus()
+        except Exception:
+            pass
+        if user32.GetForegroundWindow() != native.handle:
+            user32.keybd_event(0x12, 0, 0, 0)
+            user32.keybd_event(0x12, 0, 2, 0)
+            user32.SetForegroundWindow(native.handle)
+        require(user32.GetForegroundWindow() == native.handle, "folder dialog has no foreground access")
+        if field.exists(timeout=2) and field.is_visible() and field.is_enabled():
+            field.set_edit_text(str(self.fixture.parent))
+            wait(lambda: field.get_value() == str(self.fixture.parent), "folder field rejected the complete path")
+        else:
+            native.type_keys("%d", set_foreground=False)
+            edit = wait(lambda: next((e for e in native.descendants(control_type="Edit")
+                                      if e.has_keyboard_focus() and e.is_enabled()), None),
+                        "no folder address field", 10)
+            edit.set_edit_text(str(self.fixture.parent))
+            require(edit.get_value() == str(self.fixture.parent), "folder address rejected the complete path")
+            edit.type_keys("{ENTER}", set_foreground=False)
         picker.child_window(auto_id="1", control_type="Button").wait("enabled visible", timeout=15).invoke()
         wait(lambda: count(self.db, "storage_locations") == 1, "v0.1.0 did not record the location")
         if not count(self.db, "resources"):
@@ -281,6 +303,9 @@ def main():
         session.data["error"] = traceback.format_exc()[-3500:]
         if session.window is not None:
             try:
+                session.data["dialogs"] = [[e.element_info.control_type, e.element_info.automation_id,
+                    e.is_enabled(), e.window_text()[:75]] for window in session.desktop.windows(
+                    class_name="#32770", visible_only=True) for e in window.descendants()[:90]]
                 session.data["controls"] = [[e.element_info.control_type, e.window_text()[:110]]
                                             for e in session.window.descendants()[:180] if e.window_text()]
                 session.screenshot("failure")
