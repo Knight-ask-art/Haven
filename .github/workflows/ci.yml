@@ -21,6 +21,10 @@ on:
         description: 'Read failure evidence from this repository Actions run; skips native rebuild'
         type: string
         default: ''
+      optimized_installer:
+        description: 'Use the release profile and preserve both unsigned installer formats'
+        type: boolean
+        default: false
       lifecycle_mode:
         description: 'Installer lifecycle on an isolated Windows profile'
         type: choice
@@ -46,7 +50,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: public-ci-${{ inputs.lifecycle_mode || 'none' }}-${{ github.workflow }}-${{ github.ref }}-${{ inputs.windows_runner || 'default' }}-${{ inputs.diagnose_run_id || 'native' }}-${{ inputs.application_commit || 'pr75' }}
+  group: public-ci-${{ inputs.optimized_installer || false }}-${{ inputs.lifecycle_mode || 'none' }}-${{ github.workflow }}-${{ github.ref }}-${{ inputs.windows_runner || 'default' }}-${{ inputs.diagnose_run_id || 'native' }}-${{ inputs.application_commit || 'pr75' }}
   cancel-in-progress: true
 
 jobs:
@@ -180,7 +184,9 @@ jobs:
     name: PR 75 Windows installer and WebView2 smoke (${{ inputs.windows_runner || 'windows-latest' }})
     if: github.event_name == 'workflow_dispatch' && inputs.windows_acceptance_only && inputs.diagnose_run_id == '' && inputs.lifecycle_mode == 'none'
     runs-on: ${{ inputs.windows_runner || 'windows-latest' }}
-    timeout-minutes: 60
+    timeout-minutes: 100
+    env:
+      HAVEN_PROFILE: ${{ inputs.optimized_installer && 'release' || 'debug' }}
     permissions:
       contents: read
       actions: read
@@ -224,6 +230,10 @@ jobs:
           }
           "CARGO_TARGET_DIR=$env:RUNNER_TEMP/haven-native-target" >> $env:GITHUB_ENV
           "CARGO_BUILD_JOBS=2" >> $env:GITHUB_ENV
+          if ($env:HAVEN_PROFILE -eq 'release') {
+            "CARGO_BUILD_JOBS=3" >> $env:GITHUB_ENV
+            "CARGO_INCREMENTAL=0" >> $env:GITHUB_ENV
+          }
           python -m pip install selenium==4.27.1 pywinauto==0.6.9 reportlab==4.2.5
           if ($LASTEXITCODE -ne 0) { throw 'Acceptance dependencies failed' }
       - name: Cache exact-source native build artifacts
@@ -232,7 +242,7 @@ jobs:
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
         with:
           path: ${{ runner.temp }}/haven-native-target
-          key: pr75-native-windows-${{ runner.arch == 'ARM64' && 'arm64-' || '' }}rust1941-${{ hashFiles('app/后端/Cargo.lock', 'app/src-tauri/Cargo.lock') }}
+          key: haven-native-${{ env.HAVEN_PROFILE }}-windows-${{ runner.arch == 'ARM64' && 'arm64-' || '' }}rust1941-${{ hashFiles('app/后端/Cargo.lock', 'app/src-tauri/Cargo.lock') }}
       - name: Install locked frontend dependencies
         if: inputs.reuse_candidate_run_id == ''
         working-directory: app/前端/app
@@ -256,15 +266,21 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Frontend build failed' }
           Pop-Location
           Push-Location 'src-tauri'
-          cargo test --locked --features custom-protocol resource_protocol::tests
+          $flags = @()
+          $bundleFlags = @('--debug','--bundles','nsis')
+          if ($env:HAVEN_PROFILE -eq 'release') {
+            $flags = @('--release')
+            $bundleFlags = @('--bundles','nsis,msi')
+          }
+          cargo test --locked @flags --lib --features custom-protocol resource_protocol::tests
           if ($LASTEXITCODE -ne 0) { throw 'Resource protocol contract regressions failed' }
-          cargo build --locked --features custom-protocol
+          cargo build --locked @flags --features custom-protocol
           if ($LASTEXITCODE -ne 0) { throw 'Locked native build failed' }
           Pop-Location
-          $binary = Join-Path $env:CARGO_TARGET_DIR 'debug/haven-tauri.exe'
+          $binary = Join-Path $env:CARGO_TARGET_DIR "$env:HAVEN_PROFILE/haven-tauri.exe"
           $manifest = & $binary --verify-bundle | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0 -or $manifest.dirty -or $manifest.commit -ne $env:HAVEN_APPLICATION_COMMIT) { throw 'Native binary source identity mismatch' }
-          npx --yes --package=@tauri-apps/cli@2.13.0 tauri bundle --debug --bundles nsis --features custom-protocol --no-sign --config $config
+          npx --yes --package=@tauri-apps/cli@2.13.0 tauri bundle @bundleFlags --features custom-protocol --no-sign --config $config
           if ($LASTEXITCODE -ne 0) { throw 'Candidate installer build failed' }
           $generated = @('src-tauri/gen/schemas/desktop-schema.json','src-tauri/gen/schemas/windows-schema.json','src-tauri/gen/schemas/acl-manifests.json','src-tauri/gen/schemas/capabilities.json')
           $changed = @(git diff --name-only)
@@ -275,6 +291,32 @@ jobs:
           git restore --source=HEAD -- $generated
           git diff --exit-code
           if ($LASTEXITCODE -ne 0) { throw 'Candidate build changed tracked source inputs' }
+      - name: Verify and preserve optimized installable packages
+        if: inputs.optimized_installer && inputs.reuse_candidate_run_id == ''
+        shell: pwsh
+        run: |
+          $packages = "$env:RUNNER_TEMP/haven-packages"
+          New-Item -ItemType Directory $packages | Out-Null
+          $metadata = @{source=$env:HAVEN_APPLICATION_COMMIT;profile='release';signed=$false;files=@{}}
+          foreach ($format in @('nsis', 'msi')) {
+            $extension = if ($format -eq 'nsis') { 'exe' } else { 'msi' }
+            $items = @(Get-ChildItem -File "$env:CARGO_TARGET_DIR/release/bundle/$format/*.$extension")
+            if ($items.Count -ne 1) { throw "Expected one $format installer" }
+            $name = "Haven-0.1.1-$env:RUNNER_ARCH-candidate.$extension"
+            Copy-Item -LiteralPath $items[0].FullName -Destination "$packages/$name"
+            $metadata.files[$name] = (Get-FileHash "$packages/$name" -Algorithm SHA256).Hash.ToLowerInvariant()
+          }
+          $metadata | ConvertTo-Json -Depth 4 | Set-Content "$packages/packages.json" -Encoding utf8
+          Copy-Item "$packages/packages.json" "$env:RUNNER_TEMP/haven-native-evidence/packages.json"
+      - name: Upload installable packages before native tests
+        if: inputs.optimized_installer && inputs.reuse_candidate_run_id == ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: haven-release-candidate-${{ runner.arch }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/haven-packages
+          retention-days: 30
+          compression-level: 0
+          if-no-files-found: error
       - name: Install candidate into disposable path with spaces
         if: inputs.reuse_candidate_run_id == ''
         shell: pwsh
@@ -282,7 +324,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $out = Join-Path $env:RUNNER_TEMP 'haven-native-evidence'
           New-Item -ItemType Directory -Force $out | Out-Null
-          $installers = @(Get-ChildItem "$env:CARGO_TARGET_DIR/debug/bundle/nsis/*.exe")
+          $installers = @(Get-ChildItem "$env:CARGO_TARGET_DIR/$env:HAVEN_PROFILE/bundle/nsis/*.exe")
           if ($installers.Count -ne 1) { throw 'Expected exactly one candidate installer' }
           $installer = $installers[0].FullName
           $installRoot = Join-Path $env:RUNNER_TEMP 'Program Files/栖阅验收'
@@ -353,6 +395,9 @@ jobs:
             $lines = @("Exact source: $env:HAVEN_APPLICATION_COMMIT", '', 'Bounded Windows native checks; does not close all 77 audit rows or certify IME/removable disks/every Windows version.', '')
             $lines += "Platform: $($result.platform). Runner: $env:WINDOWS_RUNNER. PE machine: $($result.peMachine)."
             $lines += "Application SHA256: $($result.applicationSha256)"
+            foreach ($file in @('packages.json','installer.json','candidate-origin.json')) {
+              if (Test-Path "$out/$file") { $lines += Get-Content -Raw "$out/$file" }
+            }
             if (Test-Path (Join-Path $out 'windows-environment.json')) { $lines += Get-Content (Join-Path $out 'windows-environment.json') -Raw }
             foreach ($case in $result.cases) {
               $lines += "- $($case.id): $($case.result) $($case.error)"
@@ -381,7 +426,7 @@ jobs:
           }
           while ([Text.Encoding]::UTF8.GetByteCount($summary) -gt 58000) { $summary = $summary.Substring(0, $summary.Length - 1000) }
           $summary >> $env:GITHUB_STEP_SUMMARY
-          $payload = @{name="PR 75 Windows native smoke evidence ($env:WINDOWS_RUNNER)";head_sha=$env:HAVEN_APPLICATION_COMMIT;status='completed';conclusion=$conclusion;output=@{title='Windows installer/WebView2 smoke (bounded scope)';summary=$summary}}
+          $payload = @{name="Windows native smoke ($env:WINDOWS_RUNNER, $env:HAVEN_PROFILE)";head_sha=$env:HAVEN_APPLICATION_COMMIT;status='completed';conclusion=$conclusion;output=@{title='Windows installer/WebView2 smoke (bounded scope)';summary=$summary}}
           $body = Join-Path $env:RUNNER_TEMP 'haven-check-result.json'
           $payload | ConvertTo-Json -Depth 8 | Set-Content $body -Encoding utf8
           gh api --method POST "repos/$env:TARGET_REPOSITORY/check-runs" --input $body
