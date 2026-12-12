@@ -419,7 +419,7 @@ class Lifecycle:
         require(self.process.wait(timeout=40) != 0, "startup failure returned success")
         self.process = None
         require(obstacle.read_bytes() == b"operator-owned", "pre-existing backup location overwritten")
-        obstacle.rename(self.temp / "retained-backup-obstacle")
+        obstacle.rename(obstacle.with_name("retained-backup-obstacle"))
         return self.compare_legacy_records(self.db, False)
 
     def upgrade(self):
@@ -443,13 +443,20 @@ class Lifecycle:
         self.step("normal-restored-close", self.close)
         self.step("uninstall-restored-v010", self.uninstall)
 
-    def msiexec(self, action, *properties):
+    def msiexec(self, action):
         # Keep raw Windows Installer properties on the ephemeral VM. Only
         # action names and return codes are included in the evidence.
         trace = self.temp / "haven-setup-trace.log"
-        args = ["msiexec.exe", action, self.msi, "/quiet", "/norestart", "/L*V", trace, *properties]
+        # msiexec parses PROPERTY="value with spaces" itself. Python's usual
+        # argv quoting moves the first quote before PROPERTY, causing a modal
+        # syntax-help window before MSI logging has started.
+        engine = Path(os.environ["SystemRoot"]) / "System32" / "msiexec.exe"
+        require(action in ("/i", "/x"), "unrecognized MSI operation")
+        args = f'"{engine}" {action} "{self.msi}" /qn /norestart /L*V "{trace}"'
+        if action == "/i":
+            args += f' INSTALLDIR="{self.root}"'
         try:
-            subprocess.run(args, env=self.env, check=True, timeout=180)
+            subprocess.run(args, executable=str(engine), env=self.env, check=True, timeout=180)
         finally:
             if trace.is_file():
                 raw = trace.read_bytes()
@@ -461,7 +468,7 @@ class Lifecycle:
                 self.save()
 
     def msi_install(self):
-        self.msiexec("/i", f"INSTALLDIR={self.root}")
+        self.msiexec("/i")
         wait(self.app.is_file, "MSI custom installation directory did not contain Haven")
         return self.provenance(self.msi, self.args.source)
 
