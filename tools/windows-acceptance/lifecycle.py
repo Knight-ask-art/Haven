@@ -21,7 +21,7 @@ import traceback
 LEGACY_SHA = "f6e8d2546653188deac1d7ba18ede3a9722a7509"
 LEGACY_INSTALLER = "cd32856d2b0aa4a0d60ce64a5b38ec53dae84524cc6427a64463796a2b6dfbde"
 PROFILE = "com.haven.reader"
-SCENARIOS = ("legacy", "upgrade", "msi", "reinstall", "retention", "failure")
+SCENARIOS = ("legacy", "upgrade", "msi", "reinstall", "failure")
 
 
 def require(condition, reason):
@@ -271,6 +271,188 @@ class Lifecycle:
         self.data["oldRecordDigest"] = identity(self.db)
         self.data["sourceFileDigest"] = digest(self.fixture)
 
+    def packages(self):
+        manifest = json.loads((self.args.packages / "packages.json").read_text("utf-8-sig"))
+        require(manifest["source"] == self.args.source, "installer archive does not belong to requested SHA")
+        require(manifest["profile"] == "release" and manifest["signed"] is False, "unexpected package metadata")
+        names = {f"Haven-0.1.1-X64-candidate.{ext}" for ext in ("msi", "exe")}
+        require(set(manifest["files"]) == names, "unexpected installer names")
+        for name, sha in manifest["files"].items():
+            require(digest(self.args.packages / name) == sha, "package sha256 mismatch")
+        self.installer = self.args.packages / "Haven-0.1.1-X64-candidate.exe"
+        self.msi = self.args.packages / "Haven-0.1.1-X64-candidate.msi"
+        return manifest
+
+    def cli(self, action, *args):
+        cli = self.args.checkout / "tools" / "haven.py"
+        result = subprocess.run([sys.executable, cli, "library", action, *args, "--json"],
+                                capture_output=True, timeout=120, env=self.env)
+        data = json.loads(result.stdout.decode("utf-8-sig"))
+        require(result.returncode == 0 and data["status"] == "passed",
+                f"CLI {action} failed: {data.get('error', 'no error detail')}")
+        return data
+
+    def compare_legacy_records(self, path, upgraded):
+        current = state(path)
+        expected_version = "057_local_series_directories" if upgraded else "052_cloud_drive_storage"
+        require(current["latest"] == expected_version, "unexpected database schema")
+        require(identity(path) == self.data["oldRecordDigest"], "personal records or library identity changed")
+        require(digest(self.fixture) == self.data["sourceFileDigest"], "original file changed")
+        return current
+
+    def verify_snapshot(self):
+        snapshots = list((self.db.parent / "backups").glob("*.sqlite3"))
+        require(len(snapshots) == 1, "expected exactly one pre-upgrade snapshot")
+        snapshot = snapshots[0]
+        sha = digest(snapshot)
+        require(snapshot.stem.endswith("-" + sha), "digest in the snapshot name did not verify")
+        facts = self.cli("verify", "--snapshot", snapshot, "--sha256", sha)
+        require(facts["sha256"] == sha and facts["migrationCount"] == 53, "CLI rejected v0.1.0 schema")
+        self.compare_legacy_records(snapshot, False)
+        self.snapshot = snapshot
+        self.snapshot_sha = sha
+        return {"sha256": sha, "count": len(snapshots), "cli": facts["status"],
+                "integrity": facts["integrity"], "foreignKeys": facts["foreignKeys"]}
+
+    def live_snapshot(self):
+        path = self.temp / "快照 #2" / "资料库 在线备份.sqlite3"
+        saved = self.cli("backup", "--database", self.db, "--output", path)
+        require(saved["sha256"] == digest(path), "CLI did not return the actual snapshot digest")
+        return self.compare_legacy_records(path, True)
+
+    def open_resumed_page(self):
+        from PIL import ImageGrab, ImageStat
+        self.activate("媒体库", "Hyperlink")
+        entry = wait(lambda: next((e for e in self.window.descendants(control_type="Button")
+                                   if "Haven Upgrade" in e.window_text()), None),
+                     "upgraded library card missing")
+        entry.set_focus()
+        entry.invoke()
+        primary = wait(lambda: next((e for e in self.window.descendants(control_type="Button")
+                                     if e.window_text() in ("继续", "开始", "打开") and e.is_enabled()), None),
+                       "work detail has no reader action")
+        primary.set_focus()
+        primary.invoke()
+
+        def raster():
+            page = next((e for e in self.window.descendants()
+                         if e.window_text() == "PDF 第 2 页" and e.is_visible()), None)
+            if not page or ctypes.windll.user32.GetForegroundWindow() != self.window.handle:
+                return None
+            bounds = page.rectangle()
+            document = self.control("app", "Document").rectangle()
+            box = (max(0, bounds.left, document.left), max(0, bounds.top, document.top),
+                   min(bounds.right, document.right, ctypes.windll.user32.GetSystemMetrics(0)),
+                   min(bounds.bottom, document.bottom, ctypes.windll.user32.GetSystemMetrics(1)))
+            if box[2] - box[0] < 20 or box[3] - box[1] < 20:
+                return None
+            image = ImageGrab.grab(bbox=box).convert("RGB")
+            return image if max(ImageStat.Stat(image).stddev) > 2 else None
+
+        result = wait(raster, "upgraded PDF did not render the saved page 2", 50)
+        self.screenshot("upgraded-reader-page2")
+        return {"page": 2, "rasterSha256": hashlib.sha256(result.tobytes()).hexdigest()}
+
+    def restore_old(self):
+        # Both profiles were created by this run. Keep the complete upgraded
+        # profile for comparison, then restore into a new, unoccupied path.
+        preserved = self.db.parent.with_name("retained-upgraded-Haven-profile")
+        require(not preserved.exists(), "profile preservation target exists")
+        self.db.parent.rename(preserved)
+        snapshot = preserved / "backups" / self.snapshot.name
+        require(digest(snapshot) == self.snapshot_sha, "snapshot changed between verification and restore")
+        restored = self.cli("restore", "--snapshot", snapshot, "--sha256", self.snapshot_sha,
+                            "--database", self.db)
+        require(digest(self.db) == self.snapshot_sha == restored["sha256"], "restored bytes differ from snapshot")
+        return self.compare_legacy_records(self.db, False)
+
+    def upgrade_failure(self):
+        obstacle = self.db.parent / "backups"
+        with obstacle.open("xb") as handle:
+            handle.write(b"operator-owned")
+        self.process = subprocess.Popen([self.app], env=self.env)
+        dialog = self.desktop.window(process=self.process.pid, title="栖阅未能启动")
+        dialog.wait("visible", timeout=40)
+        text = "".join(e.window_text() for e in dialog.descendants())
+        require("MIGRATION_BACKUP_FAILED" in text and "已停止升级" in text,
+                "expected an actionable backup failure dialog")
+        dialog.capture_as_image().save(self.args.out / "upgrade-stopped.png")
+        dialog.child_window(control_type="Button", auto_id="1").invoke()
+        require(self.process.wait(timeout=40) != 0, "startup failure returned success")
+        self.process = None
+        require(obstacle.read_bytes() == b"operator-owned", "pre-existing backup location overwritten")
+        obstacle.rename(self.temp / "retained-backup-obstacle")
+        return self.compare_legacy_records(self.db, False)
+
+    def upgrade(self):
+        self.legacy()
+        self.step("upgrade-v010-to-v011", lambda: self.install(self.installer, self.args.source))
+        if self.args.mode == "failure":
+            self.step("blocked-backup-stops-upgrade", self.upgrade_failure)
+        self.step("launch-upgraded-app", lambda: self.launch("upgraded-library"))
+        self.step("preserve-all-records", lambda: self.compare_legacy_records(self.db, True))
+        self.step("verify-automatic-v010-snapshot", self.verify_snapshot)
+        self.step("cli-backup-running-v011-profile", self.live_snapshot)
+        self.step("resume-imported-pdf-after-upgrade", self.open_resumed_page)
+        self.step("normal-upgraded-close", self.close)
+        current = identity(self.db)
+        self.step("uninstall-upgrade-retain-profile", self.uninstall)
+        require(identity(self.db) == current, "upgrade uninstall changed user records")
+        self.step("restore-v010-in-new-profile", self.restore_old)
+        self.step("reinstall-official-v010", lambda: self.install(self.args.legacy, LEGACY_SHA))
+        self.step("launch-official-v010-on-restored-library", lambda: self.launch("restored-legacy"))
+        self.step("validate-restored-records", lambda: self.compare_legacy_records(self.db, False))
+        self.step("normal-restored-close", self.close)
+        self.step("uninstall-restored-v010", self.uninstall)
+
+    def msi_install(self):
+        subprocess.run(["msiexec.exe", "/i", self.msi, "/quiet", "/norestart",
+                        f"INSTALLDIR={self.root}"], env=self.env, check=True, timeout=180)
+        wait(self.app.is_file, "MSI custom installation directory did not contain Haven")
+        return self.provenance(self.msi, self.args.source)
+
+    def msi_uninstall(self):
+        subprocess.run(["msiexec.exe", "/x", self.msi, "/quiet", "/norestart"],
+                       env=self.env, check=True, timeout=180)
+        require(not self.app.exists(), "MSI uninstall left the executable")
+        return state(self.db)
+
+    def reinstall(self):
+        is_msi = self.args.mode == "msi"
+        install = self.msi_install if is_msi else lambda: self.install(self.installer, self.args.source)
+        uninstall = self.msi_uninstall if is_msi else self.uninstall
+        self.step("clean-install", install)
+        self.step("first-open", lambda: self.launch("fresh"))
+        self.step("clean-close", self.close)
+        self.fixture.parent.mkdir(parents=True, exist_ok=False)
+        self.fixture.write_bytes(b"unmanaged sentinel")
+        require(state(self.db)["latest"] == "057_local_series_directories", "fresh setup schema mismatch")
+        require(not (self.db.parent / "backups").exists(), "fresh database created an unnecessary snapshot")
+        # A legitimate synthetic setting permits an identity comparison after
+        # repair and reinstall without copying a real user's database.
+        db = sqlite3.connect(self.db)
+        try:
+            db.execute("""INSERT INTO settings(section,schema_version,revision,data_json,updated_at)
+                VALUES ('privacy',1,'test-revision',?,123) ON CONFLICT(section) DO UPDATE SET
+                revision=excluded.revision, data_json=excluded.data_json, updated_at=excluded.updated_at""",
+                (json.dumps({"section": "privacy", "searchHistory": False, "playbackHistory": False}),))
+            db.commit()
+        finally:
+            db.close()
+        expected = identity(self.db)
+        self.step("install-same-version", install)
+        self.step("open-after-overinstall", lambda: self.launch("after-overinstall"))
+        self.step("exit-after-overinstall", self.close)
+        require(identity(self.db) == expected, "overinstall changed the settings")
+        self.step("uninstall", uninstall)
+        require(identity(self.db) == expected, "uninstall changed the settings")
+        require(self.fixture.read_bytes() == b"unmanaged sentinel", "outside source file changed")
+        self.step("reinstall", install)
+        self.step("open-after-reinstall", lambda: self.launch("reinstalled"))
+        self.step("exit-after-reinstall", self.close)
+        require(identity(self.db) == expected, "reinstall changed the settings")
+        self.step("remove-test-install", uninstall)
+
     def run(self):
         for name in ("APPDATA", "LOCALAPPDATA"):
             require(not (Path(os.environ[name]) / PROFILE).exists(), "refusing a pre-existing Haven profile")
@@ -280,7 +462,13 @@ class Lifecycle:
             self.step("official-v010-uninstall", self.uninstall)
             require(identity(self.db) == self.data["oldRecordDigest"], "legacy uninstaller changed the records")
         else:
-            raise ValueError("unsupported scenario")
+            self.step("verify-optimized-packages", self.packages)
+            if self.args.mode in ("upgrade", "failure"):
+                self.upgrade()
+            elif self.args.mode in ("msi", "reinstall"):
+                self.reinstall()
+            else:
+                raise ValueError("unsupported scenario")
         self.data["result"] = "pass"
 
 
@@ -290,7 +478,7 @@ def main():
     parser.add_argument("--source", required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--legacy", type=Path)
-    parser.add_argument("--installer", type=Path)
+    parser.add_argument("--packages", type=Path)
     parser.add_argument("--checkout", type=Path)
     args = parser.parse_args()
     require(sys.platform == "win32" and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted",

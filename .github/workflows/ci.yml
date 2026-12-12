@@ -28,7 +28,7 @@ on:
       lifecycle_mode:
         description: 'Installer lifecycle on an isolated Windows profile'
         type: choice
-        options: [none, legacy]
+        options: [none, legacy, upgrade, failure, msi, reinstall]
         default: none
       windows_runner:
         description: 'Windows native acceptance OS/architecture'
@@ -146,10 +146,20 @@ jobs:
         run: |
           gh release download v0.1.0 -R $env:GITHUB_REPOSITORY -p 'Haven_0.1.0_x64-setup.exe' -D $env:RUNNER_TEMP
           if ($LASTEXITCODE) { throw 'Unable to download official v0.1.0' }
+      - name: Fetch exact optimized artifacts from this repository
+        if: inputs.lifecycle_mode != 'legacy'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PACKAGE_RUN: ${{ inputs.reuse_candidate_run_id }}
+        run: |
+          if ($env:PACKAGE_RUN -notmatch '^[0-9]+$') { throw 'A numeric package run is required' }
+          gh run download $env:PACKAGE_RUN -R $env:GITHUB_REPOSITORY --name "haven-release-candidate-X64-$env:PACKAGE_RUN" --dir "$env:RUNNER_TEMP/haven-packages"
+          if ($LASTEXITCODE) { throw 'Unable to retrieve optimized packages' }
       - name: Install, exercise the native application and verify persistence
         shell: pwsh
         run: |
-          python harness/tools/windows-acceptance/lifecycle.py --mode $env:MODE --source $env:HAVEN_APPLICATION_COMMIT --out $env:EVIDENCE --legacy "$env:RUNNER_TEMP/Haven_0.1.0_x64-setup.exe" --checkout app
+          python harness/tools/windows-acceptance/lifecycle.py --mode $env:MODE --source $env:HAVEN_APPLICATION_COMMIT --out $env:EVIDENCE --legacy "$env:RUNNER_TEMP/Haven_0.1.0_x64-setup.exe" --checkout app --packages "$env:RUNNER_TEMP/haven-packages"
           exit $LASTEXITCODE
       - name: Attach scoped lifecycle evidence
         if: always()
