@@ -1,11 +1,13 @@
 """Exercise the Windows-compatible public CLI and its controlled dispatch."""
 from contextlib import redirect_stdout, redirect_stderr
 import io
+import errno
 import json
 import os
 from pathlib import Path
 import shutil
 import signal
+import sqlite3
 import time
 import textwrap
 import subprocess
@@ -332,6 +334,190 @@ class CliV2Tests(unittest.TestCase):
         self.assertFalse(hint["required"])
         self.assertFalse(hint["ok"])
         self.assertIn("PowerShell",hint["hint"])
+
+
+class LibraryBackupTests(unittest.TestCase):
+    def make_database(self, path, *, corrupt_checksum=False, invalid_fk=False, count=None):
+        migrations = haven.migration_registry(haven.ROOT)
+        migrations = migrations[:count] if count is not None else migrations
+        conn = sqlite3.connect(path)
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("CREATE TABLE schema_migrations(version TEXT PRIMARY KEY, applied_at INTEGER NOT NULL, checksum TEXT)")
+        for i, (version, checksum) in enumerate(migrations, 1):
+            sql = (haven.ROOT / "后端/migrations" / f"{version}.sql").read_text("utf-8")
+            conn.executescript(sql)
+            recorded = "0" * 64 if corrupt_checksum and i == len(migrations) else checksum
+            conn.execute("INSERT INTO schema_migrations VALUES(?,?,?)", (version, i, recorded))
+        conn.execute("CREATE TABLE payload(id INTEGER PRIMARY KEY)")
+        conn.execute("INSERT INTO payload VALUES (1)")
+        if invalid_fk:
+            conn.commit()
+            conn.execute("PRAGMA foreign_keys=OFF")
+            conn.executescript("CREATE TABLE parent_probe(id INTEGER PRIMARY KEY); CREATE TABLE child_probe(parent_id INTEGER REFERENCES parent_probe(id));")
+            conn.execute("INSERT INTO child_probe VALUES (99)")
+        conn.commit()
+        conn.close()
+
+    def call(self, *args):
+        with redirect_stdout(io.StringIO()) as output:
+            code = haven.main(["library", *args], root=haven.ROOT)
+        return code, json.loads(output.getvalue())
+
+    def test_online_backup_verify_and_restore_single_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source, snapshot, restored = [Path(tmp) / name for name in ("live.sqlite3", "snapshot.sqlite3", "restored.sqlite3")]
+            self.make_database(source)
+            conn = sqlite3.connect(source)
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("INSERT INTO payload VALUES (2)")
+            conn.commit()
+            code, backup = self.call("backup", "--database", str(source), "--output", str(snapshot), "--json")
+            conn.close()
+            self.assertEqual((code, backup["status"], backup["migrationVersion"]), (0, "passed", "057_local_series_directories"))
+            self.assertFalse(any(p.exists() for p in haven._sidecars(snapshot)))
+            code, verified = self.call("verify", "--snapshot", str(snapshot), "--sha256", backup["sha256"], "--json")
+            self.assertEqual((code, verified["sha256"]), (0, backup["sha256"]))
+            code, result = self.call("restore", "--snapshot", str(snapshot), "--database", str(restored), "--sha256", backup["sha256"], "--json")
+            self.assertEqual((code, result["status"], result["migrationCount"]), (0, "passed", 58))
+            self.assertEqual(result["sha256"], backup["sha256"])
+            conn = sqlite3.connect(restored)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM payload").fetchone()[0], 2)
+            conn.close()
+            self.assertEqual(self.call("restore", "--snapshot", str(snapshot), "--database", str(restored), "--sha256", backup["sha256"], "--json")[0], 1)
+
+    def test_canonical_legacy_prefix_through_052_with_duplicate_045(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            snapshot = Path(tmp) / "v052.sqlite3"
+            self.make_database(snapshot, count=53)
+            code, result = self.call("verify", "--snapshot", str(snapshot), "--json")
+            self.assertEqual((code, result["migrationVersion"], result["migrationCount"]),
+                             (0, "052_cloud_drive_storage", 53))
+
+    def test_real_migration_schema_is_required_by_matching_version(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing_table = Path(tmp) / "missing-table.sqlite3"
+            self.make_database(missing_table)
+            conn = sqlite3.connect(missing_table)
+            conn.execute("DROP TABLE works")
+            conn.commit()
+            conn.close()
+            code, result = self.call("verify", "--snapshot", str(missing_table), "--json")
+            self.assertEqual(code, 1)
+            self.assertIn("works", result["error"])
+
+            missing_column = Path(tmp) / "missing-column.sqlite3"
+            self.make_database(missing_column, count=53)
+            conn = sqlite3.connect(missing_column)
+            conn.execute("ALTER TABLE settings DROP COLUMN data_json")
+            conn.commit()
+            conn.close()
+            code, result = self.call("verify", "--snapshot", str(missing_column), "--json")
+            self.assertEqual(code, 1)
+            self.assertIn("settings.data_json", result["error"])
+
+    def test_rejects_hash_migration_foreign_key_and_sidecar_failures(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "source.sqlite3"
+            self.make_database(source, corrupt_checksum=True)
+            code, result = self.call("backup", "--database", str(source), "--output", str(Path(tmp) / "bad.sqlite3"), "--json")
+            self.assertEqual(code, 1)
+            self.assertIn("migration", result["error"])
+            source.unlink()
+            self.make_database(source, invalid_fk=True)
+            code, result = self.call("verify", "--snapshot", str(source), "--json")
+            self.assertEqual(code, 1)
+            self.assertIn("foreign_key_check", result["error"])
+            Path(str(source) + "-wal").touch()
+            code, result = self.call("verify", "--snapshot", str(source), "--json")
+            self.assertEqual(code, 1)
+            self.assertIn("sidecar", result["error"])
+
+    def test_existing_destination_and_sha_mismatch_are_never_overwritten(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            snapshot = Path(tmp) / "snapshot.sqlite3"
+            destination = Path(tmp) / "destination.sqlite3"
+            self.make_database(snapshot)
+            destination.write_bytes(b"keep")
+            code, _ = self.call("restore", "--snapshot", str(snapshot), "--database", str(destination), "--sha256", "0" * 64, "--json")
+            self.assertEqual(code, 1)
+            self.assertEqual(destination.read_bytes(), b"keep")
+            code, _ = self.call("restore", "--snapshot", str(snapshot), "--database", str(Path(tmp) / "no.sqlite3"), "--sha256", "0" * 64, "--json")
+            self.assertEqual(code, 1)
+            self.assertFalse((Path(tmp) / "no.sqlite3").exists())
+
+    def test_atomic_publication_preserves_concurrently_created_file_and_sidecar(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "source.sqlite3"
+            destination = Path(tmp) / "claimed.sqlite3"
+            sidecar = Path(str(destination) + "-wal")
+            self.make_database(source)
+            original_link = os.link
+
+            def concurrent_claim(staged, target):
+                destination.write_bytes(b"concurrent owner")
+                sidecar.write_bytes(b"unrelated sidecar")
+                return original_link(staged, target)
+
+            with patch.object(haven.os, "link", side_effect=concurrent_claim):
+                code, _ = self.call("backup", "--database", str(source), "--output", str(destination), "--json")
+            self.assertEqual(code, 1)
+            self.assertEqual(destination.read_bytes(), b"concurrent owner")
+            self.assertEqual(sidecar.read_bytes(), b"unrelated sidecar")
+
+            sidecar_only_target = Path(tmp) / "sidecar-race.sqlite3"
+            sidecar_only = Path(str(sidecar_only_target) + "-shm")
+
+            def concurrent_sidecar(staged, target):
+                sidecar_only.write_bytes(b"unrelated sidecar")
+                return original_link(staged, target)
+
+            with patch.object(haven.os, "link", side_effect=concurrent_sidecar):
+                code, _ = self.call("backup", "--database", str(source), "--output", str(sidecar_only_target), "--json")
+            self.assertEqual(code, 1)
+            self.assertFalse(sidecar_only_target.exists())
+            self.assertEqual(sidecar_only.read_bytes(), b"unrelated sidecar")
+
+    def test_restore_publishes_verified_bytes_if_source_path_is_replaced(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            snapshot = Path(tmp) / "snapshot.sqlite3"
+            destination = Path(tmp) / "restored.sqlite3"
+            self.make_database(snapshot)
+            expected_bytes = snapshot.read_bytes()
+            expected_sha256 = haven._sha256_file(snapshot)
+            original_link = os.link
+
+            def replace_source_then_link(staged, target):
+                snapshot.write_bytes(b"replacement after verification")
+                return original_link(staged, target)
+
+            with patch.object(haven.os, "link", side_effect=replace_source_then_link):
+                code, result = self.call("restore", "--snapshot", str(snapshot), "--database", str(destination), "--sha256", expected_sha256, "--json")
+            self.assertEqual(code, 0)
+            self.assertEqual(destination.read_bytes(), expected_bytes)
+            self.assertEqual(result["sha256"], expected_sha256)
+
+    def test_online_backup_busy_window_is_bounded(self):
+        class BusySource:
+            def backup(self, _target, *, pages, progress, sleep):
+                self.assertions = (pages, sleep)
+                progress(sqlite3.SQLITE_BUSY, 1, 1)
+                progress(sqlite3.SQLITE_BUSY, 1, 1)
+
+        source = BusySource()
+        with patch.object(haven.time, "monotonic", side_effect=(0.0, 0.1, 30.2)):
+            with self.assertRaisesRegex(TimeoutError, "busy for 30 seconds"):
+                haven._online_backup(source, object())
+
+    def test_hardlink_unsupported_filesystem_is_refused_in_chinese(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "source.sqlite3"
+            destination = Path(tmp) / "exfat-backup.sqlite3"
+            self.make_database(source, count=53)
+            with patch.object(haven.os, "link", side_effect=OSError(errno.EOPNOTSUPP, "operation not supported")):
+                code, result = self.call("backup", "--database", str(source), "--output", str(destination), "--json")
+            self.assertEqual(code, 1)
+            self.assertIn("文件系统不支持原子硬链接发布", result["error"])
+            self.assertFalse(destination.exists())
 
 
 if __name__ == "__main__":

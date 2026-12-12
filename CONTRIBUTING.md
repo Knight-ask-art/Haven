@@ -26,6 +26,20 @@ $LASTEXITCODE
 
 如果不允许执行 PowerShell 脚本，无需更改系统策略：用现有 Python 直接运行，例如 `py -3 tools/haven.py test smoke`。macOS/Linux 使用 `python3 tools/haven.py`。想先看会运行什么，用 `test regression --profile low --plan`（不会探测工具或执行）。v1 的 `--version`、`list`、`doctor --suite …`、`test [suite]` 和 `--plan` 保留；**JSON 消费端请迁移到 schemaVersion 2**。
 
+### SQLite 媒体库快照
+
+源码 CLI 也提供显式的本地数据库快照操作，不连接桌面或 MCP 服务：
+
+```powershell
+$database = "$env:APPDATA\com.haven.reader\haven.db"
+$snapshot = Join-Path $PWD 'library.sqlite3'
+py -3 tools/haven.py library backup --database $database --output $snapshot --json
+py -3 tools/haven.py library verify --snapshot $snapshot --sha256 '替换为返回的64位十六进制摘要' --json
+py -3 tools/haven.py library restore --snapshot $snapshot --database 'E:\recovery\haven-restored.sqlite3' --sha256 '替换为返回的64位十六进制摘要' --json
+```
+
+`backup` 使用 SQLite 在线备份 API，可在数据库继续运行时生成独立单文件快照；它验证 SQLite 完整性、外键和有序迁移前缀及每条 SQL 的 SHA-256。快照先在目标目录的私有临时目录中写入并校验，再以不覆盖现有文件的方式原子发布。SQLite 持续繁忙 30 秒或总耗时超过 30 分钟时会中止备份。迁移记录必须匹配 Rust 迁移注册表，包括两个不同的 `045` 项。`verify` 可省略 `--sha256`，此时返回实测摘要；`restore` 必须提供快照摘要，并把校验过的原始字节发布到全新目标，因此返回摘要与快照相同。目标路径旁有 `-wal`、`-shm` 或 `-journal` 残留时会拒绝操作。恢复后 Haven 不会自动切换到新路径；请在 Haven 已完全退出后于隔离配置中明确指定恢复路径，再验证启动和资料内容。恢复 CLI 不会替换生产数据库或改动桌面启动迁移。MCP 仍只提供配置的只读媒体库摘要，没有备份/恢复工具。
+
 | 套件 | 实际范围 |
 | --- | --- |
 | `smoke`（默认） | 版本、公开文档、影视契约、证据检查器夹具，四步，不是实播。 |
