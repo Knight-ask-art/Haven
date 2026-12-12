@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { act, cleanup, render, screen, within } from "@testing-library/react"
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react"
 import { MemoryRouter } from "react-router"
 import { afterEach, beforeEach, expect, it, vi } from "vitest"
 import { NoticeProvider } from "@/app/notice-center/NoticeCenter"
@@ -185,4 +185,25 @@ it("uses only the known task from an initial partial list and still surfaces uns
   expect(screen.getAllByText(/磁盘空间不足，下载失败/)).toHaveLength(2)
   expect(screen.queryByText("当前没有下载任务")).toBeNull()
   expect(row.getByText("下载完成")).toBeTruthy()
+})
+
+it("sorts both filtered and expanded batch children and resets show-all on a filter round trip", async () => {
+  const batch = [
+    { ...task, title: "Zebra", taskId: "z", batchId: "b", state: "failed" as const, progressRatio: 0.5 },
+    { ...task, title: "Alpha", taskId: "a", batchId: "b", state: "failed" as const, progressRatio: 0.1 },
+    { ...task, title: "Middle", taskId: "m", batchId: "b", state: "downloading" as const, progressRatio: 0.9 },
+  ]
+  ipc.downloadList.mockResolvedValue(batch)
+  render(<NoticeProvider><MemoryRouter initialEntries={["/downloads?status=failed"]}><DownloadsPage /></MemoryRouter></NoticeProvider>)
+  const summary = await screen.findByText("匹配 2 项 · 全批 3 项")
+  fireEvent.click(summary)
+  const order = () => [...document.querySelectorAll("article")].map(row => within(row).getByRole("button", { name: /Zebra|Alpha|Middle/ }).textContent)
+  expect(order()).toEqual(["Zebra", "Alpha"])
+  fireEvent.click(screen.getByRole("button", { name: "最近添加" }))
+  expect(order()).toEqual(["Alpha", "Zebra"])
+  fireEvent.click(screen.getByRole("button", { name: "查看全批子任务" }))
+  expect(order()).toEqual(["Alpha", "Middle", "Zebra"])
+  fireEvent.click(screen.getByRole("tab", { name: "全部任务" }))
+  fireEvent.click(screen.getByRole("tab", { name: "需处理" }))
+  expect(order()).toEqual(["Alpha", "Zebra"])
 })

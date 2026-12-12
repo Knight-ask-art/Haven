@@ -335,23 +335,27 @@ export function DownloadsPage() {
     })
   }, [canUseTask, publishDownloadError])
 
+  // Apply one order to singles, matching children, and explicitly expanded batches.
+  const sortedTasks = useMemo(() => {
+    if (sortMode === "name") {
+      return [...tasks].sort((left, right) => left.title.localeCompare(right.title, "zh-CN"))
+    }
+    if (sortMode === "progress") {
+      return [...tasks].sort((left, right) => (right.progressRatio ?? 0) - (left.progressRatio ?? 0))
+    }
+    return [...tasks].sort((left, right) => right.createdAt.localeCompare(left.createdAt))
+  }, [sortMode, tasks])
+
   const filteredTasks = useMemo(() => {
     const normalizedQuery = query.trim().toLocaleLowerCase()
-    const next = tasks.filter((task) => {
+    return sortedTasks.filter((task) => {
       if (category !== "all" && task.category !== category) return false
       if (!matchesStatus(task, status)) return false
       if (!normalizedQuery) return true
       return task.title.toLocaleLowerCase().includes(normalizedQuery)
         || task.mediaType.toLocaleLowerCase().includes(normalizedQuery)
     })
-    if (sortMode === "name") {
-      return [...next].sort((left, right) => left.title.localeCompare(right.title, "zh-CN"))
-    }
-    if (sortMode === "progress") {
-      return [...next].sort((left, right) => (right.progressRatio ?? 0) - (left.progressRatio ?? 0))
-    }
-    return [...next].sort((left, right) => right.createdAt.localeCompare(left.createdAt))
-  }, [category, query, sortMode, status, tasks])
+  }, [category, query, status, sortedTasks])
 
   const { batchGroups, singleTasks } = useMemo(() => {
     // A partial list cannot honestly claim a whole batch is completed.
@@ -359,7 +363,7 @@ export function DownloadsPage() {
     const visibleIds = new Set(filteredTasks.map((task) => task.taskId))
     const groups = new Map<string, DownloadTaskDto[]>()
     const singles = filteredTasks.filter((task) => !task.batchId)
-    for (const task of tasks) {
+    for (const task of sortedTasks) {
       if (task.batchId) {
         const list = groups.get(task.batchId) ?? []
         list.push(task)
@@ -375,7 +379,7 @@ export function DownloadsPage() {
       })),
       singleTasks: singles,
     }
-  }, [filteredTasks, listStatus.kind, tasks])
+  }, [filteredTasks, listStatus.kind, sortedTasks])
 
   if (runtimeState === "unavailable") return <DownloadsUnavailablePage />
 
@@ -428,14 +432,9 @@ export function DownloadsPage() {
       </button>
     </div>
   )
-  const visibleErrorMessage = errorMessage ?? subscriptionErrorMessage
   const retryRead = () => { if (visibleListRequestRef.current === null) void refresh() }
   const retryIncompleteRead = (event: MouseEvent<HTMLButtonElement>) => {
     if (visibleListRequestRef.current === null) void refresh(false, event.currentTarget)
-  }
-  const retryVisibleError = () => {
-    if (subscriptionErrorMessage) setSubscriptionRevision((current) => current + 1)
-    else retryRead()
   }
 
   return (
@@ -501,6 +500,7 @@ export function DownloadsPage() {
               <button
                 key={option.id}
                 type="button"
+                aria-pressed={category === option.id}
                 onClick={() => updateParam(searchParams, setSearchParams, "category", option.id)}
                 className={cn(
                   "border-b-2 pb-[8px] text-sm font-semibold transition-colors",
@@ -532,13 +532,21 @@ export function DownloadsPage() {
       </header>
 
       {listStatus.kind === "complete" && issueCount > 0 && <div className="mx-[24px] mt-[16px] flex flex-wrap items-center justify-between gap-[12px] rounded-[10px] border border-border px-[16px] py-[12px] text-sm md:mx-[48px] lg:mx-[72px]">
-        <span>{issueCount} 个任务需要处理，请查看对应任务的提示。空间或目录有问题时，可前往存储管理。</span>
+        <span>{issueCount} 个任务需要处理。选择「需处理」可查看这些任务，空间或目录有问题时可前往存储管理。</span>
         <button type="button" onClick={() => navigate("/settings/storage")} className="shrink-0 font-semibold underline">管理存储位置</button>
       </div>}
-      {visibleErrorMessage && (
+      {errorMessage && (
         <div className="mx-[24px] mt-[16px] flex items-center justify-between gap-[16px] rounded-lg border border-destructive/30 bg-destructive/5 px-[16px] py-[12px] text-sm text-destructive md:mx-[48px] lg:mx-[72px]">
-          <span>{visibleErrorMessage}</span>
-          <button type="button" onClick={retryVisibleError} className="shrink-0 font-semibold hover:underline">重试</button>
+          <span role="status">{errorMessage}</span>
+          <button type="button" onClick={() => setErrorMessage(null)}
+            className="shrink-0 font-semibold hover:underline">关闭操作提示</button>
+        </div>
+      )}
+      {subscriptionErrorMessage && (
+        <div className="mx-[24px] mt-[16px] flex items-center justify-between gap-[16px] rounded-lg border border-destructive/30 bg-destructive/5 px-[16px] py-[12px] text-sm text-destructive md:mx-[48px] lg:mx-[72px]">
+          <span role="status">{subscriptionErrorMessage}</span>
+          <button type="button" onClick={() => setSubscriptionRevision(current => current + 1)}
+            className="shrink-0 font-semibold hover:underline">重新连接进度</button>
         </div>
       )}
 
@@ -563,7 +571,7 @@ export function DownloadsPage() {
         </div>
       )}
 
-      <main className="min-h-0 flex-1 overflow-y-auto px-[24px] py-[20px] pb-[96px] md:px-[48px] lg:px-[72px]">
+      <div className="min-h-0 flex-1 overflow-y-auto px-[24px] py-[20px] pb-[96px] md:px-[48px] lg:px-[72px]">
         {loading && tasks.length === 0 ? (
           <DownloadListSkeleton />
         ) : (
@@ -580,7 +588,7 @@ export function DownloadsPage() {
               <div className="mb-4 space-y-3">
                 {batchGroups.map((group) => (
                   <DownloadBatchItem
-                    key={group.batchId}
+                    key={JSON.stringify([group.batchId, category, status, query.trim()])}
                     batchId={group.batchId}
                     title={group.title}
                     tasks={group.tasks}
@@ -628,7 +636,7 @@ export function DownloadsPage() {
             </fieldset>
           </>
         )}
-      </main>
+      </div>
     </div>
   )
 }

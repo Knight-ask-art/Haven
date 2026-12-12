@@ -208,7 +208,9 @@ export function DownloadTaskItem({
                 : task.state === "completed" && !task.offlineResourceId ? "离线内容已删除" : STATE_LABELS[task.state]}
             </span>
             <span className="truncate font-mono text-[11px] text-muted-foreground">
-              {formatBytes(task.bytesDownloaded)} / {formatBytes(task.bytesTotal)} · {progress}%
+              {task.state === "cancelled" && "取消时已接收 "}
+              {formatBytes(task.bytesDownloaded)} / {formatBytes(task.bytesTotal)}
+              {task.state !== "cancelled" && ` · ${progress}%`}
             </span>
           </div>
           {missingOffline && <p className="mb-2 text-xs text-muted-foreground">
@@ -223,7 +225,7 @@ export function DownloadTaskItem({
               {task.etaSeconds !== null && <span>预计剩余 {formatDuration(task.etaSeconds)}</span>}
             </div>
           )}
-          <div className="h-[5px] w-full overflow-hidden rounded-full bg-muted">
+          {task.state !== "cancelled" && <div className="h-[5px] w-full overflow-hidden rounded-full bg-muted">
             <div
               className={cn(
                 "h-full rounded-full transition-[width] duration-300",
@@ -231,7 +233,7 @@ export function DownloadTaskItem({
               )}
               style={{ width: `${progress}%` }}
             />
-          </div>
+          </div>}
         </div>
       </div>
     </article>
