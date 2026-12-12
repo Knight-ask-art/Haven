@@ -496,6 +496,23 @@ class LibraryBackupTests(unittest.TestCase):
             self.assertEqual(destination.read_bytes(), expected_bytes)
             self.assertEqual(result["sha256"], expected_sha256)
 
+    def test_snapshot_flush_uses_a_writable_handle_without_truncating_the_file(self):
+        # Windows _commit / FlushFileBuffers cannot sync a read-only handle.
+        # A zero-byte write also detects this on platforms where fsync(readonly) works.
+        with tempfile.TemporaryDirectory() as tmp:
+            staged = Path(tmp) / "快照 #1.db"
+            staged.write_bytes(b"verified payload")
+            real_sync = os.fsync
+
+            def require_write_access(fd):
+                self.assertEqual(os.write(fd, b""), 0)
+                real_sync(fd)
+
+            with patch.object(haven.os, "fsync", side_effect=require_write_access) as sync:
+                haven._sync_file(staged)
+                sync.assert_called_once()
+            self.assertEqual(staged.read_bytes(), b"verified payload")
+
     def test_online_backup_busy_window_is_bounded(self):
         class BusySource:
             def backup(self, _target, *, pages, progress, sleep):

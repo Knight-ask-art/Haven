@@ -239,7 +239,9 @@ def _secure_file(path: Path) -> None:
 
 
 def _sync_file(path: Path) -> None:
-    with path.open("rb") as stream:
+    # This is the private staging file, never the source database. Windows
+    # requires write access for _commit; r+b retains the existing bytes.
+    with path.open("r+b") as stream:
         os.fsync(stream.fileno())
 
 
