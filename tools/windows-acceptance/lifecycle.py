@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import runpy
 import sqlite3
 import subprocess
 import sys
@@ -292,10 +293,24 @@ class Lifecycle:
                 f"CLI {action} failed: {data.get('error', 'no error detail')}")
         return data
 
+    def assert_candidate_schema(self, path):
+        # Check every SQL digest in registry order. There are two migrations
+        # numbered 045, so the numeric suffix is not the number of records.
+        cli = runpy.run_path(str(self.args.checkout / "tools" / "haven.py"))
+        expected = cli["migration_registry"](self.args.checkout)
+        actual = rowset(path, "SELECT version,checksum FROM schema_migrations ORDER BY rowid")
+        require(len(expected) >= 58 and expected[57][0] == "057_local_series_directories",
+                "candidate migration registry is incomplete")
+        require(expected == actual, "fresh / migrated schema history differs from candidate source")
+        return {"count": len(actual), "latest": actual[-1][0]}
+
     def compare_legacy_records(self, path, upgraded):
         current = state(path)
-        expected_version = "057_local_series_directories" if upgraded else "052_cloud_drive_storage"
-        require(current["latest"] == expected_version, "unexpected database schema")
+        if upgraded:
+            self.assert_candidate_schema(path)
+        else:
+            require(current["latest"] == "052_cloud_drive_storage" and current["migrations"] == 53,
+                    "unexpected v0.1.0 database schema")
         require(identity(path) == self.data["oldRecordDigest"], "personal records or library identity changed")
         require(digest(self.fixture) == self.data["sourceFileDigest"], "original file changed")
         return current
@@ -426,7 +441,7 @@ class Lifecycle:
         self.step("clean-close", self.close)
         self.fixture.parent.mkdir(parents=True, exist_ok=False)
         self.fixture.write_bytes(b"unmanaged sentinel")
-        require(state(self.db)["latest"] == "057_local_series_directories", "fresh setup schema mismatch")
+        self.step("validate-schema-history", lambda: self.assert_candidate_schema(self.db))
         require(not (self.db.parent / "backups").exists(), "fresh database created an unnecessary snapshot")
         # A legitimate synthetic setting permits an identity comparison after
         # repair and reinstall without copying a real user's database.
