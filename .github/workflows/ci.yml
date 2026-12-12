@@ -319,6 +319,10 @@ jobs:
         working-directory: 前端/app
         run: npm ci --no-audit --no-fund
 
+      - name: Audit locked frontend dependencies
+        working-directory: 前端/app
+        run: npm audit --audit-level=high
+
       - name: Frontend lint
         working-directory: 前端/app
         run: npm run lint
@@ -365,6 +369,10 @@ jobs:
       - name: Install MCP server dependencies
         working-directory: mcp/haven-mcp
         run: npm ci --no-audit --no-fund
+
+      - name: Audit locked MCP dependencies
+        working-directory: mcp/haven-mcp
+        run: npm audit --audit-level=high
 
       - name: MCP server build
         working-directory: mcp/haven-mcp
