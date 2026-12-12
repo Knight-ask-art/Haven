@@ -112,6 +112,12 @@ def seed_records(path):
         db.execute("""INSERT INTO settings(section,schema_version,revision,data_json,updated_at)
             VALUES ('privacy',1,'v010-user-choice',?,?)""",
             (json.dumps({"section": "privacy", "searchHistory": False, "playbackHistory": False}), timestamp))
+        # A v0.1.0 user had explicitly switched off *every* source. Exercise
+        # the old payload, not the v0.1.1 factory defaults on a missing row.
+        db.execute("""INSERT INTO settings(section,schema_version,revision,data_json,updated_at)
+            VALUES ('sources',1,'v010-empty-selection',?,?)""",
+            (json.dumps({"enabledSources": [], "customSources": [], "endpoints": {
+                "opds_gutenberg": "https://m.gutenberg.org/ebooks.opds/"}}), timestamp))
         db.commit()
     finally:
         db.close()
@@ -406,7 +412,10 @@ class Lifecycle:
         require("MIGRATION_BACKUP_FAILED" in text and "已停止升级" in text,
                 "expected an actionable backup failure dialog")
         dialog.capture_as_image().save(self.args.out / "upgrade-stopped.png")
-        dialog.child_window(control_type="Button", auto_id="1").invoke()
+        buttons = [e for e in dialog.descendants(control_type="Button")
+                   if e.is_visible() and e.is_enabled() and e.element_info.automation_id in ("1", "2")]
+        require(len(buttons) == 1, "expected one acknowledgement button on the backup failure dialog")
+        buttons[0].invoke()
         require(self.process.wait(timeout=40) != 0, "startup failure returned success")
         self.process = None
         require(obstacle.read_bytes() == b"operator-owned", "pre-existing backup location overwritten")
