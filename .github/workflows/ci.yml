@@ -28,7 +28,7 @@ on:
       lifecycle_mode:
         description: 'Installer lifecycle on an isolated Windows profile'
         type: choice
-        options: [none, legacy, upgrade, failure, msi, reinstall, crash, soak, standard]
+        options: [none, legacy, upgrade, failure, msi, reinstall, crash, soak, standard, vm-prerequisites]
         default: none
       windows_runner:
         description: 'Windows native acceptance OS/architecture'
@@ -118,9 +118,43 @@ jobs:
           subprocess.run(['gh','api','--method','POST',f'repos/{repo}/check-runs','--input',path],check=True)
           PY
 
+  windows-vm-prerequisites:
+    name: Check disposable Linux VM host for Windows desktop tests
+    if: github.event_name == 'workflow_dispatch' && inputs.windows_acceptance_only && inputs.lifecycle_mode == 'vm-prerequisites'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      checks: write
+    steps:
+      - name: Measure available virtualisation resources without starting a guest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          python3 - <<'PY'
+          import json, os, shutil, stat, subprocess
+          def device(name):
+              return os.path.exists(name) and stat.S_ISCHR(os.stat(name).st_mode)
+          data = {
+              'KVM': device('/dev/kvm'),
+              'TUN': device('/dev/net/tun'),
+              'Docker': subprocess.run(['docker','info'], capture_output=True).returncode == 0,
+              'vmCPUs': os.cpu_count(),
+              'availableGiB': round(shutil.disk_usage(os.environ['RUNNER_TEMP']).free/2**30, 2),
+              'memoryGiB': round(os.sysconf('SC_PHYS_PAGES')*os.sysconf('SC_PAGE_SIZE')/2**30, 2),
+          }
+          summary = 'Host resources only, no guest or product test.\n\n' + json.dumps(data)
+          print(summary)
+          payload = {'name': 'Virtual machine prerequisites', 'head_sha': os.environ['GITHUB_SHA'],
+                     'status': 'completed', 'conclusion': 'neutral',
+                     'output': {'title': 'Linux host inventory for possible Windows testing', 'summary': summary}}
+          subprocess.run(['gh', 'api', '--method', 'POST', 'repos/'+os.environ['GITHUB_REPOSITORY']+'/check-runs', '--input', '-'],
+                         text=True, input=json.dumps(payload), stdout=subprocess.DEVNULL, check=True)
+          PY
+
   windows-lifecycle:
     name: Windows package validation (${{ inputs.lifecycle_mode }})
-    if: github.event_name == 'workflow_dispatch' && inputs.windows_acceptance_only && inputs.diagnose_run_id == '' && inputs.lifecycle_mode != 'none'
+    if: github.event_name == 'workflow_dispatch' && inputs.windows_acceptance_only && inputs.diagnose_run_id == '' && inputs.lifecycle_mode != 'none' && inputs.lifecycle_mode != 'vm-prerequisites'
     runs-on: ${{ inputs.windows_runner || 'windows-latest' }}
     timeout-minutes: ${{ inputs.lifecycle_mode == 'soak' && 90 || 30 }}
     permissions:
