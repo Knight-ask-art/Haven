@@ -140,7 +140,7 @@ export function HomePage() {
         </div>
       </header>
 
-      <main id="main-content" className="relative z-10 mx-auto flex w-full max-w-[1440px] flex-1 flex-col px-6 pb-10 sm:px-10 lg:px-14">
+      <div id="main-content" className="relative z-10 mx-auto flex w-full max-w-[1440px] flex-1 flex-col px-6 pb-10 sm:px-10 lg:px-14">
         <section className="haven-home__hero flex min-h-0 flex-1 flex-col justify-center">
           <div className="w-full">
             <p className={cn(
@@ -213,7 +213,7 @@ export function HomePage() {
         )} aria-label="栖阅信息">
           <p className={cn("text-xs", isDark ? "text-white/35" : "text-[#86868b]")}>© 2026 栖阅 Haven. 个人内容空间。</p>
         </section>
-      </main>
+      </div>
 
     </div>
   )

@@ -459,6 +459,14 @@ pub trait ProgressRepository {
     async fn mark_completed(&self, progress: &Progress) -> Result<String, AppError>;
     /// 最近活跃的进度列表（首页 Continue 数据源）。
     async fn recent(&self, limit: u32) -> Result<Vec<Progress>, AppError>;
+    /// 按活跃顺序分页读取进度；默认实现用于兼容仅提供 `recent` 的端口。
+    async fn recent_page(&self, limit: u32, offset: u32) -> Result<Vec<Progress>, AppError> {
+        if offset == 0 {
+            return self.recent(limit).await;
+        }
+        let mut items = self.recent(limit.saturating_add(offset)).await?;
+        Ok(items.drain(..).skip(offset as usize).collect())
+    }
 
     /// 批量：一次取回多个 MediaItem 的进度（键为 MediaItemId，仅含存在的记录；
     /// 消除 list 组装 N+1）。默认实现逐条调用；Sqlite 实现用 IN 子句覆盖。

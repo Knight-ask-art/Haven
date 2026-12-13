@@ -413,6 +413,16 @@ function SettingsContent({ protectRouteLeave }: { protectRouteLeave: boolean }) 
   const resourceQuery = searchParams.toString()
   const resourceContext = useMemo(() => parseResourcePreferenceContext(new URLSearchParams(resourceQuery)), [resourceQuery])
 
+  // Each settings section is a separate destination. Do not carry a long
+  // section's scroll offset into the next section; search targeting below may
+  // still scroll to its specific feature in the same navigation.
+  useLayoutEffect(() => {
+    const content = contentRef.current
+    if (!content) return
+    if (typeof content.scrollTo === "function") content.scrollTo({ top: 0, behavior: "auto" })
+    else content.scrollTop = 0
+  }, [activeNavId])
+
   useLayoutEffect(() => {
     if (!searchDestination || activeNavId !== (searchDestination.navId ?? searchDestination.section)) return
     const inAiSettings = searchDestination.section === "ai" && searchDestination.featureId !== "ai.recommendation"
@@ -504,7 +514,7 @@ function SettingsContent({ protectRouteLeave }: { protectRouteLeave: boolean }) 
 
   return (
     <div className="settings-page h-full min-h-0 overflow-hidden bg-[var(--haven-settings-background)] text-[var(--haven-settings-foreground)]">
-      <main className="mx-auto h-full min-h-0 w-full overflow-hidden px-0 pb-0 pt-0">
+      <div className="mx-auto h-full min-h-0 w-full overflow-hidden px-0 pb-0 pt-0">
         <div className="settings-layout h-full min-h-0 overflow-hidden rounded-[24px] border border-[var(--haven-settings-border)] bg-[var(--haven-settings-background)] shadow-none">
           <SettingsNavigation activeId={activeNavId} onSelectSection={selectSection} onSelectFeature={(match) => {
             selectSection(match.navId ?? match.section)
@@ -599,7 +609,7 @@ function SettingsContent({ protectRouteLeave }: { protectRouteLeave: boolean }) 
             </div>
           </section>
         </div>
-      </main>
+      </div>
       {protectRouteLeave && <SettingsLeaveGuard
         dirty={ordinaryForms.some((form) => form.isDirty && !form.isSaving)}
         saving={ordinaryForms.some((form) => form.isSaving)}
@@ -1343,8 +1353,10 @@ function SelectControl({ value, options, onChange, ariaLabel, disabled = false }
         <button
           ref={triggerRef}
           type="button"
+          role="combobox"
           aria-controls={menuId}
           aria-expanded={isOpen}
+          aria-activedescendant={isOpen ? `${menuId}-option-${highlightedIndex}` : undefined}
           aria-haspopup="listbox"
           aria-label={ariaLabel}
           disabled={disabled}
@@ -1382,6 +1394,7 @@ function SelectControl({ value, options, onChange, ariaLabel, disabled = false }
             return (
               <button
                 key={option}
+                id={`${menuId}-option-${index}`}
                 type="button"
                 role="option"
                 aria-selected={isSelected}
@@ -1435,11 +1448,14 @@ function SegmentedControl({ value, options, onChange, ariaLabel, disabled = fals
 /** 表单状态栏：loading / saving / dirty / saved；dirty 时显示"保存修改"（空 patch 永不进入 dirty）。 */
 function SettingsFormStatusBar({ form, onReset }: { form: SettingsFormController; onReset: () => void }) {
   const state = form.state
+  const unavailable = state.status === "loading" || state.status === "load-error"
   let status: ReactNode
   if (state.status === "loading") {
     status = <span className="flex items-center gap-2 text-[13px] text-[var(--haven-settings-muted)]"><RefreshCw className="h-[16px] w-[16px] animate-spin" strokeWidth={2.2} />正在加载…</span>
   } else if (state.status === "saving") {
     status = <span className="flex items-center gap-2 text-[13px] text-[var(--haven-settings-muted-strong)]"><RefreshCw className="h-[16px] w-[16px] animate-spin" strokeWidth={2.2} />正在保存…</span>
+  } else if (state.status === "load-error") {
+    status = <span role="status" className="flex items-center gap-2 text-[13px] text-[var(--haven-settings-danger)]"><TriangleAlert className="h-[16px] w-[16px]" strokeWidth={2.2} />设置读取失败，修改已暂停</span>
   } else if (form.isDirty) {
     status = <span className="flex items-center gap-2 text-[13px] font-medium text-[var(--haven-settings-warning)]"><TriangleAlert className="h-[16px] w-[16px]" strokeWidth={2.2} />有未保存的修改</span>
   } else {
@@ -1460,12 +1476,20 @@ function SettingsFormStatusBar({ form, onReset }: { form: SettingsFormController
             保存修改
           </button>
         )}
-        <button type="button" onClick={onReset} className="text-[13px] font-medium text-[var(--haven-settings-muted)] transition-colors hover:text-[var(--haven-settings-foreground)] hover:underline">
+        <button type="button" onClick={onReset} disabled={unavailable} className="text-[13px] font-medium text-[var(--haven-settings-muted)] transition-colors hover:text-[var(--haven-settings-foreground)] hover:underline disabled:cursor-not-allowed disabled:opacity-50">
           恢复默认
         </button>
       </div>
     </div>
   )
+}
+
+function SettingsReadUnavailableNotice({ features }: { features: string }) {
+  return <p role="status" data-settings-features={features} tabIndex={-1} className="mx-6 rounded-xl bg-[var(--haven-settings-control)] px-4 py-3 text-[13px] text-[var(--haven-settings-muted-strong)]">无法确认已保存的设置值；重新读取成功后才能查看或修改。</p>
+}
+
+function settingsFormUnavailable(form: SettingsFormController): boolean {
+  return form.state.status === "loading" || form.state.status === "load-error"
 }
 
 /** 表单错误横幅：load-error / save-error / validation-error / REVISION_CONFLICT（conflict → 重新加载）。 */
@@ -1552,6 +1576,7 @@ function ThemePalettePreview({
 }
 
 function AppearanceSettings({ form, showNotice, overviewLayout, assets }: { form: SettingsFormController; showNotice: (message: string) => void; overviewLayout: OverviewLayoutController; assets: AppearanceAssetsController }) {
+  if (settingsFormUnavailable(form)) return <><SettingsFormStatusBar form={form} onReset={() => form.resetToDefaults()} /><SettingsFormError form={form} /><SettingsReadUnavailableNotice features="appearance.theme appearance.density appearance.sidebar appearance.reduceMotion" /></>
   const value = appearanceDisplayValue(form)
   const selection = appearanceAssetSelection(form)
   // 预览的减少动效结论与 AppShell 的壁纸投影同源：设置项（appearance.reduceMotion）与
@@ -1633,7 +1658,7 @@ function AppearanceSettings({ form, showNotice, overviewLayout, assets }: { form
 
   return (
     <>
-      <SettingsIntro section="Appearance" title="外观" description="主题、字体与首页壁纸可以自定义；首页和总览的模块也能分别调整。" />
+      <SettingsIntro section="Appearance" title="外观" description="主题、字体与首页壁纸可以自定义。" />
       <SettingsFormStatusBar form={form} onReset={() => form.resetToDefaults()} />
       <SettingsFormError form={form} />
 
@@ -3331,6 +3356,7 @@ export function OverviewLayoutEditor({ controller }: { controller: OverviewLayou
  * 导出以便组件测试直接挂载它并验证控件真的写进表单草稿。
  */
 export function PlaybackSettings({ form }: { form: SettingsFormController }) {
+  if (settingsFormUnavailable(form)) return <><SettingsFormStatusBar form={form} onReset={() => form.resetToDefaults()} /><SettingsFormError form={form} /><SettingsReadUnavailableNotice features="playback.defaultPlaybackRate" /></>
   const value = playbackDisplayValue(form)
   return (
     <>
@@ -3623,6 +3649,7 @@ export function ReadingSettings({
   resourceContext: ResourcePreferenceContext | null
   showNotice: (message: string) => void
 }) {
+  if (settingsFormUnavailable(form)) return <><SettingsFormStatusBar form={form} onReset={() => form.resetToDefaults()} /><SettingsFormError form={form} /><SettingsReadUnavailableNotice features="reading.typography" /></>
   const value = readingDisplayValue(form)
   const pagination = value.pagination ?? "scroll"
   const paginationMode = readingPaginationMode(pagination)
@@ -3754,6 +3781,7 @@ export function ComicSettings({
   resourceContext: ResourcePreferenceContext | null
   showNotice: (message: string) => void
 }) {
+  if (settingsFormUnavailable(form)) return <><SettingsFormStatusBar form={form} onReset={() => form.resetToDefaults()} /><SettingsFormError form={form} /><SettingsReadUnavailableNotice features="comic.reading comic.display comic.preload" /></>
   const value = comicDisplayValue(form)
   const loading = form.isLoading
   const saving = form.isSaving
@@ -4759,7 +4787,6 @@ function AiSettings({ aiSelection, showNotice, registerReloader, onDirtyChange, 
   // 选择由分区之上持有：本组件会随分区切换被卸载重建，选中的 Provider 不能因此丢回列表第一项。
   const ai = aiSelection.controller
   const reloadAi = ai.reload
-  const { confirm } = useNotice()
   const [draft, setDraft] = useState<AiProviderProfileDraftState | null>(null)
   const [apiKeyDraft, setApiKeyDraft] = useState("")
   const [isKeyEditorOpen, setIsKeyEditorOpen] = useState(false)
@@ -4774,6 +4801,10 @@ function AiSettings({ aiSelection, showNotice, registerReloader, onDirtyChange, 
    */
   const [deleteConfirmPending, setDeleteConfirmPending] = useState(false)
   const deleteConfirmPendingRef = useRef(false)
+  const [deleteTarget, setDeleteTarget] = useState<{ profileId: string; revision: string; displayName: string } | null>(null)
+  const [deleteInFlight, setDeleteInFlight] = useState(false)
+  const deleteInFlightRef = useRef(false)
+  const deleteCancelButtonRef = useRef<HTMLButtonElement>(null)
   /** 同一个事实也交给 Hook（确认框由页面持有，Hook 看不到它），否则确认期间的写入会和待确认的删除交错留下孤儿 secret。 */
   const { setDeleteConfirmPending: markDeleteConfirmPending } = ai
   const deletePanelMounted = useRef(true)
@@ -4969,36 +5000,36 @@ function AiSettings({ aiSelection, showNotice, registerReloader, onDirtyChange, 
       : "API Key 写入失败，请重试")
   }
 
-  /**
-   * 删除配置：先确认，再删。
-   *
-   * 删除会把行与系统凭据管理器里的 API Key 一起清掉，而且是**不可撤销**的——此前这一步
-   * 没有任何确认，一次误点就要重新填地址、重新粘密钥。确认文案必须说清"会清除 API Key，
-   * 需要重新配置"；Mock/预览下则必须说清它只动预览内存，不碰本机数据库与系统凭据管理器。
-   */
-  const requestDeleteProfile = async () => {
+  /** 在 AI 设置模态框内显示确认，通知浮层会被原生模态框的 top layer 遮住。 */
+  const requestDeleteProfile = () => {
     if (deleteConfirmPendingRef.current || ai.state.saving) return
     // 目标在确认之前定下：确认文案与实际删除都绑定它，而不是"确认那一刻选中的东西"。
     const target = selected
-      ? { profileId: selected.profileId, revision: selected.revision }
+      ? { profileId: selected.profileId, revision: selected.revision, displayName: selected.displayName }
       : null
     if (!target) return
     deleteConfirmPendingRef.current = true
     markDeleteConfirmPending(true)
     setDeleteConfirmPending(true)
+    setDeleteTarget(target)
+  }
+
+  const clearDeleteConfirmation = () => {
+    if (deleteInFlightRef.current) return
+    deleteConfirmPendingRef.current = false
+    markDeleteConfirmPending(false)
+    setDeleteConfirmPending(false)
+    setDeleteTarget(null)
+  }
+
+  const confirmDeleteProfile = async () => {
+    const target = deleteTarget
+    if (!target || !deleteConfirmPendingRef.current || deleteInFlightRef.current || ai.state.saving) return
+    deleteInFlightRef.current = true
+    setDeleteInFlight(true)
     try {
-      const confirmed = await confirm({
-        title: mockMode ? "移除预览中的 AI 服务配置" : "删除 AI 服务配置",
-        message: mockMode
-          ? "浏览器预览（Mock/预览）只影响当前预览的内存状态：不会删除本机数据库里的配置记录，也不会触碰系统凭据管理器。确定继续吗？"
-          : `删除后会清除「${selected?.displayName ?? ""}」的配置及其 API Key（保存在系统凭据管理器里），需要重新填写地址并重新配置 API Key 才能再次使用。确定删除吗？`,
-        confirmLabel: mockMode ? "移除" : "删除",
-        cancelLabel: "取消",
-        dedupeKey: `settings:ai:${target.profileId}:delete-confirm`,
-      })
-      if (!confirmed) return
       if (!deletePanelMounted.current) return
-      const ok = await ai.deleteProfile(target)
+      const ok = await ai.deleteProfile({ profileId: target.profileId, revision: target.revision })
       if (ok) {
         setDraft(null)
         setApiKeyDraft("")
@@ -5012,15 +5043,15 @@ function AiSettings({ aiSelection, showNotice, registerReloader, onDirtyChange, 
         // 用户需要看过最新内容后重新确认删除。具体原因见下方错误提示。
         : "删除失败，请查看错误提示；若配置已被其它操作修改，请检查最新内容后重新确认。")
     } finally {
-      // 确认与删除都结束后才放行：确认后就解锁会让另一次删除插进来。
-      // 卸载时已经释放的旧确认，不能再解锁重新打开面板后的新确认。
-      if (deleteConfirmPendingRef.current) {
-        deleteConfirmPendingRef.current = false
-        markDeleteConfirmPending(false)
-      }
-      setDeleteConfirmPending(false)
+      deleteInFlightRef.current = false
+      setDeleteInFlight(false)
+      if (deleteConfirmPendingRef.current) clearDeleteConfirmation()
     }
   }
+
+  useEffect(() => {
+    if (deleteTarget) deleteCancelButtonRef.current?.focus({ preventScroll: true })
+  }, [deleteTarget])
 
   return (
     <>
@@ -5273,14 +5304,29 @@ function AiSettings({ aiSelection, showNotice, registerReloader, onDirtyChange, 
       {selected && !isCreating && <div className="ai-settings-actions">
         {selected && !isCreating && <button type="button" onClick={() => { void requestDeleteProfile() }} disabled={ai.state.saving || isDirty || ai.state.loadError !== null || deleteConfirmPending} className="text-[13px] font-medium text-[#d70015] disabled:cursor-not-allowed disabled:opacity-50">删除配置</button>}
       </div>}
+      {deleteTarget && (
+        <div role="alertdialog" aria-labelledby="ai-profile-delete-title" aria-describedby="ai-profile-delete-description" className="mx-5 mb-5 rounded-2xl border border-[#d70015]/25 bg-[#fff1f0] p-4 text-[#5a1015]">
+          <h3 id="ai-profile-delete-title" className="text-sm font-semibold">{mockMode ? "移除预览中的 AI 服务配置" : "删除 AI 服务配置"}</h3>
+          <p id="ai-profile-delete-description" className="mt-2 text-[13px] leading-5">
+            {mockMode
+              ? "浏览器预览（Mock/预览）只影响当前预览的内存状态：不会删除本机数据库里的配置记录，也不会触碰系统凭据管理器。确定继续吗？"
+              : `删除后会清除「${deleteTarget.displayName}」的配置及其 API Key（保存在系统凭据管理器里），需要重新填写地址并重新配置 API Key 才能再次使用。确定删除吗？`}
+          </p>
+          <div className="mt-4 flex justify-end gap-2">
+            <button ref={deleteCancelButtonRef} type="button" onClick={clearDeleteConfirmation} disabled={deleteInFlight} className="rounded-full px-3 py-1.5 text-xs font-semibold disabled:opacity-50">取消</button>
+            <button type="button" onClick={() => void confirmDeleteProfile()} disabled={deleteInFlight} className="rounded-full bg-[#d70015] px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-50">{deleteInFlight ? "删除中…" : mockMode ? "移除" : "删除"}</button>
+          </div>
+        </div>
+      )}
       </SettingsGroup>
       <ExternalAgentAccessSettings showNotice={showNotice} registerReloader={registerReloader} />
     </>
   )
 }
 
-function PrivacySettings({ form, showNotice }: { form: SettingsFormController; showNotice: (message: string) => void }) {
+export function PrivacySettings({ form, showNotice }: { form: SettingsFormController; showNotice: (message: string) => void }) {
   const value = privacyDisplayValue(form)
+  const settingsUnavailable = form.isLoading || form.state.status === "load-error"
   const [action, setAction] = useState<"search-history" | "artwork-cache" | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
 
@@ -5319,8 +5365,15 @@ function PrivacySettings({ form, showNotice }: { form: SettingsFormController; s
       <SettingsFormStatusBar form={form} onReset={() => form.resetToDefaults()} />
       <SettingsFormError form={form} />
       <SettingsGroup title="本地行为" features={["privacy.searchHistory", "privacy.playbackHistory"]}>
-        <SettingRow title="搜索历史" description="关闭后不再记录新的搜索词；已有记录不会自动删除。"><Toggle checked={value.searchHistory} onChange={(checked) => form.change({ section: "privacy", searchHistory: checked })} label="搜索历史" /></SettingRow>
-        <SettingRow title="播放与阅读历史" description="关闭后不再记录新的播放或阅读打开记录；已有历史不会自动删除，清除操作仍单独生效。"><Toggle checked={value.playbackHistory} onChange={(checked) => form.change({ section: "privacy", playbackHistory: checked })} label="播放与阅读历史" /></SettingRow>
+        {settingsUnavailable ? (
+          <div role="status" className="flex flex-wrap items-center justify-between gap-3 px-5 py-4 text-[13px] text-[var(--haven-settings-muted-strong)]">
+            <span>{form.state.status === "loading" ? "正在读取隐私设置；当前状态未知。" : "隐私设置读取失败；当前状态未知。"}</span>
+            {form.state.status === "load-error" && <button type="button" onClick={form.retry} className="font-semibold text-[var(--haven-settings-primary)]">重新读取</button>}
+          </div>
+        ) : <>
+          <SettingRow title="搜索历史" description="关闭后不再记录新的搜索词；已有记录不会自动删除。"><Toggle checked={value.searchHistory} onChange={(checked) => form.change({ section: "privacy", searchHistory: checked })} label="搜索历史" /></SettingRow>
+          <SettingRow title="播放与阅读历史" description="关闭后不再记录新的播放或阅读打开记录；已有历史不会自动删除，清除操作仍单独生效。"><Toggle checked={value.playbackHistory} onChange={(checked) => form.change({ section: "privacy", playbackHistory: checked })} label="播放与阅读历史" /></SettingRow>
+        </>}
       </SettingsGroup>
       <SettingsGroup title="数据操作" description="只清理明确的技术缓存或搜索词，不会删除离线资源、原始媒体、进度、标记或收藏。">
         <SettingRow title="清除搜索历史" danger><button type="button" disabled={action !== null} onClick={() => void runClearSearchHistory()} className="rounded-full px-3 py-[8px] text-xs font-semibold text-[var(--haven-settings-danger)] hover:bg-[var(--haven-settings-danger-06)] disabled:cursor-not-allowed disabled:opacity-50">{action === "search-history" ? "清除中…" : "清除"}</button></SettingRow>

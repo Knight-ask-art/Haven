@@ -15,6 +15,7 @@ import { artworkRequestUri } from "@/lib/artwork-url"
 import { pickCardImage } from "@/lib/artwork-policy"
 import { defaultCoverCategoryForMediaType } from "@/lib/default-cover"
 import { contentCategoryLabel } from "@/features/media/lib/periodical-presentation"
+import { HavenError } from "@/lib/ipc/errors"
 
 import type {
 
@@ -223,24 +224,40 @@ function historyToCard(
   }
 }
 
-/** 拉取「继续」分组：progress_recent 联查 WorkCard 投影（浏览器演示环境返回空，由页面兜底 mock）。
- *  去重：同一 work 仅保留最新一条（progress_recent 已按 updatedAt 倒序），避免多集同一作品刷屏。 */
+/** 拉取「继续」分组：分页扫描最近进度，先按作品去重，再限制展示数量。 */
 export async function getContinueFootprintItems(): Promise<FootprintActionCard[]> {
   if (getHavenClientMode() !== "tauri") return []
-  const [progressItems, cards] = await Promise.all([
-    getHavenClient().progressRecent({ limit: LIST_LIMIT }),
-    loadAllWorkCards(),
-  ])
+  const client = getHavenClient()
+  const cards = await loadAllWorkCards()
   const index = buildMediaItemIndex(cards)
   const seenWork = new Set<string>()
+  const seenMediaItemIds = new Set<string>()
   const result: FootprintActionCard[] = []
-  for (const p of progressItems) {
-    const card = index.get(p.mediaItemId)
-    if (!card) continue
-    if (seenWork.has(card.workId)) continue
-    seenWork.add(card.workId)
-    const mapped = progressToCard(p, card)
-    if (mapped) result.push(mapped)
+  let offset = 0
+  while (result.length < LIST_LIMIT) {
+    const page = await client.progressRecent({ limit: LIST_LIMIT, offset })
+    let hasNewProgress = false
+    for (const progress of page) {
+      if (seenMediaItemIds.has(progress.mediaItemId)) continue
+      seenMediaItemIds.add(progress.mediaItemId)
+      hasNewProgress = true
+      const card = index.get(progress.mediaItemId)
+      if (!card || seenWork.has(card.workId)) continue
+      const mapped = progressToCard(progress, card)
+      if (!mapped) continue
+      seenWork.add(card.workId)
+      result.push(mapped)
+      if (result.length >= LIST_LIMIT) break
+    }
+    if (page.length === 0) break
+    if (!hasNewProgress) {
+      throw new HavenError({
+        code: "PROGRESS_RECENT_PAGINATION_STALLED",
+        userMessage: "继续列表分页没有前进，已停止加载；请重试以免遗漏内容。",
+        retryable: true,
+      })
+    }
+    offset += LIST_LIMIT
   }
   return result
 }

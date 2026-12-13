@@ -540,7 +540,13 @@ export function useSettingsRuntime(): {
     const timeout = setTimeout(() => finish(eligible.find(Boolean) ?? null), 1800)
     void (async () => {
       const client = getHavenClient()
-      const candidates = (mode === "tauri" ? await client.homeContinue() : (await client.homeGet()).continueItems).slice(0, 8)
+      const returnedCandidates = mode === "tauri" ? await client.homeContinue() : (await client.homeGet()).continueItems
+      // Budget only candidates that can actually be resumed. A corrupt or unsupported item must
+      // not consume one of the bounded resource checks and hide a usable item behind it.
+      const candidates = returnedCandidates.filter((item) => item.primaryAction
+        && item.primaryAction.kind !== "open_edition"
+        && item.primaryAction.mediaItemId === item.mediaItemId
+        && resolveContinueRoute(item) !== null).slice(0, 8)
       if (!active || initialNavigationHandledRef.current) return
       if (mode === "mock") {
         finish(resolveContinueRoute(candidates[0]))

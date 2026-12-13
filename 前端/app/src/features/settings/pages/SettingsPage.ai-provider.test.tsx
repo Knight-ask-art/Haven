@@ -110,7 +110,7 @@ describe("设置页 AI Provider 写入路径", () => {
       return { ...catalog, models: catalog.models.map((model) => model.modelId === "text-embedding-3-small" ? { ...model, chat: "unsupported" as const } : model) }
     })
     renderAiSettings()
-    const trigger = await screen.findByRole("button", { name: "默认模型" })
+    const trigger = await screen.findByRole("combobox", { name: "默认模型" })
     await waitFor(() => expect(trigger.textContent).toContain("不支持对话"))
     const row = trigger.closest("[data-settings-row]")!
     expect(row.textContent).toContain("明确不支持对话")
@@ -130,8 +130,8 @@ describe("设置页 AI Provider 写入路径", () => {
     fireEvent.click(await screen.findByRole("button", { name: "配置" }))
     fireEvent.change(screen.getByLabelText("API Key"), { target: { value: API_KEY } })
     fireEvent.click(screen.getByRole("button", { name: "保存" }))
-    await waitFor(() => expect(screen.getByRole("button", { name: "默认模型" }).textContent).toContain("没有可用于对话的模型"))
-    expect((screen.getByRole("button", { name: "默认模型" }) as HTMLButtonElement).disabled).toBe(true)
+    await waitFor(() => expect(screen.getByRole("combobox", { name: "默认模型" }).textContent).toContain("没有可用于对话的模型"))
+    expect((screen.getByRole("combobox", { name: "默认模型" }) as HTMLButtonElement).disabled).toBe(true)
     expect(screen.queryByRole("button", { name: "完成配置" })).toBeNull()
   })
   it("只在已确认没有服务时显示首次配置引导，创建服务后收起", async () => {
@@ -152,7 +152,7 @@ describe("设置页 AI Provider 写入路径", () => {
     expect(screen.queryByText("已配置")).toBeNull()
     expect(document.body.textContent).not.toContain("api.example.com")
 
-    const trigger = (await screen.findByRole("button", { name: "默认模型" })) as HTMLButtonElement
+    const trigger = (await screen.findByRole("combobox", { name: "默认模型" })) as HTMLButtonElement
     expect(trigger.disabled).toBe(true)
     expect(trigger.textContent).toContain("无可用模型")
     for (const fakeModel of ["gpt-4o", "claude-compatible", "vision-compatible"]) {
@@ -179,7 +179,7 @@ describe("设置页 AI Provider 写入路径", () => {
     expect(document.body.textContent).not.toContain(API_KEY)
 
     // 有密钥后才出现来自 Provider 目录的模型；能力值原样呈现，「未声明」不写成「不支持」。
-    const trigger = (await screen.findByRole("button", { name: "默认模型" })) as HTMLButtonElement
+    const trigger = (await screen.findByRole("combobox", { name: "默认模型" })) as HTMLButtonElement
     await waitFor(() => expect(trigger.disabled).toBe(false))
     // 目录非空但还没选过 → 「未选择」；这里显示「无可用模型」就是谎报。
     expect(trigger.textContent).toContain("未选择")
@@ -201,6 +201,9 @@ describe("设置页 AI Provider 写入路径", () => {
     expect(await screen.findByText("已配置")).toBeTruthy()
 
     fireEvent.click(screen.getByRole("button", { name: "删除配置" }))
+    const deletion = await screen.findByRole("alertdialog", { name: "移除预览中的 AI 服务配置" })
+    expect(screen.getByRole("dialog", { name: "AI 设置" }).contains(deletion)).toBe(true)
+    fireEvent.click(within(deletion).getByRole("button", { name: "移除" }))
 
     // 回到「没有 Provider」的空态：没有配置行、没有凭据、没有模型。
     expect(await screen.findByRole("button", { name: "新建配置" })).toBeTruthy()
@@ -208,6 +211,22 @@ describe("设置页 AI Provider 写入路径", () => {
     expect(screen.queryByLabelText("API 地址")).toBeNull()
     expect(document.body.textContent).not.toContain("GPT-4o mini")
     expect(document.body.textContent).not.toContain(API_KEY)
+  })
+
+  it("删除确认留在模态框内，键盘焦点可达且取消不会删除", async () => {
+    renderAiSettingsWithNotices([])
+    await createProfile()
+    fireEvent.click(await screen.findByRole("button", { name: "删除配置" }))
+
+    const confirmation = await screen.findByRole("alertdialog", { name: "移除预览中的 AI 服务配置" })
+    expect(screen.getByRole("dialog", { name: "AI 设置" }).contains(confirmation)).toBe(true)
+    const cancel = within(confirmation).getByRole("button", { name: "取消" })
+    await waitFor(() => expect(document.activeElement).toBe(cancel))
+    fireEvent.click(cancel)
+
+    expect(screen.queryByRole("alertdialog")).toBeNull()
+    expect(screen.getByRole("button", { name: "删除配置" })).toBeTruthy()
+    expect((await getHavenClient().aiProviderProfileList()).profiles).toHaveLength(1)
   })
 
   it("新建配置不能重用现有 ID 覆盖旧 Provider", async () => {
@@ -328,7 +347,7 @@ describe("设置页 AI 分组：已选模型不在当前目录", () => {
     await client.credentialSet({ provider: "ai", profileId: PROFILE_ID, secret: API_KEY })
 
     renderAiSettings()
-    const trigger = (await screen.findByRole("button", { name: "默认模型" })) as HTMLButtonElement
+    const trigger = (await screen.findByRole("combobox", { name: "默认模型" })) as HTMLButtonElement
     await waitFor(() => expect(trigger.disabled).toBe(false))
 
     // 不说「未选择」，也不说「无可用模型」：说清"保存的模型不在目录里"。
@@ -364,7 +383,7 @@ describe("设置页 AI 分组：已选模型不在当前目录", () => {
     fireEvent.click(screen.getByRole("button", { name: "保存" }))
     expect(await screen.findByText("已配置")).toBeTruthy()
 
-    const trigger = (await screen.findByRole("button", { name: "默认模型" })) as HTMLButtonElement
+    const trigger = (await screen.findByRole("combobox", { name: "默认模型" })) as HTMLButtonElement
     await waitFor(() => expect(trigger.disabled).toBe(false))
     expect(trigger.textContent).toContain("未选择")
     expect(trigger.textContent).not.toContain("已选模型")
@@ -386,7 +405,7 @@ describe("设置页 AI 分组：草稿未保存时不得按已保存的地址动
     fireEvent.change(await screen.findByLabelText("API Key"), { target: { value: API_KEY } })
     fireEvent.click(screen.getByRole("button", { name: "保存" }))
     expect(await screen.findByText("已配置")).toBeTruthy()
-    const trigger = (await screen.findByRole("button", { name: "默认模型" })) as HTMLButtonElement
+    const trigger = (await screen.findByRole("combobox", { name: "默认模型" })) as HTMLButtonElement
     await waitFor(() => expect(trigger.disabled).toBe(false))
   }
 
@@ -411,7 +430,7 @@ describe("设置页 AI 分组：草稿未保存时不得按已保存的地址动
     })
 
     expect((screen.getByRole("button", { name: "拉取模型" }) as HTMLButtonElement).disabled).toBe(true)
-    expect((screen.getByRole("button", { name: "默认模型" }) as HTMLButtonElement).disabled).toBe(true)
+    expect((screen.getByRole("combobox", { name: "默认模型" }) as HTMLButtonElement).disabled).toBe(true)
     expect(enabledToggle().disabled).toBe(true)
     // 停用必须说明原因：只把按钮变灰等于给用户一条死路。
     expect(screen.getByTestId("ai-profile-draft-notice").textContent).toContain("请先保存配置")
@@ -422,7 +441,7 @@ describe("设置页 AI 分组：草稿未保存时不得按已保存的地址动
       expect((screen.getByRole("button", { name: "拉取模型" }) as HTMLButtonElement).disabled).toBe(false),
     )
     expect((screen.getByRole("button", { name: "拉取模型" }) as HTMLButtonElement).disabled).toBe(false)
-    expect((screen.getByRole("button", { name: "默认模型" }) as HTMLButtonElement).disabled).toBe(false)
+    expect((screen.getByRole("combobox", { name: "默认模型" }) as HTMLButtonElement).disabled).toBe(false)
     expect(enabledToggle().disabled).toBe(false)
     expect(screen.queryByTestId("ai-profile-draft-notice")).toBeNull()
     expect((screen.getByLabelText("API 地址") as HTMLInputElement).value).toBe(ENDPOINT)
@@ -881,6 +900,8 @@ describe("设置页 AI 分组的 Mock 诚实性", () => {
     await createProfile()
 
     fireEvent.click(await screen.findByRole("button", { name: "删除配置" }))
+    const deletion = await screen.findByRole("alertdialog", { name: "移除预览中的 AI 服务配置" })
+    fireEvent.click(within(deletion).getByRole("button", { name: "移除" }))
 
     await waitFor(() => expect(pushed.some((message) => message.includes("没有删除本机数据库记录"))).toBe(true))
     expect(pushed).not.toContain("已删除配置并清除其 API Key")
@@ -929,7 +950,7 @@ describe("设置页 AI 分组的 Mock 诚实性", () => {
     // fixture 里的模型**显示名**只出现在「默认模型」下拉展开后的选项里（触发器折叠时
     // 显示的是「未选择」，而「识图模型」那一行写的是 modelId「gpt-4o-mini」）。
     // 因此必须像上一条 API Key 用例那样先把它打开，再断言模型确实在。
-    const trigger = (await screen.findByRole("button", { name: "默认模型" })) as HTMLButtonElement
+    const trigger = (await screen.findByRole("combobox", { name: "默认模型" })) as HTMLButtonElement
     await waitFor(() => expect(trigger.disabled).toBe(false))
     expect(document.body.textContent).toContain("不是真实 Provider 的 /models 响应")
     expect(document.body.textContent).not.toContain("模型与能力都来自 Provider 的模型列表。")

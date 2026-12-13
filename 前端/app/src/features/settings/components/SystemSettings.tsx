@@ -20,7 +20,14 @@ const LAUNCH_ICONS = { home: Home, library: Library, continue: BookOpen, last_se
 export function GeneralSettings({ form }: { form: SettingsFormController }) {
   const value = form.displayValue
   if (value.section !== "general") return null
-  const disabled = form.isLoading || form.isSaving || form.state.status === "load-error"
+  if (form.isLoading || form.state.status === "load-error") {
+    return <div className="system-settings">
+      <SystemSettingsIntro section="General" title="通用" description="选择打开栖阅时的起点，让每一次阅读自然接续。" />
+      {form.state.status === "load-error" && <div role="alert" className="system-settings__error"><TriangleAlert size={17} aria-hidden="true" /><span>{form.state.message}</span><button type="button" onClick={form.retry} className="system-settings__button system-settings__button--secondary">重试</button></div>}
+      <p role="status" className="system-settings__save-status">{form.isLoading ? "正在读取设置；当前状态未知。" : "设置读取失败；当前状态未知。"}</p>
+    </div>
+  }
+  const disabled = form.isLoading || form.isSaving
   const status = form.isLoading ? "正在读取设置…" : form.isSaving ? "正在保存…"
     : form.hasError ? "设置尚未保存" : form.isDirty ? "有未保存的修改" : "所有设置已保存"
   return <div className="system-settings">

@@ -59,6 +59,20 @@ function GeneralHarness({ gateway }: { gateway: SettingsGateway }) {
 }
 
 describe("system settings interactions", () => {
+  it("keeps launch defaults hidden and offers a retry after the settings read fails", async () => {
+    const gateway = formGateway()
+    vi.mocked(gateway.settingsGet).mockRejectedValueOnce(new Error("read failed"))
+    render(<GeneralHarness gateway={gateway} />)
+
+    await screen.findByText("设置读取失败；当前状态未知。")
+    expect(screen.queryAllByRole("radio")).toHaveLength(0)
+    expect(screen.queryAllByRole("switch")).toHaveLength(0)
+    expect(screen.queryByText("所有设置已保存")).toBeNull()
+    fireEvent.click(screen.getByRole("button", { name: "重试" }))
+    await screen.findByText("所有设置已保存")
+    expect(screen.getAllByRole("radio")).toHaveLength(3)
+  })
+
   it("合并同义启动选项，旧 last_session 值显示为继续上次内容但不自动写回", async () => {
     const gateway = formGateway()
     const legacy = defaultSettingsValue("general")
@@ -95,9 +109,11 @@ describe("system settings interactions", () => {
     render(<GeneralHarness gateway={gateway} />)
     await screen.findByRole("alert")
     expect(screen.queryByText("所有设置已保存")).toBeNull()
-    expect((screen.getByRole("radio", { name: /媒体库/ }).closest("fieldset") as HTMLFieldSetElement).disabled).toBe(true)
+    expect(screen.queryAllByRole("radio")).toHaveLength(0)
+    expect(screen.queryAllByRole("switch")).toHaveLength(0)
     fireEvent.click(screen.getByRole("button", { name: "重试" }))
     await screen.findByText("所有设置已保存")
+    expect(screen.getAllByRole("radio")).toHaveLength(3)
     expect(gateway.settingsUpdate).not.toHaveBeenCalled()
   })
 
@@ -204,6 +220,22 @@ describe("system settings interactions", () => {
     expect((await screen.findByRole("alert")).textContent).toContain("诊断报告生成失败")
     fireEvent.click(screen.getByRole("button", { name: "重试" }))
     await screen.findByText("诊断摘要")
+  })
+
+  it("drops the previously confirmed report when replacement generation fails", async () => {
+    render(<div className="system-settings"><ErrorReportSettings /></div>)
+    fireEvent.click(screen.getByRole("button", { name: "生成预览" }))
+    await screen.findByText("诊断摘要")
+    fireEvent.click(screen.getByRole("button", { name: "我已检查，允许使用" }))
+    await screen.findByRole("button", { name: "导出诊断报告" })
+
+    mocks.preview.mockRejectedValueOnce(new HavenError({ code: "REPORT", userMessage: "重新生成失败", retryable: true }))
+    fireEvent.click(screen.getByRole("button", { name: "生成预览" }))
+    await screen.findByText("重新生成失败")
+
+    expect(screen.queryByText("诊断摘要")).toBeNull()
+    expect(screen.queryByRole("button", { name: "导出诊断报告" })).toBeNull()
+    expect(screen.getByRole("button", { name: "生成预览" })).toBeTruthy()
   })
 
   it("requires report confirmation, freezes level changes during confirmation, and restores the control afterward", async () => {

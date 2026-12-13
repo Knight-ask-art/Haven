@@ -226,7 +226,7 @@ export function HistoryPage() {
     return (
       <div className="w-full min-h-full bg-background selection:bg-primary/20 transition-colors">
         <HistoryHeader onBack={() => navigate(-1)} />
-        <main className="mx-auto flex w-full max-w-[1440px] flex-col gap-10 px-6 py-[32px] md:px-[48px] lg:px-[64px]">
+        <div className="mx-auto flex w-full max-w-[1440px] flex-col gap-10 px-6 py-[32px] md:px-[48px] lg:px-[64px]">
           {historyLoading && recentHistoryItems.length === 0 ? (
             <HistoryMessage>正在加载浏览记录…</HistoryMessage>
           ) : historyError && recentHistoryItems.length === 0 ? (
@@ -261,7 +261,7 @@ export function HistoryPage() {
             <button type="button" disabled={recentHistoryItems.length < HISTORY_PAGE_SIZE || historyLoading || deletingId !== null} onClick={() => void loadRecentHistory(historyPage + 1)}>下一页</button>
           </nav>}
           {openError && <HistoryMessage>{openError}</HistoryMessage>}
-        </main>
+        </div>
       </div>
     )
   }
@@ -344,7 +344,7 @@ export function HistoryPage() {
       </header>
 
       {/* 历史记录列表 */}
-      <main className="mx-auto flex w-full max-w-[1440px] flex-col gap-10 px-6 py-[32px] md:px-[48px] lg:px-[64px]">
+      <div className="mx-auto flex w-full max-w-[1440px] flex-col gap-10 px-6 py-[32px] md:px-[48px] lg:px-[64px]">
         {historyGroups.map((group) => (
           <HistoryGroup
             key={group.title}
@@ -363,7 +363,7 @@ export function HistoryPage() {
             <p className="mt-[8px] text-xs text-muted-foreground max-w-sm">当你点开作品或阅读内容时，历史足迹会自动保留在这里。</p>
           </div>
         )}
-      </main>
+      </div>
     </div>
   )
 }

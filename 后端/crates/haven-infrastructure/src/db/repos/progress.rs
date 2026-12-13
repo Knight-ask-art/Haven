@@ -280,14 +280,18 @@ impl ProgressRepository for SqliteProgressRepository {
     }
 
     async fn recent(&self, limit: u32) -> Result<Vec<Progress>, AppError> {
+        self.recent_page(limit, 0).await
+    }
+
+    async fn recent_page(&self, limit: u32, offset: u32) -> Result<Vec<Progress>, AppError> {
         let conn = self.db.lock();
         let mut stmt = conn
             .prepare(&format!(
-                "SELECT {SELECT_COLUMNS} FROM progress ORDER BY last_active_at DESC, id DESC LIMIT ?1"
+                "SELECT {SELECT_COLUMNS} FROM progress ORDER BY last_active_at DESC, id DESC LIMIT ?1 OFFSET ?2"
             ))
             .map_err(map_db_error("查询最近进度失败"))?;
         let rows = stmt
-            .query_map(rusqlite::params![limit], row_to_progress)
+            .query_map(rusqlite::params![limit, offset], row_to_progress)
             .map_err(map_db_error("查询最近进度失败"))?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .map_err(map_db_error("查询最近进度失败"))
@@ -820,6 +824,9 @@ mod tests {
         assert_eq!(recent.len(), 2);
         assert_eq!(recent[0].media_item_id, m2, "最近活跃在前");
         assert_eq!(recent[1].media_item_id, m1);
+        let second_page = repo.recent_page(1, 1).await.unwrap();
+        assert_eq!(second_page.len(), 1);
+        assert_eq!(second_page[0].media_item_id, m1, "分页延续相同的权威排序");
     }
 
     #[tokio::test]

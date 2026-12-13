@@ -313,6 +313,18 @@ impl ProgressService {
         Ok(summaries)
     }
 
+    /// 最近活跃进度分页。偏移只作用于候选进度顺序，便于消费端先读取足够多的
+    /// 不同作品，再截取展示页；每页保留原始 media-item 候选，不在分页前按漫画章节折叠，
+    /// 让消费端可以按 work 权威去重；每页仍受现有单页上限保护。
+    pub async fn recent_page(
+        &self,
+        limit: u32,
+        offset: u32,
+    ) -> Result<Vec<ProgressSummaryDto>, AppError> {
+        let items = self.ports.recent_page(limit.min(MAX_LIMIT), offset).await?;
+        items.iter().map(progress_summary).collect()
+    }
+
     /// `progress_reset`（契约 §23.2）：业务操作，不删除任何实体。
     /// completion → NotStarted，percentage 清空；Locator 保留（恢复起点）；
     /// **last_active_at 保留原值**（reset 不是新的观看/阅读活动，不得被 recent/LastActive

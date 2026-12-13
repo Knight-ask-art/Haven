@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import type { LibraryMediaItemData } from "@/features/library/components/MediaItem"
-import type { PageDto, WorkCardDto } from "@/lib/ipc/generated/wire"
+import type { PageDto, ProgressSummaryDto, WorkCardDto } from "@/lib/ipc/generated/wire"
 
 const mocks = vi.hoisted(() => ({
   getHavenClient: vi.fn(),
@@ -93,6 +93,54 @@ describe("footprints gateway runtime boundary", () => {
     expect(libraryList.mock.calls[1][0].cursor).toBe("next")
   })
 
+  it("reads past duplicate progress rows before limiting Continue works", async () => {
+    mocks.getHavenClientMode.mockReturnValue("tauri")
+    const progress = (mediaItemId: string): ProgressSummaryDto => ({
+      mediaItemId,
+      completion: "in_progress",
+      progressRatio: 0.2,
+      revision: "rev",
+      updatedAt: "2026-01-01T00:00:00Z",
+      locator: { version: 1, kind: "book", data: { publicationResource: "chapter-1", formatLocator: null, progression: 0.2, textAnchor: null } },
+    })
+    const duplicateCard = { ...workCard(), workId: "work-many-episodes", title: "Many episodes", progress: progress("episode") }
+    const laterCard = { ...workCard(), workId: "work-after-page", title: "Later work", progress: progress("later-item") }
+    const libraryList = vi.fn().mockResolvedValue(page([duplicateCard, laterCard]))
+    const progressRecent = vi.fn()
+      .mockResolvedValueOnce(Array.from({ length: 200 }, () => progress("episode")))
+      .mockResolvedValueOnce([progress("later-item")])
+      .mockResolvedValueOnce([])
+    mocks.getHavenClient.mockReturnValue({ libraryList, progressRecent })
+
+    const result = await getContinueFootprintItems()
+
+    expect(result.map((item) => item.workId)).toEqual(["work-many-episodes", "work-after-page"])
+    expect(progressRecent).toHaveBeenNthCalledWith(1, { limit: 200, offset: 0 })
+    expect(progressRecent).toHaveBeenNthCalledWith(2, { limit: 200, offset: 200 })
+    expect(progressRecent).toHaveBeenNthCalledWith(3, { limit: 200, offset: 400 })
+  })
+
+  it("stops and reports an incomplete result when pagination repeats the same media items", async () => {
+    mocks.getHavenClientMode.mockReturnValue("tauri")
+    const progress: ProgressSummaryDto = {
+      mediaItemId: "episode",
+      completion: "in_progress",
+      progressRatio: 0.2,
+      revision: "rev",
+      updatedAt: "2026-01-01T00:00:00Z",
+      locator: { version: 1, kind: "book", data: { publicationResource: "chapter-1", formatLocator: null, progression: 0.2, textAnchor: null } },
+    }
+    const card = { ...workCard(), progress }
+    const repeatedPage = Array.from({ length: 200 }, () => progress)
+    const libraryList = vi.fn().mockResolvedValue(page([card]))
+    const progressRecent = vi.fn().mockResolvedValue(repeatedPage)
+    mocks.getHavenClient.mockReturnValue({ libraryList, progressRecent })
+
+    await expect(getContinueFootprintItems()).rejects.toThrow("分页没有前进")
+    expect(progressRecent).toHaveBeenCalledTimes(2)
+    expect(progressRecent).toHaveBeenLastCalledWith({ limit: 200, offset: 200 })
+  })
+
   it("fails closed for an unavailable browser instead of reading Demo storage", async () => {
     mocks.getHavenClientMode.mockReturnValue("unavailable")
     mocks.getStoredFavoriteIds.mockImplementation(() => {
@@ -158,7 +206,7 @@ describe("footprints gateway runtime boundary", () => {
     }
     const client = {
       libraryList: vi.fn().mockResolvedValue(page([card])),
-      progressRecent: vi.fn().mockResolvedValue([card.progress]),
+      progressRecent: vi.fn().mockResolvedValueOnce([card.progress]).mockResolvedValueOnce([]),
     }
     mocks.getHavenClient.mockReturnValue(client)
 

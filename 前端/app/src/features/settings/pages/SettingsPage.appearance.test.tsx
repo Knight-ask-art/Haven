@@ -687,6 +687,22 @@ describe("appearance theme presets and live preview", () => {
     expect(container.querySelector("section.settings-scrollbar-hidden")?.className).toContain("pb-[112px]")
   })
 
+  it("announces the keyboard-highlighted option as active without changing selection", () => {
+    formsState.appearance = appearanceDraftValue(false)
+    renderAppearance()
+    const trigger = screen.getByRole("combobox", { name: "内容边距" })
+
+    fireEvent.keyDown(trigger, { key: "ArrowDown" })
+    const listbox = screen.getByRole("listbox", { name: "内容边距" })
+    const activeId = trigger.getAttribute("aria-activedescendant")
+    const activeOption = document.getElementById(activeId!)
+    expect(activeOption?.closest("[role=listbox]")).toBe(listbox)
+    expect(activeOption?.getAttribute("aria-selected")).toBe("true")
+    fireEvent.keyDown(trigger, { key: "ArrowDown" })
+    expect(trigger.getAttribute("aria-activedescendant")).not.toBe(activeId)
+    expect(activeOption?.getAttribute("aria-selected")).toBe("true")
+  })
+
   it("applies a preset to the appearance draft and uses that same draft for the live preview", () => {
     formsState.appearance = appearanceDraftValue(false)
     const rendered = renderAppearance()

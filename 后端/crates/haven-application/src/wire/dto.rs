@@ -1178,6 +1178,10 @@ pub struct SearchHistoryRemoveRequest {
 #[ts(export, rename_all = "camelCase")]
 pub struct ProgressRecentRequest {
     pub limit: Option<u32>,
+    /// 候选读取偏移量；省略时保持原来的第一页语义。
+    #[serde(default)]
+    #[ts(optional)]
+    pub offset: Option<u32>,
 }
 
 /// `progress_reset` 请求（契约 §23.2）：业务操作，只清进度状态不删除实体。
@@ -1454,6 +1458,20 @@ pub struct LibraryScanEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn progress_recent_offset_is_backward_compatible() {
+        let legacy: ProgressRecentRequest =
+            serde_json::from_str(r#"{"limit":200}"#).expect("旧请求仍应可读取");
+        assert_eq!(legacy.limit, Some(200));
+        assert_eq!(legacy.offset, None);
+
+        let paged: ProgressRecentRequest = serde_json::from_str(
+            r#"{"limit":200,"offset":400}"#,
+        )
+        .expect("分页请求应可读取");
+        assert_eq!(paged.offset, Some(400));
+    }
 
     #[test]
     fn wire_fields_serialize_camel_case() {
