@@ -22,6 +22,20 @@ def verify(path, expected):
             raise ValueError(f"Incorrect SHA-256 for {path.name}")
 
 
+def bundle(payload: Path, oem: Path):
+    # Windows Setup can transliterate non-ASCII directories or truncate deep
+    # trees in OEM media. Restore the original paths on the guest filesystem.
+    archive = oem / "inputs.zip"
+    with zipfile.ZipFile(archive, "x", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as z:
+        for path in sorted(payload.rglob("*")):
+            if path.is_symlink():
+                raise ValueError("Links must not be staged as test inputs")
+            if path.is_file():
+                z.write(path, path.relative_to(payload).as_posix())
+    with archive.open("rb") as handle:
+        (oem / "inputs.sha").write_text(hashlib.file_digest(handle, "sha256").hexdigest(), "ascii")
+
+
 def stage(root: Path, app: Path, sha: str, desktop: str, mode: str):
     if not re.fullmatch("[a-f0-9]{40}", sha) or desktop not in ("10", "11"):
         raise ValueError("Full source SHA and supported desktop version required")
@@ -48,23 +62,24 @@ def stage(root: Path, app: Path, sha: str, desktop: str, mode: str):
     for name in ("install.bat", "guest.ps1"):
         raw = (HERE / name).read_bytes().replace(b"\r\n", b"\n")
         (oem / name).write_bytes(raw.replace(b"\n", b"\r\n"))
-    (oem / "tools/windows-acceptance").mkdir(parents=True)
+    payload = root / "payload"
+    (payload / "tools/windows-acceptance").mkdir(parents=True)
     for script in ("lifecycle.py", "native_smoke.py"):
-        shutil.copyfile(HERE.parent / script, oem / "tools/windows-acceptance" / script)
+        shutil.copyfile(HERE.parent / script, payload / "tools/windows-acceptance" / script)
     paths = [Path("tools/haven.py"), Path("后端/crates/haven-infrastructure/src/db/migrations.rs")]
     paths.extend(x.relative_to(app) for x in (app / "后端/migrations").glob("*.sql"))
     for relative in paths:
         origin = app / relative
         if not origin.resolve().is_relative_to(app.resolve()) or not origin.is_file():
             raise ValueError("Missing or external application input")
-        (oem / relative).parent.mkdir(exist_ok=True, parents=True)
-        shutil.copyfile(origin, oem / relative)
+        (payload / relative).parent.mkdir(exist_ok=True, parents=True)
+        shutil.copyfile(origin, payload / relative)
     # Signed upstream Python NuGet distribution, including SQLite, staged locally.
     package = root / "python.nupkg"
     verify(package, PYTHON_SHA)
     with zipfile.ZipFile(package) as archive:
         archive.extractall(root / "runtime", [x for x in archive.namelist() if x.startswith("tools/")])
-    python = oem / "python"
+    python = payload / "python"
     shutil.move(root / "runtime/tools", python)
     site = python / "Lib/site-packages"
     subprocess.run([sys.executable, "-m", "pip", "install", "--disable-pip-version-check",
@@ -75,6 +90,8 @@ def stage(root: Path, app: Path, sha: str, desktop: str, mode: str):
                  "Lib/site-packages/pywinauto/__init__.py", "Lib/site-packages/PIL/ImageGrab.py"):
         if not (python / path).is_file():
             raise ValueError(f"Missing test runtime component {path}")
+
+    bundle(payload, oem)
 
 
 if __name__ == "__main__":

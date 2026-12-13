@@ -4,7 +4,8 @@ from pathlib import Path
 import tempfile
 
 from collect import SCREENS, STEPS, UI_SCREENS, UI_STEPS, UI_CASES, transfer, validate
-from prepare import verify
+from prepare import bundle, verify
+from zipfile import ZipFile
 
 
 class DesktopEvidence(unittest.TestCase):
@@ -20,6 +21,25 @@ class DesktopEvidence(unittest.TestCase):
                        "lifecycle": {"mode": "upgrade", "source": self.sha, "result": "pass",
                                      "pythonArch": "AMD64", "platform": "Windows-10-10.0.19045-SP0",
                                      "steps": [{"name": name, "result": "pass"} for name in STEPS]}}
+
+    def test_guest_payload_preserves_nested_unicode_paths_and_detects_corruption(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            oem, payload = root / "oem", root / "payload"
+            oem.mkdir()
+            relative = Path("后端/crates/haven-infrastructure/src/db/migrations.rs")
+            (payload / relative).parent.mkdir(parents=True)
+            (payload / relative).write_bytes(b"registry")
+            bundle(payload, oem)
+            archive = oem / "inputs.zip"
+            digest = (oem / "inputs.sha").read_text("ascii")
+            verify(archive, digest)
+            with ZipFile(archive) as z:
+                self.assertEqual(z.namelist(), [relative.as_posix()])
+                self.assertEqual(z.read(relative.as_posix()), b"registry")
+            archive.write_bytes(b"bad")
+            with self.assertRaises(ValueError):
+                verify(archive, digest)
 
     def test_checks_actual_desktop_and_complete_run(self):
         self.assertTrue(validate(self.report, self.sha, "10"))

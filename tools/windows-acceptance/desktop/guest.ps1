@@ -104,6 +104,16 @@ function Read-GuestRequest {
 
 }
 
+function Expand-GuestInputs {
+  $archive = Join-Path $OemRoot 'inputs.zip'
+  $expected = [IO.File]::ReadAllText((Join-Path $OemRoot 'inputs.sha'), [Text.Encoding]::ASCII)
+  if ($expected -cnotmatch '^[a-f0-9]{64}$' -or (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ine $expected) {
+    throw 'OEM input archive failed integrity verification'
+  }
+  Add-Type -AssemblyName System.IO.Compression.FileSystem
+  [IO.Compression.ZipFile]::ExtractToDirectory($archive, $OemRoot)
+}
+
 function Assert-Inputs {
   $required = @(
     (Join-Path $OemRoot 'python\python.exe'),
@@ -278,6 +288,7 @@ try {
     }
   } while (-not $DesktopFacts)
   Assert-ExpectedWindows
+  Expand-GuestInputs
   Assert-Inputs
   Invoke-Lifecycle
   $WebViewAfter = @(Get-WebView2Versions)
