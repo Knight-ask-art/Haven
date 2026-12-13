@@ -316,6 +316,20 @@ impl LocalLibraryScanner {
                 _ => false,
             })
             .collect();
+        // Page numbering and the absence of subfolders are discovery rules
+        // only. A registered sequence stays readable while any page remains.
+        let known_sequences: std::collections::HashSet<String> = root_candidates
+            .iter()
+            .filter_map(|resource| match &resource.locator {
+                ResourceLocator::LocalPath { path }
+                    if resource.resource_type
+                        == haven_domain::enums::ResourceType::ImageSequence =>
+                {
+                    Some(observation_key(Path::new(path)))
+                }
+                _ => None,
+            })
+            .collect();
         // D1：是否完整观察（无取消、无令观察不确定的枚举或读取失败）。
         let mut scan_complete = true;
         // D1：所有实际访问到的条目身份（含剪枝目录、临时文件、未知扩展名、符号链接、
@@ -404,7 +418,9 @@ impl LocalLibraryScanner {
                 if series || (entry.depth() > 0 && is_temporary(path)) {
                     continue;
                 }
-                match detect_image_sequence_directory(path, entry.depth() == 0) {
+                let key = observation_key(path);
+                let known_sequence = known_sequences.contains(&key);
+                match detect_image_sequence_directory(path, entry.depth() == 0 && !known_sequence) {
                     Ok(Some(detected)) => {
                         report.files_seen += 1;
                         // D1：图片页文件本身绝不作为独立资源或缺失候选。
@@ -412,13 +428,8 @@ impl LocalLibraryScanner {
                         detected
                     }
                     Ok(None) => {
-                        if root_candidates.iter().any(|resource| {
-                            resource.resource_type
-                                == haven_domain::enums::ResourceType::ImageSequence
-                                && matches!(&resource.locator, ResourceLocator::LocalPath { path: old }
-                                    if same_path_identity(old, path))
-                        }) {
-                            empty_image_sequences.insert(observation_key(path));
+                        if known_sequence {
+                            empty_image_sequences.insert(key);
                         }
                         continue;
                     }
@@ -1367,10 +1378,7 @@ impl LocalLibraryScanner {
             match probe_local_scan_path(root, Path::new(path)) {
                 ScanPathProbe::Missing => absent.push(candidate.clone()),
                 ScanPathProbe::Present(meta) if confirmed_empty_image_sequence && meta.is_dir() => {
-                    match detect_image_sequence_directory(
-                        Path::new(path),
-                        same_path_identity(root, Path::new(path)),
-                    ) {
+                    match detect_image_sequence_directory(Path::new(path), false) {
                         Ok(None) => absent.push(candidate.clone()),
                         // The directory changed since enumeration or became unreadable.
                         // Keep availability unchanged for this full scan.
@@ -1433,10 +1441,7 @@ impl LocalLibraryScanner {
                                 .contains(&observation_key(Path::new(fresh_path)))
                             && meta.is_dir() =>
                     {
-                        match detect_image_sequence_directory(
-                            Path::new(fresh_path),
-                            same_path_identity(root, Path::new(fresh_path)),
-                        ) {
+                        match detect_image_sequence_directory(Path::new(fresh_path), false) {
                             Ok(None) => updates.push(fresh),
                             Ok(Some(_)) | Err(_) => return Ok(()),
                         }
@@ -2640,6 +2645,10 @@ mod tests {
         std::fs::create_dir(&chapter).unwrap();
         write(&chapter, "page10.jpg", b"page ten");
         write(&chapter, "page2.png", b"page two");
+        // Scanner treats these as temporary sidecars; reader inspection must
+        // apply the same filename rule when opening the resulting resource.
+        write(&chapter, "._page1.png", b"AppleDouble metadata");
+        write(&chapter, "page3.png.part", b"partial image");
         write(&chapter, "notes.dat", b"metadata");
 
         let db = Arc::new(Db::open_in_memory().unwrap());
@@ -4185,6 +4194,77 @@ mod tests {
                 .unwrap(),
             "image_sequence"
         );
+    }
+
+    #[tokio::test]
+    async fn registered_root_comic_keeps_its_identity_until_all_readable_pages_disappear() {
+        let dir = TempDir::new().unwrap();
+        let (storage_id, root) = sample_storage(&dir);
+        let first = write(&root, "001.jpg", b"first page");
+        let second = write(&root, "002.png", b"second page");
+        let db = Arc::new(Db::open_in_memory().unwrap());
+        let scanner = LocalLibraryScanner::new(db.clone());
+        let identity =
+            || {
+                db.lock().query_row(
+                "SELECT id, availability FROM resources WHERE resource_type='image_sequence'",
+                [],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            ).unwrap()
+            };
+        scanner
+            .scan_storage_location(storage_id, &root)
+            .await
+            .unwrap();
+        let original = identity();
+        assert_eq!(original.1, "available");
+
+        // The discovery heuristic for a previously unknown library root must
+        // not turn an already registered book into an empty directory.
+        let cover = write(&root, "cover.jpg", b"cover image");
+        fs::create_dir(root.join("notes")).unwrap();
+        let result = scanner
+            .scan_storage_location(storage_id, &root)
+            .await
+            .unwrap();
+        assert_eq!((result.updated, result.errors), (1, 0));
+        assert_eq!(identity(), original);
+        fs::remove_file(first).unwrap();
+        fs::remove_file(cover).unwrap();
+        scanner
+            .scan_storage_location(storage_id, &root)
+            .await
+            .unwrap();
+        assert_eq!(identity(), original, "one valid page remains");
+
+        fs::remove_file(second).unwrap();
+        scanner
+            .scan_storage_location(storage_id, &root)
+            .await
+            .unwrap();
+        assert_eq!(identity(), (original.0.clone(), "missing".into()));
+        // Reusing the filename and length with unrelated bytes must never
+        // attach a different book to the old progress or bookmarks.
+        write(&root, "002.png", b"random page");
+        let unrelated = scanner
+            .scan_storage_location(storage_id, &root)
+            .await
+            .unwrap();
+        assert_eq!((unrelated.updated, unrelated.errors), (0, 1));
+        assert_eq!(identity(), (original.0.clone(), "missing".into()));
+
+        write(&root, "002.png", b"second page");
+        let restored = scanner
+            .scan_storage_location(storage_id, &root)
+            .await
+            .unwrap();
+        assert_eq!((restored.updated, restored.errors), (1, 0));
+        assert_eq!(
+            identity(),
+            original,
+            "restoring the original page must reactivate the same resource"
+        );
+        assert_eq!(table_count(&db, "resources"), 1);
     }
 
     #[tokio::test]

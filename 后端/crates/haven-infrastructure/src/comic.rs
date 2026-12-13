@@ -75,7 +75,9 @@ impl LocalComicPageProvider {
             if is_nested_archive(&normalized_name) {
                 return Err(policy_denied("漫画归档包含嵌套归档"));
             }
-            if !is_supported_image_name(&normalized_name) {
+            if is_temporary_page_name(archive_entry_file_name(&normalized_name))
+                || !is_supported_image_name(&normalized_name)
+            {
                 continue;
             }
             if pages.len() >= MAX_COMIC_PAGES {
@@ -146,7 +148,7 @@ impl LocalComicPageProvider {
             if name.len() > MAX_ENTRY_NAME_BYTES || name.contains(['/', '\\', ':']) {
                 return Err(policy_denied("漫画图片文件名不安全"));
             }
-            if !is_supported_image_name(&name) {
+            if is_temporary_page_name(&name) || !is_supported_image_name(&name) {
                 continue;
             }
             if pages.len() >= MAX_COMIC_PAGES {
@@ -373,6 +375,21 @@ fn is_symlink_mode(mode: u32) -> bool {
 
 fn is_supported_image_name(name: &str) -> bool {
     extension(name).is_some_and(|ext| matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp"))
+}
+
+/// Keep reader pages aligned with the local scanner's temporary/sidecar rule.
+/// In particular, macOS AppleDouble files such as `._page001.jpg` have a valid
+/// image suffix but are metadata forks, not comic pages.
+fn is_temporary_page_name(name: &str) -> bool {
+    name.starts_with('.')
+        || name.ends_with(".part")
+        || name.ends_with(".partial")
+        || name.ends_with(".tmp")
+        || name.ends_with('~')
+}
+
+fn archive_entry_file_name(name: &str) -> &str {
+    name.rsplit('/').next().unwrap_or(name)
 }
 
 fn is_nested_archive(name: &str) -> bool {
@@ -884,6 +901,53 @@ mod tests {
             .err()
             .expect("same-size replacement must invalidate the prepared page");
         assert_eq!(error.code().as_str(), "RESOURCE_UNAVAILABLE");
+    }
+
+    #[test]
+    fn scanner_temporary_photo_sidecars_are_excluded_from_archive_and_directory_pages() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("chapter.cbz");
+        write_archive(
+            &archive,
+            &[
+                ("._page1.png", png(b"apple sidecar one")),
+                ("page1.png", png(b"page one")),
+                ("__MACOSX/._page2.png", png(b"apple sidecar two")),
+                ("page2.png", png(b"page two")),
+            ],
+        );
+        let provider = LocalComicPageProvider::new();
+        let archive_session = prepared_session(dir.path(), &archive, ResourceType::ComicArchive);
+        let archive_pages = provider.inspect(&archive_session).unwrap();
+        assert_eq!(archive_pages.len(), 2);
+        assert_eq!(page_name(&archive_pages[0]), "page1.png");
+        assert_eq!(page_name(&archive_pages[1]), "page2.png");
+        assert_eq!(
+            provider
+                .read_page(&archive_session, &archive_pages[0])
+                .unwrap()
+                .bytes,
+            png(b"page one")
+        );
+
+        let chapter = dir.path().join("directory-chapter");
+        fs::create_dir(&chapter).unwrap();
+        fs::write(chapter.join("._page1.png"), png(b"apple sidecar one")).unwrap();
+        fs::write(chapter.join("page1.png"), png(b"page one")).unwrap();
+        fs::write(chapter.join("._page2.png"), png(b"apple sidecar two")).unwrap();
+        fs::write(chapter.join("page2.png"), png(b"page two")).unwrap();
+        let directory_session = prepared_session(dir.path(), &chapter, ResourceType::ImageSequence);
+        let directory_pages = provider.inspect(&directory_session).unwrap();
+        assert_eq!(directory_pages.len(), 2);
+        assert_eq!(page_name(&directory_pages[0]), "page1.png");
+        assert_eq!(page_name(&directory_pages[1]), "page2.png");
+        assert_eq!(
+            provider
+                .read_page(&directory_session, &directory_pages[0])
+                .unwrap()
+                .bytes,
+            png(b"page one")
+        );
     }
 
     #[test]
