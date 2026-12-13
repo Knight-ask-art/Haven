@@ -1,5 +1,8 @@
 import {
   GlobalWorkerOptions,
+  InvalidPDFException,
+  PasswordException,
+  PasswordResponses,
   PDFDataRangeTransport,
   getDocument,
 } from "pdfjs-dist/legacy/build/pdf.mjs"
@@ -24,6 +27,8 @@ export type PdfReaderErrorCode =
   | "PDF_CANCELLED"
   | "PDF_RANGE_UNSUPPORTED"
   | "PDF_RANGE_FAILED"
+  | "PDF_PASSWORD_REQUIRED"
+  | "PDF_INVALID_FILE"
   | "PDF_LOAD_FAILED"
 
 export class PdfReaderError extends Error {
@@ -108,6 +113,15 @@ class SessionPdfRangeTransport extends PDFDataRangeTransport {
   private readonly parentSignal?: AbortSignal
   private readonly controllers = new Set<AbortController>()
   private aborted = false
+  private failure: PdfReaderError | null = null
+  private rejectFailure!: (error: PdfReaderError) => void
+  readonly failurePromise = new Promise<never>((_resolve, reject) => {
+    this.rejectFailure = reject
+  })
+
+  get loadError(): PdfReaderError | null {
+    return this.failure
+  }
 
   constructor(length: number, contentUri: string, initialData?: ArrayBuffer, parentSignal?: AbortSignal) {
     super(length, initialData ? new Uint8Array(initialData) : null, false)
@@ -158,11 +172,14 @@ class SessionPdfRangeTransport extends PDFDataRangeTransport {
       })
       .catch((error: unknown) => {
         if (this.aborted || controller.signal.aborted) return
-        // PDFDataRangeTransport has no error callback. A zero-length range
-        // makes the worker fail closed instead of waiting forever; the reader
-        // maps the resulting parser error to a safe retryable state.
-        void error
-        this.onDataRange(begin, new Uint8Array())
+        // PDFDataRangeTransport has no error callback. Rejecting this side
+        // promise lets the reader stop waiting for PDF.js and show a retryable
+        // resource error instead of leaving the document load pending.
+        this.failure = error instanceof PdfReaderError
+          ? error
+          : new PdfReaderError("PDF_RANGE_FAILED", "PDF resource range could not be loaded")
+        this.rejectFailure(this.failure)
+        this.abort()
       })
       .finally(() => {
         this.parentSignal?.removeEventListener("abort", abortFromParent)
@@ -209,7 +226,10 @@ export async function loadPdfDocument(
   try {
     abortHandler = () => { void loadingTask.destroy() }
     options.signal?.addEventListener("abort", abortHandler, { once: true })
-    const document = await loadingTask.promise
+    const document = await Promise.race([
+      loadingTask.promise,
+      rangeTransport?.failurePromise ?? new Promise<never>(() => undefined),
+    ])
     documentLoaded = true
     loadingTasks.set(document, loadingTask)
     if (options.signal?.aborted) {
@@ -219,11 +239,58 @@ export async function loadPdfDocument(
     return document
   } catch (error: unknown) {
     if (options.signal?.aborted) throw createCancelledError()
-    if (error instanceof PdfReaderError) throw error
+    if (error instanceof PdfReaderError) {
+      await destroyFailedLoadingTask(loadingTask)
+      throw error
+    }
+    if (rangeTransport?.loadError) {
+      await destroyFailedLoadingTask(loadingTask)
+      throw rangeTransport.loadError
+    }
+    if (error instanceof PasswordException || hasPdfJsErrorName(error, PasswordException.name)) {
+      const passwordCode = readPdfJsErrorCode(error)
+      // PDF.js uses NEED_PASSWORD when no password was supplied and
+      // INCORRECT_PASSWORD after a failed attempt. Haven deliberately supplies
+      // no password in either case, so both mean that the reader cannot unlock it.
+      const knownPasswordResponse = passwordCode === PasswordResponses.NEED_PASSWORD
+        || passwordCode === PasswordResponses.INCORRECT_PASSWORD
+      await destroyFailedLoadingTask(loadingTask)
+      throw new PdfReaderError(
+        "PDF_PASSWORD_REQUIRED",
+        knownPasswordResponse ? "PDF requires a password" : "PDF password is required",
+      )
+    }
+    if (error instanceof InvalidPDFException || hasPdfJsErrorName(error, InvalidPDFException.name)) {
+      await destroyFailedLoadingTask(loadingTask)
+      throw new PdfReaderError("PDF_INVALID_FILE", "PDF file is invalid or damaged")
+    }
+    if (rangeTransport) {
+      await destroyFailedLoadingTask(loadingTask)
+      throw new PdfReaderError("PDF_RANGE_FAILED", "PDF resource range could not be loaded")
+    }
+    await destroyFailedLoadingTask(loadingTask)
     throw new PdfReaderError("PDF_LOAD_FAILED", "Unable to open this PDF")
   } finally {
     if (abortHandler) options.signal?.removeEventListener("abort", abortHandler)
     if (!documentLoaded || options.signal?.aborted) rangeTransport?.abort()
+  }
+}
+
+function hasPdfJsErrorName(error: unknown, name: string): boolean {
+  return typeof error === "object" && error !== null && "name" in error && error.name === name
+}
+
+function readPdfJsErrorCode(error: unknown): number | null {
+  if (typeof error !== "object" || error === null || !("code" in error)) return null
+  const code = error.code
+  return typeof code === "number" ? code : null
+}
+
+async function destroyFailedLoadingTask(task: PDFDocumentLoadingTask): Promise<void> {
+  try {
+    await task.destroy()
+  } catch {
+    // The load already failed; cleanup must not replace the original category.
   }
 }
 

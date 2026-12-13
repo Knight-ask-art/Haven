@@ -121,6 +121,24 @@ describe("PdfReader canvas rendering", () => {
     vi.unstubAllGlobals()
   })
 
+  it("shows a protected PDF message without claiming the document is damaged", async () => {
+    pdfDocument.loadPdfDocument.mockRejectedValue(
+      new pdfDocument.PdfReaderError("PDF_PASSWORD_REQUIRED", "PDF requires a password"),
+    )
+    const view = render(<PdfReader bytes={new ArrayBuffer(8)} />)
+    expect(await view.findByText("此 PDF 受密码保护，当前阅读器无法解锁。请使用已解密的 PDF 副本。")).toBeTruthy()
+    expect(view.queryByText(/损坏/)).toBeNull()
+  })
+
+  it("shows a retryable resource message for network range failures", async () => {
+    pdfDocument.loadPdfDocument.mockRejectedValue(
+      new pdfDocument.PdfReaderError("PDF_RANGE_FAILED", "range failed"),
+    )
+    const view = render(<PdfReader bytes={new ArrayBuffer(8)} />)
+    expect(await view.findByText(/可能是网络或资源暂不可用/)).toBeTruthy()
+    expect(view.queryByText(/损坏/)).toBeNull()
+  })
+
   it("renders through the canvas 2D context rather than the canvas element", async () => {
     const renderCalls: RenderParams[] = []
     const onLocatorChange = vi.fn()

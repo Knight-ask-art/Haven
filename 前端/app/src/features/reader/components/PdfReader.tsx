@@ -185,15 +185,21 @@ function sourceTextOffset(text: string, foldedOffset: number): number {
 
 function readablePdfError(error: unknown, fallback: string): HavenErrorType {
   if (!(error instanceof PdfReaderError)) return toHavenError(error)
-  const userMessage = error.code === "PDF_TOO_LARGE"
-    ? "PDF 文件超过当前版本的大小限制"
-    : error.code === "PDF_CANCELLED"
-      ? "PDF 读取已取消"
-      : error.code === "PDF_RANGE_UNSUPPORTED"
-        ? "该 PDF 来源不支持分段读取，请先下载到本地"
-        : error.code === "PDF_RANGE_FAILED"
-          ? "PDF 分段读取失败，请重试或下载到本地"
-      : fallback
+  const userMessage = error.code === "PDF_PASSWORD_REQUIRED"
+    ? "此 PDF 受密码保护，当前阅读器无法解锁。请使用已解密的 PDF 副本。"
+    : error.code === "PDF_INVALID_FILE"
+      ? "PDF 文件已损坏或格式不受支持。"
+      : error.code === "PDF_TOO_LARGE"
+        ? "PDF 文件超过当前版本的大小限制"
+        : error.code === "PDF_CANCELLED"
+          ? "PDF 读取已取消"
+          : error.code === "PDF_RANGE_UNSUPPORTED"
+            ? "该 PDF 来源不支持分段读取，请先下载到本地"
+            : error.code === "PDF_RANGE_FAILED"
+              ? "PDF 分段读取失败，可能是网络或资源暂不可用；请检查连接后重试。"
+              : error.code === "PDF_LOAD_FAILED"
+                ? "无法读取 PDF，请重试或确认文件格式受支持。"
+                : fallback
   return new HavenError({
     code: "FORMAT_UNSUPPORTED",
     userMessage,
@@ -324,7 +330,7 @@ export function PdfReader({ bytes, source, mediaItemId, restoreLocator, onLocato
       })
       .catch((error: unknown) => {
         if (!active || requestRef.current !== requestId) return
-        setState({ status: "error", error: readablePdfError(error, "PDF 已损坏或格式不受支持") })
+        setState({ status: "error", error: readablePdfError(error, "无法读取 PDF，请重试或确认文件格式受支持。") })
       })
 
     return () => {
