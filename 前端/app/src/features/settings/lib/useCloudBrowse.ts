@@ -11,7 +11,6 @@ const BOUND_NAME = "已登记目录"
 /** 一页浏览只持不透明句柄；下一页替换当前页，避免无限累积远端条目。 */
 export function useCloudBrowse(accountId: string, locationId: string | undefined, onRegistered: (id: string) => void, onImported: () => void) {
   const [page, setPage] = useState<CloudBrowsePageDto | null>(null)
-  const [loadedPages, setLoadedPages] = useState<CloudBrowsePageDto[]>([])
   const [pageIndex, setPageIndex] = useState(0)
   const [trail, setTrail] = useState<CloudBreadcrumb[]>([])
   const [error, setError] = useState<HavenError | null>(null)
@@ -36,10 +35,8 @@ export function useCloudBrowse(accountId: string, locationId: string | undefined
         : [{ handle: next.folderHandle, name: locationId ? BOUND_NAME : ROOT_NAME }]
       setPage(next); setTrail(nextTrail)
       if (appendPage) {
-        setLoadedPages(current => [...current.slice(0, pageIndex + 1), next])
         setPageIndex(pageIndex + 1)
       } else {
-        setLoadedPages([next])
         setPageIndex(0)
       }
       if (seed !== undefined) setDisplayName(seed)
@@ -84,25 +81,49 @@ export function useCloudBrowse(accountId: string, locationId: string | undefined
     return read(() => cloudStorageGateway.folder(current.handle!), trail)
   }
   const next = () => {
-    if (pageIndex < loadedPages.length - 1) {
-      const nextIndex = pageIndex + 1
-      setPageIndex(nextIndex)
-      setPage(loadedPages[nextIndex])
-      return
-    }
     const cursor = page?.nextCursor
     if (!cursor || lock.current) return
-    // 服务端光标一次性消费；失败也不能重放，只能刷新目录重新取得页面。
-    setPage(previous => previous ? { ...previous, nextCursor: null } : null)
-    setLoadedPages(previous => previous.map((loaded, index) => index === pageIndex ? { ...loaded, nextCursor: null } : loaded))
+    // A consumed cursor retires the current page's entry leases as the server advances.
+    // Hide them immediately; if the request fails, re-opening the folder is the only safe retry.
+    setPage(previous => previous ? {
+      ...previous,
+      entries: previous.entries.map(entry => ({ ...entry, handle: null, pdfSupported: false })),
+      nextCursor: null,
+    } : null)
     return read(() => cloudStorageGateway.next(cursor), trail, undefined, true)
   }
-  const previous = () => {
-    if (busy || pageIndex <= 0) return
-    const previousIndex = pageIndex - 1
-    setPageIndex(previousIndex)
-    setPage(loadedPages[previousIndex])
-    setError(null)
+  const previous = async () => {
+    if (busy || lock.current || pageIndex <= 0) return
+    const targetIndex = pageIndex - 1
+    const folderHandle = page?.folderHandle
+    if (!folderHandle) return
+    lock.current = true
+    const current = ++epoch.current
+    setBusy(true); setError(null); setNotice(null)
+    try {
+      // Advancing consumed and retired the old page's entry handles. Rebuild the path from the
+      // opaque folder lease, replaying fresh one-time cursors to re-sign the previous page.
+      let previousPage = await cloudStorageGateway.folder(folderHandle)
+      let previousIndex = 0
+      while (previousIndex < targetIndex && previousPage.nextCursor) {
+        if (!alive.current || epoch.current !== current) return
+        previousPage = await cloudStorageGateway.next(previousPage.nextCursor)
+        previousIndex++
+      }
+      if (!alive.current || epoch.current !== current) return
+      setPage(previousPage)
+      setPageIndex(previousIndex)
+      setTrail(path => path.length
+        ? path.map((crumb, index) => index === path.length - 1 ? { ...crumb, handle: previousPage.folderHandle } : crumb)
+        : path)
+    } catch (failure) {
+      if (alive.current && epoch.current === current) setError(toHavenError(failure))
+    } finally {
+      if (epoch.current === current) {
+        lock.current = false
+        if (alive.current) setBusy(false)
+      }
+    }
   }
 
   const register = async () => {
@@ -124,6 +145,6 @@ export function useCloudBrowse(accountId: string, locationId: string | undefined
     finally { lock.current = false; if (alive.current) setBusy(false) }
   }
   const hasPreviousPage = pageIndex > 0
-  const hasNextPage = pageIndex < loadedPages.length - 1 || Boolean(page?.nextCursor)
+  const hasNextPage = Boolean(page?.nextCursor)
   return { page, trail, pageIndex, hasPreviousPage, hasNextPage, error, busy, notice, expiredHandle, displayName, setDisplayName, root, enter, ascend, reload, next, previous, register, importPdf }
 }

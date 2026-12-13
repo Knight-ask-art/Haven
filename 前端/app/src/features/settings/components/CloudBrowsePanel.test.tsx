@@ -26,8 +26,9 @@ beforeEach(() => {
 afterEach(() => cleanup())
 
 describe("CloudBrowsePanel pagination", () => {
-  it("lets users return from an incorrect page and continue without replaying its cursor", async () => {
+  it("lets users return from an incorrect page and continue with a fresh cursor", async () => {
     gateway.root.mockResolvedValue(firstPage)
+    gateway.folder.mockResolvedValue(firstPage)
     gateway.next.mockResolvedValue(secondPage)
     render(<MemoryRouter><CloudBrowsePanel account={account} onBack={vi.fn()} onRegistered={vi.fn()} onImported={vi.fn()} /></MemoryRouter>)
     await waitFor(() => expect(screen.getByText("第 1 页.pdf")).toBeTruthy())
@@ -42,6 +43,6 @@ describe("CloudBrowsePanel pagination", () => {
 
     await act(async () => { fireEvent.click(screen.getByRole("button", { name: "下一页" })) })
     expect(screen.getByText("第 2 页.pdf")).toBeTruthy()
-    expect(gateway.next).toHaveBeenCalledTimes(1)
+    expect(gateway.next).toHaveBeenCalledTimes(2)
   })
 })

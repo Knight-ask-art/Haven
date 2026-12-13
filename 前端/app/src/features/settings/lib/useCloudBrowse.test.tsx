@@ -47,7 +47,25 @@ const REFRESHED_PAGE: CloudBrowsePageDto = { folderHandle: ROOT_HANDLE, entries:
 const NEXT_PAGE: CloudBrowsePageDto = { folderHandle: ROOT_HANDLE, entries: [PDF], nextCursor: null }
 const NEXT_CURSOR = "6e7f8091-a2b3-4c5d-8e9f-0a1b2c3d4e5f"
 const PAGED_NEXT: CloudBrowsePageDto = { folderHandle: ROOT_HANDLE, entries: [PDF], nextCursor: NEXT_CURSOR }
+const FRESH_FILE_HANDLE = "7f8091a2-b3c4-4d5e-8f0a-1b2c3d4e5f6a"
+const FRESH_FOLDER_HANDLE = "8f9012a3-b4c5-4d6e-8f0a-1b2c3d4e5f6a"
+const FRESH_ROOT_PAGE: CloudBrowsePageDto = {
+  folderHandle: ROOT_HANDLE,
+  entries: [FOLDER, { ...PDF, handle: FRESH_FILE_HANDLE, displayName: "第一页改动.pdf" }],
+  nextCursor: NEXT_CURSOR,
+}
+const FRESH_ROOT_FOLDER_PAGE: CloudBrowsePageDto = {
+  ...FRESH_ROOT_PAGE,
+  entries: [{ ...FOLDER, handle: FRESH_FOLDER_HANDLE }],
+}
+const PAGED_NEXT_REFRESHED: CloudBrowsePageDto = {
+  folderHandle: ROOT_HANDLE,
+  entries: [{ ...PDF, displayName: "重新列出的第二页.pdf" }],
+  nextCursor: null,
+}
 const ROTATED_ROOT_PAGE: CloudBrowsePageDto = { folderHandle: ROTATED_ROOT_HANDLE, entries: [FOLDER], nextCursor: null }
+const EMPTY_PAGE_WITH_NEXT: CloudBrowsePageDto = { folderHandle: ROOT_HANDLE, entries: [], nextCursor: NEXT_CURSOR }
+const EMPTY_PAGE_NO_NEXT: CloudBrowsePageDto = { folderHandle: ROOT_HANDLE, entries: [], nextCursor: null }
 const IMPORTED: CloudObjectDto = {
   objectId: "6a7b8c9d-0e1f-4a2b-8c3d-4e5f6a7b8c9d",
   mediaItemId: "7b8c9d0e-1f2a-4b3c-8d4e-5f6a7b8c9d0e",
@@ -195,23 +213,86 @@ describe("useCloudBrowse 的时序与句柄", () => {
     expect(result.current.error).toBeNull()
   })
 
-  it("翻页后可以返回上一页并从已缓存页面继续前进，不重放一次性光标", async () => {
-    gateway.root.mockResolvedValue(ROOT_PAGE)
-    gateway.next.mockResolvedValue(PAGED_NEXT)
-    const { result } = renderHook(() => useCloudBrowse(ACCOUNT_ID, undefined, vi.fn(), vi.fn()))
+  it("返回上一页重新签发条目句柄，再前进时使用新的单次光标", async () => {
+    gateway.location.mockResolvedValue(ROOT_PAGE)
+    gateway.folder.mockResolvedValue(FRESH_ROOT_PAGE)
+    gateway.next.mockResolvedValueOnce(PAGED_NEXT).mockResolvedValueOnce(PAGED_NEXT_REFRESHED)
+    gateway.importPdf.mockResolvedValue(IMPORTED)
+    const onImported = vi.fn()
+    const { result } = renderHook(() => useCloudBrowse(ACCOUNT_ID, LOCATION_ID, vi.fn(), onImported))
     await waitFor(() => expect(result.current.page).toEqual(ROOT_PAGE))
     await act(async () => { await result.current.next() })
     expect(result.current.page).toEqual(PAGED_NEXT)
     expect(result.current.hasPreviousPage).toBe(true)
 
-    act(() => result.current.previous())
-    expect(result.current.page?.entries).toEqual(ROOT_PAGE.entries)
-    expect(result.current.page?.nextCursor).toBeNull()
+    await act(async () => { await result.current.previous() })
+    expect(gateway.folder, "回页重新列目录，只通过不透明目录句柄").toHaveBeenCalledWith(ROOT_HANDLE)
+    expect(result.current.page?.entries).toEqual(FRESH_ROOT_PAGE.entries)
     expect(result.current.hasNextPage).toBe(true)
+    const refreshedPdf = result.current.page!.entries.find(entry => entry.displayName === "第一页改动.pdf")!
+    await act(async () => { await result.current.importPdf(refreshedPdf) })
+    expect(gateway.importPdf).toHaveBeenCalledWith({ locationId: LOCATION_ID, fileHandle: FRESH_FILE_HANDLE })
+    expect(onImported).toHaveBeenCalledTimes(1)
 
-    await act(async () => { result.current.next() })
+    await act(async () => { await result.current.next() })
+    expect(result.current.page).toEqual(PAGED_NEXT_REFRESHED)
+    expect(gateway.next, "前进使用恢复页新签发的 cursor，而非已消费的旧 cursor").toHaveBeenCalledTimes(2)
+    expect(gateway.next).toHaveBeenNthCalledWith(2, NEXT_CURSOR)
+  })
+
+  it("返回目录页后使用新签发的文件夹句柄打开子目录", async () => {
+    gateway.root.mockResolvedValue(ROOT_PAGE)
+    gateway.next.mockResolvedValueOnce(PAGED_NEXT)
+    gateway.folder.mockResolvedValueOnce(FRESH_ROOT_FOLDER_PAGE).mockResolvedValueOnce(ENTERED_PAGE)
+    const { result } = renderHook(() => useCloudBrowse(ACCOUNT_ID, undefined, vi.fn(), vi.fn()))
+    await waitFor(() => expect(result.current.page).toEqual(ROOT_PAGE))
+    await act(async () => { await result.current.next() })
+    await act(async () => { await result.current.previous() })
+
+    const folder = result.current.page!.entries[0]
+    expect(folder.handle).toBe(FRESH_FOLDER_HANDLE)
+    await act(async () => { await result.current.enter(folder) })
+    expect(gateway.folder).toHaveBeenNthCalledWith(1, ROOT_HANDLE)
+    expect(gateway.folder).toHaveBeenNthCalledWith(2, FRESH_FOLDER_HANDLE)
+    expect(result.current.page).toEqual(ENTERED_PAGE)
+  })
+
+  it("回放遇到目录缩短时停在最后可用页，包括空页", async () => {
+    gateway.root.mockResolvedValue(ROOT_PAGE)
+    gateway.next.mockResolvedValueOnce(EMPTY_PAGE_WITH_NEXT)
+      .mockResolvedValueOnce(PAGED_NEXT)
+      .mockResolvedValueOnce(EMPTY_PAGE_NO_NEXT)
+    gateway.folder.mockResolvedValue(FRESH_ROOT_PAGE)
+    const { result } = renderHook(() => useCloudBrowse(ACCOUNT_ID, undefined, vi.fn(), vi.fn()))
+    await waitFor(() => expect(result.current.page).toEqual(ROOT_PAGE))
+    await act(async () => { await result.current.next() })
+    expect(result.current.page?.entries).toEqual([])
+    await act(async () => { await result.current.next() })
     expect(result.current.page).toEqual(PAGED_NEXT)
-    expect(gateway.next, "回到缓存的下一页不应重放后端的一次性游标").toHaveBeenCalledTimes(1)
+
+    await act(async () => { await result.current.previous() })
+    expect(result.current.page).toEqual(EMPTY_PAGE_NO_NEXT)
+    expect(result.current.pageIndex).toBe(1)
+    expect(result.current.hasPreviousPage).toBe(true)
+    expect(result.current.hasNextPage).toBe(false)
+  })
+
+  it("返回页请求被取消后不继续消费光标或提交迟到结果", async () => {
+    const pending = deferred<CloudBrowsePageDto>()
+    gateway.root.mockResolvedValue(ROOT_PAGE)
+    gateway.next.mockResolvedValue(PAGED_NEXT)
+    gateway.folder.mockReturnValue(pending.promise)
+    const { result, unmount } = renderHook(() => useCloudBrowse(ACCOUNT_ID, undefined, vi.fn(), vi.fn()))
+    await waitFor(() => expect(result.current.page).toEqual(ROOT_PAGE))
+    await act(async () => { await result.current.next() })
+    let returning!: Promise<void>
+    await act(async () => { returning = result.current.previous()! })
+    unmount()
+    await act(async () => {
+      pending.resolve(FRESH_ROOT_PAGE)
+      await returning
+    })
+    expect(gateway.next, "卸载后的回页请求不得再消费新光标").toHaveBeenCalledTimes(1)
   })
 
   it("导入 PDF：只有登记目录里带句柄且标记支持的条目会导入，重复点击只发一次", async () => {
