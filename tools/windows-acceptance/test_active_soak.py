@@ -32,6 +32,15 @@ class ActiveSoakTrendTests(unittest.TestCase):
         self.assertEqual(LIFECYCLE_MODULE.ACTIVE_SOAK_SECONDS, 7200)
         self.assertEqual(LIFECYCLE_MODULE.ACTIVE_SOAK_INTERVAL_SECONDS, 30)
 
+    def test_first_cpu_sample_has_no_interval_and_helper_exit_is_not_negative_cpu(self):
+        rate = LIFECYCLE_MODULE.sample_cpu_rate
+        self.assertIsNone(rate({(10, 0): 5}, None, 5, None))
+        previous = {(10, 0): 5, (11, 0): 1000}
+        self.assertEqual(rate({(10, 0): 8}, previous, 35, 5), 0.1)
+        self.assertEqual(rate({(10, 0): 8, (11, 9): 3}, previous, 35, 5), 0.2)
+        with self.assertRaises(AssertionError):
+            rate({}, {}, 5, 5)
+
     def test_stable_period_with_bounded_jitter_passes(self):
         result = LIFECYCLE_MODULE.active_soak_trend(stable_samples(memory_growth=64_000_000,
                                                                    handle_growth=100))

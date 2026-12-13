@@ -15,6 +15,7 @@ import platform
 import re
 import runpy
 import sqlite3
+from statistics import median
 import subprocess
 import sys
 import time
@@ -34,16 +35,26 @@ ACTIVE_SOAK_MEMORY_ABSOLUTE_GROWTH = 128 * 1024 * 1024
 ACTIVE_SOAK_HANDLE_ABSOLUTE_GROWTH = 256
 
 
+def sample_cpu_rate(current, prior, now, prior_time):
+    if prior is None or prior_time is None:
+        return None
+    require(now > prior_time, "CPU samples must be strictly ordered")
+    # A disappearing helper must not subtract CPU already spent by the
+    # remaining processes. This is a sampled lower bound, not a system trace.
+    consumed = sum(max(0, value - prior.get(key, 0)) for key, value in current.items())
+    return round(consumed / (now - prior_time), 5)
+
+
 def active_soak_trend(samples):
     """Compare stable-period endpoint windows; warmup is intentionally excluded."""
     stable = [sample for sample in samples if sample["seconds"] >= ACTIVE_SOAK_WARMUP_SECONDS]
     require(len(stable) >= 200, "active soak lacks at least 100 minutes of post-warmup samples")
     window = min(20, len(stable) // 4)
     early, late = stable[:window], stable[-window:]
-    early_memory = sorted(x["treePrivateBytes"] for x in early)[window // 2]
-    late_memory = sorted(x["treePrivateBytes"] for x in late)[window // 2]
-    early_handles = sorted(x["treeHandles"] for x in early)[window // 2]
-    late_handles = sorted(x["treeHandles"] for x in late)[window // 2]
+    early_memory = median(x["treePrivateBytes"] for x in early)
+    late_memory = median(x["treePrivateBytes"] for x in late)
+    early_handles = median(x["treeHandles"] for x in early)
+    late_handles = median(x["treeHandles"] for x in late)
     memory_limit = max(ACTIVE_SOAK_MEMORY_ABSOLUTE_GROWTH, int(early_memory * 0.35))
     handle_limit = max(ACTIVE_SOAK_HANDLE_ABSOLUTE_GROWTH, int(early_handles * 0.50))
     cpu_tail = [x["treeCpuCores"] for x in stable[-10:]]
@@ -490,42 +501,41 @@ class Lifecycle:
                 self.assert_candidate_schema(self.db)
 
             def matching_database_page():
-                try:
-                    return self.active_soak_database(stable_hashes, baseline_progress, page)
-                except AssertionError:
-                    return None
+                rows = rowset(self.db, "SELECT locator_json FROM progress")
+                require(len(rows) == 1, "progress vanished while turning a PDF page")
+                return json.loads(rows[0][0])["data"]["page_index"] == page - 1
 
-            database = wait(matching_database_page,
-                            "SQLite progress did not converge to the rendered page", 20)
+            wait(matching_database_page, "SQLite progress did not converge to the rendered page", 20)
+            database = self.active_soak_database(stable_hashes, baseline_progress, page)
 
             processes = [root, *root.children(recursive=True)]
-            memory = handles = tree_cpu = views = count_processes = 0
+            memory = handles = views = count_processes = 0
+            cpu_times = {}
             for process in processes:
                 try:
                     name = process.name().lower()
                     usage = process.memory_info().private
                     opened = process.num_handles()
                     cpu = process.cpu_times()
+                    birth = process.create_time()
                 except psutil.NoSuchProcess:
                     if process.pid == root.pid:
                         raise
                     continue
                 memory += usage
                 handles += opened
-                tree_cpu += cpu.user + cpu.system
+                cpu_times[(process.pid, birth)] = cpu.user + cpu.system
                 views += int(name == "msedgewebview2.exe")
                 count_processes += 1
             require(views > 0, "no live WebView2 process during active soak")
             now = time.monotonic()
-            cpu_delta = 0.0 if previous_cpu is None else max(0.0, tree_cpu - previous_cpu)
-            elapsed_delta = 0.0 if previous_time is None else max(0.001, now - previous_time)
-            cpu_cores = cpu_delta / elapsed_delta
-            previous_cpu, previous_time = tree_cpu, now
+            cpu_cores = sample_cpu_rate(cpu_times, previous_cpu, now, previous_time)
+            previous_cpu, previous_time = cpu_times, now
             sample = {"tick": tick, "seconds": round(now - started, 3), "page": page,
                       "pageRasterSha256": raster_sha, "database": database,
                       "processTreeCount": count_processes, "webviewProcesses": views,
                       "treePrivateBytes": memory, "treeHandles": handles,
-                      "treeCpuSeconds": round(tree_cpu, 3), "treeCpuCores": round(cpu_cores, 5)}
+                      "treeCpuSeconds": round(sum(cpu_times.values()), 3), "treeCpuCores": cpu_cores}
             samples.append(sample)
             (self.args.out / "active-samples.json").write_text(json.dumps(samples, ensure_ascii=False), "utf-8")
             if tick % ACTIVE_SOAK_SNAPSHOT_INTERVAL == 0 or tick == target_ticks:
