@@ -1,5 +1,5 @@
 """Exercise the Windows-compatible public CLI and its controlled dispatch."""
-from contextlib import redirect_stdout, redirect_stderr
+from contextlib import closing, redirect_stdout, redirect_stderr
 import io
 import errno
 import json
@@ -372,7 +372,7 @@ class LibraryBackupTests(unittest.TestCase):
             code, result = self.call("restore", "--snapshot", str(backup), "--database", str(restored),
                                      "--sha256", saved["sha256"], "--json")
             self.assertEqual((code, result["migrationCount"]), (0, 59))
-            with sqlite3.connect(restored) as connection:
+            with closing(sqlite3.connect(restored)) as connection, connection:
                 self.assertIn("failure_code", [column[1] for column in connection.execute("PRAGMA table_info(download_tasks)")])
             connection.close()
 
@@ -460,7 +460,7 @@ class LibraryBackupTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             snapshot = Path(tmp) / "missing-reason.db"
             self.make_database(snapshot)
-            with sqlite3.connect(snapshot) as db:
+            with closing(sqlite3.connect(snapshot)) as db, db:
                 db.execute("ALTER TABLE download_tasks DROP COLUMN failure_code")
             db.close()
             code, result = self.call("verify", "--snapshot", str(snapshot), "--json")
@@ -484,6 +484,80 @@ class LibraryBackupTests(unittest.TestCase):
             conn.close()
             code, result = self.call("verify", "--snapshot", str(snapshot), "--json")
             self.assertEqual((code, result["status"]), (0, "passed"), result)
+            with closing(sqlite3.connect(snapshot)) as conn, conn:
+                self.assertEqual(conn.execute(
+                    "SELECT name FROM sqlite_schema WHERE type='index' AND name=?", ('local"title',)
+                ).fetchone()[0], 'local"title')
+
+    def test_rejects_incompatible_migration_history_table_shapes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for shape in ("missing-column", "view"):
+                snapshot = Path(tmp) / f"{shape}.sqlite3"
+                self.make_database(snapshot)
+                with closing(sqlite3.connect(snapshot)) as conn, conn:
+                    if shape == "missing-column":
+                        conn.execute("ALTER TABLE schema_migrations DROP COLUMN applied_at")
+                    else:
+                        conn.execute("CREATE TABLE migration_history_copy AS SELECT * FROM schema_migrations")
+                        conn.execute("DROP TABLE schema_migrations")
+                        conn.execute("CREATE VIEW schema_migrations AS SELECT * FROM migration_history_copy")
+                code, result = self.call("verify", "--snapshot", str(snapshot), "--json")
+                self.assertEqual(code, 1)
+                self.assertIn("schema_migrations", result["error"])
+
+    def test_rejects_untrusted_trigger_on_migration_owned_table(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for index, name in enumerate(("works", "WORKS", "Works")):
+                snapshot = Path(tmp) / f"trigger-{index}.sqlite3"
+                self.make_database(snapshot)
+                with closing(sqlite3.connect(snapshot)) as conn, conn:
+                    conn.execute(f"CREATE TRIGGER extension_trigger AFTER INSERT ON {name} BEGIN "
+                                 "UPDATE works SET canonical_title='changed' WHERE id=NEW.id; END")
+                code, result = self.call("verify", "--snapshot", str(snapshot), "--json")
+                self.assertEqual(code, 1)
+                self.assertIn("extension_trigger", result["error"])
+                destination = Path(tmp) / f"restored-{index}.sqlite3"
+                code, result = self.call("restore", "--snapshot", str(snapshot), "--database", str(destination),
+                                         "--sha256", haven._sha256_file(snapshot), "--json")
+                self.assertEqual(code, 1)
+                self.assertIn("extension_trigger", result["error"])
+                self.assertFalse(destination.exists())
+
+    def test_verify_and_restore_reject_non_regular_files_without_creating_destination(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            inputs = [Path(tmp) / "snapshot-directory"]
+            inputs[0].mkdir()
+            if hasattr(os, "mkfifo") and os.name != "nt":
+                fifo = Path(tmp) / "snapshot.fifo"
+                os.mkfifo(fifo)
+                inputs.append(fifo)
+            for source in inputs:
+                code, result = self.call("verify", "--snapshot", str(source), "--json")
+                self.assertEqual(code, 1)
+                self.assertIn("regular", result["error"])
+                destination = Path(tmp) / "nested" / "restored.sqlite3"
+                code, result = self.call("restore", "--snapshot", str(source), "--database", str(destination),
+                                         "--sha256", "0" * 64, "--json")
+                self.assertEqual(code, 1)
+                self.assertIn("regular", result["error"])
+                self.assertFalse(destination.exists())
+
+    def test_backup_releases_source_if_staged_database_cannot_open(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source, output = Path(tmp) / "live.sqlite3", Path(tmp) / "copy.sqlite3"
+            self.make_database(source)
+            opened = haven._readonly_connection(source)
+            try:
+                with patch.object(haven, "_readonly_connection", return_value=opened), \
+                        patch.object(haven.sqlite3, "connect", side_effect=sqlite3.OperationalError("no space")):
+                    code, result = self.call("backup", "--database", str(source), "--output", str(output), "--json")
+                self.assertEqual(code, 1)
+                self.assertIn("no space", result["error"])
+                self.assertFalse(output.exists())
+                with self.assertRaises(sqlite3.ProgrammingError):
+                    opened.execute("SELECT 1")
+            finally:
+                opened.close()
 
     def test_rejects_hash_migration_foreign_key_and_sidecar_failures(self):
         with tempfile.TemporaryDirectory() as tmp:

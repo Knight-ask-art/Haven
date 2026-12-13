@@ -18,7 +18,7 @@ import tempfile
 import time
 from pathlib import Path
 from urllib.parse import quote
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 
 ROOT = Path(__file__).resolve().parents[1]
 APP = "前端/app"
@@ -90,9 +90,16 @@ def _canonical_database(conn: sqlite3.Connection, root: Path) -> dict:
     if foreign_keys:
         raise ValueError("SQLite foreign_key_check failed")
     names = migration_registry(root)
-    columns = [row[1] for row in conn.execute("PRAGMA table_info(schema_migrations)")]
-    if not {"version", "checksum"}.issubset(columns):
-        raise ValueError("schema_migrations lacks version/checksum")
+    migration_table = conn.execute(
+        "SELECT type FROM sqlite_schema WHERE name='schema_migrations'").fetchone()
+    if not migration_table or migration_table[0] != "table":
+        raise ValueError("schema_migrations must be a table")
+    migration_columns = [(r[1], r[2].upper(), r[3], r[5])
+                         for r in conn.execute("PRAGMA table_info(schema_migrations)")]
+    if migration_columns != [
+            ("version", "TEXT", 0, 1), ("applied_at", "INTEGER", 1, 0),
+            ("checksum", "TEXT", 0, 0)]:
+        raise ValueError("schema_migrations has an incompatible structure")
     applied = list(conn.execute("SELECT version, checksum FROM schema_migrations ORDER BY rowid"))
     if not applied or len(applied) > len(names):
         raise ValueError("migration history is not a canonical prefix")
@@ -146,6 +153,12 @@ def _canonical_database(conn: sqlite3.Connection, root: Path) -> dict:
         for key, definition in expected_objects.items():
             if actual_objects.get(key) != definition:
                 raise ValueError("required Haven schema object missing or changed: " + key[1])
+        trusted_triggers = {name for kind, name in expected_objects if kind == "trigger"}
+        protected_tables = {table.casefold() for table in expected_tables} | {"schema_migrations"}
+        for name, table in conn.execute(
+                "SELECT name, tbl_name FROM sqlite_schema WHERE type='trigger'"):
+            if table.casefold() in protected_tables and name not in trusted_triggers:
+                raise ValueError("untrusted trigger on migration-owned table: " + name)
         # Ensure unique/ordinary index column order and uniqueness agree,
         # including automatically named indexes created by UNIQUE clauses.
         def indexes(database, table):
@@ -181,7 +194,17 @@ def _readonly_connection(path: Path) -> sqlite3.Connection:
 
 
 def _open_regular(path: Path):
+    # Reject special files before open; opening a FIFO read-only can block
+    # until a writer appears. NONBLOCK also closes the lstat/open race on Unix.
+    try:
+        named = path.lstat()
+    except FileNotFoundError:
+        raise ValueError("snapshot must be an existing regular non-symlink file") from None
+    if not stat.S_ISREG(named.st_mode):
+        raise ValueError("snapshot must be an existing regular non-symlink file")
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    if os.name != "nt":
+        flags |= getattr(os, "O_NONBLOCK", 0)
     fd = os.open(path, flags)
     try:
         opened = os.fstat(fd)
@@ -327,17 +350,12 @@ def library_backup(database: Path, output: Path, root: Path) -> dict:
     with tempfile.TemporaryDirectory(prefix=".haven-backup-", dir=output.parent) as folder:
         staged = Path(folder) / "snapshot.sqlite3"
         _assert_no_sidecars(output)
-        source = _readonly_connection(database)
-        target = sqlite3.connect(staged)
-        try:
+        with closing(_readonly_connection(database)) as source, closing(sqlite3.connect(staged)) as target:
             _online_backup(source, target)
             # A source configured for WAL transfers that setting with its DB
             # header. Force the snapshot to a self-contained rollback journal.
             target.execute("PRAGMA journal_mode=DELETE")
             target.commit()
-        finally:
-            target.close()
-            source.close()
         _secure_file(staged)
         _sync_file(staged)
         facts = _verify_database_file(staged, root)
