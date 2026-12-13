@@ -559,6 +559,52 @@ impl StorageLocationService {
         })
     }
 
+    /// Rename a local binding by its opaque ID. This does not change the root
+    /// path or any content identity and gives same-named folders a safe UI label.
+    pub async fn rename_local(
+        &self,
+        id: StorageLocationId,
+        display_name: &str,
+    ) -> Result<(), AppError> {
+        let display_name = display_name.trim();
+        if display_name.is_empty() || display_name.chars().count() > 100 {
+            return Err(validation("目录名称不能为空且不得超过 100 个字符"));
+        }
+        self.uow.run(&|tx| {
+            let Some(mut location) = tx.load_location(id)? else {
+                return Err(not_found());
+            };
+            if location.provider_type != StorageProviderType::Local {
+                return Err(validation("仅支持修改本地目录名称"));
+            }
+            if location.display_name == display_name {
+                return Ok(());
+            }
+            location.display_name = display_name.to_owned();
+            location.updated_at = haven_common::UtcMillis::now();
+            tx.save_location(&location)
+        })
+    }
+
+    /// Confirm a local binding against a path selected in a native folder
+    /// picker. The path never crosses the WebView boundary.
+    pub async fn verify_local_binding(
+        &self,
+        id: StorageLocationId,
+        selected_path: &Path,
+    ) -> Result<(), AppError> {
+        let normalized = validate_local_path(selected_path)?;
+        let location = self.uow.read_location(id)?.ok_or_else(not_found)?;
+        if location.provider_type != StorageProviderType::Local {
+            return Err(validation("仅支持核对本地目录绑定"));
+        }
+        let selected = normalized.to_string_lossy();
+        if !local_paths_equivalent(&location.root_ref, &selected)? {
+            return Err(validation("所选目录与此绑定不一致，请重新核对"));
+        }
+        Ok(())
+    }
+
     /// 断开位置（幂等）：位置 `Disconnected` + 相关 Resource 标记不可用，**同一事务**（P0-5）；
     /// Work/Edition/MediaItem/Favorite/Progress/Marker/History 全部保留。
     /// 只标记 **非用户来源** 资源（R-MAIN-02：不覆盖用户显式状态）。
@@ -598,9 +644,111 @@ impl StorageLocationService {
             let Some(location) = tx.load_location(id)? else {
                 return Err(not_found());
             };
+            if location.provider_type == StorageProviderType::Local
+                && same_named_local_locations(&location, &tx.load_all()?).len() > 1
+            {
+                return Err(duplicate_local_name_error());
+            }
             let forget =
                 forget_legacy_hls_records && location.provider_type == StorageProviderType::Local;
             tx.purge_location_content(id, forget)?;
+            tx.delete_location(id)?;
+            Ok(())
+        })
+    }
+
+    /// Remove a local binding only if the native picker selection still matches
+    /// its current root in the same transaction that deletes the binding.
+    pub async fn remove_local_after_picker_confirmation(
+        &self,
+        id: StorageLocationId,
+        selected_path: &Path,
+        forget_legacy_hls_records: bool,
+    ) -> Result<(), AppError> {
+        let normalized = validate_local_path(selected_path)?;
+        let selected = normalized.to_string_lossy().into_owned();
+        self.uow.run(&|tx| {
+            let Some(location) = tx.load_location(id)? else {
+                return Err(not_found());
+            };
+            if location.provider_type != StorageProviderType::Local {
+                return Err(validation("仅支持核对本地目录绑定"));
+            }
+            if !local_paths_equivalent(&location.root_ref, &selected)? {
+                return Err(validation("所选目录与此绑定不一致，请重新核对"));
+            }
+            tx.purge_location_content(id, forget_legacy_hls_records)?;
+            tx.delete_location(id)?;
+            Ok(())
+        })
+    }
+
+    /// Explicit ID-based fallback for an unavailable local binding. Confirm
+    /// both the unavailable snapshot and the filesystem probe before deleting;
+    /// a recovered or concurrently reconnected root must go through the picker.
+    pub async fn remove_local_if_still_unavailable(
+        &self,
+        id: StorageLocationId,
+        identity_code: Option<&str>,
+        forget_legacy_hls_records: bool,
+    ) -> Result<(), AppError> {
+        let Some(snapshot) = self.uow.read_location(id)? else {
+            return Err(not_found());
+        };
+        if snapshot.provider_type != StorageProviderType::Local {
+            return Err(validation("仅支持移除本地目录绑定"));
+        }
+        if !matches!(
+            snapshot.status,
+            StorageStatus::Missing | StorageStatus::Disconnected
+        ) {
+            return Err(validation(
+                "绑定状态已恢复，请通过系统目录选择器核对后再移除",
+            ));
+        }
+        match self.probe.probe(&snapshot.root_ref) {
+            ProbeOutcome::Unreachable => {}
+            ProbeOutcome::Reachable(_) => {
+                return Err(validation(
+                    "目录当前可访问，请通过系统目录选择器核对后再移除",
+                ));
+            }
+            ProbeOutcome::PolicyDenied => {
+                return Err(AppError::new(
+                    "SECURITY_POLICY_DENIED",
+                    haven_common::ErrorKind::Security,
+                    "无法安全确认此目录仍不可访问，请通过系统目录选择器核对",
+                    false,
+                ));
+            }
+        }
+
+        self.uow.run(&|tx| {
+            let Some(current) = tx.load_location(id)? else {
+                return Err(not_found());
+            };
+            if current.provider_type != StorageProviderType::Local
+                || current.root_ref != snapshot.root_ref
+                || current.status != snapshot.status
+                || !matches!(
+                    current.status,
+                    StorageStatus::Missing | StorageStatus::Disconnected
+                )
+            {
+                return Err(validation(
+                    "绑定状态已变化，请刷新并通过系统目录选择器重新核对",
+                ));
+            }
+            let all_locations = tx.load_all()?;
+            let same_name = same_named_local_locations(&current, &all_locations);
+            if same_name.len() < 2 {
+                return Err(duplicate_local_name_error());
+            }
+            let expected_code = stable_local_binding_code(id, &same_name);
+            if identity_code.is_none_or(|code| !code.trim().eq_ignore_ascii_case(&expected_code)) {
+                return Err(binding_code_mismatch_error());
+            }
+            tx.purge_location_content(id, forget_legacy_hls_records)?;
             tx.delete_location(id)?;
             Ok(())
         })
@@ -921,6 +1069,59 @@ fn path_component_eq(a: &str, b: &str) -> bool {
     } else {
         a == b
     }
+}
+
+fn same_named_local_locations<'a>(
+    target: &StorageLocation,
+    locations: &'a [StorageLocation],
+) -> Vec<&'a StorageLocation> {
+    locations
+        .iter()
+        .filter(|location| {
+            location.provider_type == StorageProviderType::Local
+                && location.display_name == target.display_name
+        })
+        .collect()
+}
+
+fn stable_local_binding_code(id: StorageLocationId, same_name: &[&StorageLocation]) -> String {
+    let full = id.to_string().replace('-', "").to_ascii_uppercase();
+    let suffix = &full[full.len() - 8..];
+    let suffix_collides = same_name
+        .iter()
+        .filter(|location| {
+            location
+                .id
+                .to_string()
+                .replace('-', "")
+                .to_ascii_uppercase()
+                .ends_with(suffix)
+        })
+        .count()
+        > 1;
+    if suffix_collides {
+        full
+    } else {
+        suffix.to_owned()
+    }
+}
+
+fn duplicate_local_name_error() -> AppError {
+    AppError::new(
+        "STORAGE_LOCATION_NAME_COLLISION",
+        haven_common::ErrorKind::Conflict,
+        "存在同名本地目录，不能直接移除此绑定。请使用系统目录选择器核对，或在离线确认中输入本行绑定编号。",
+        false,
+    )
+}
+
+fn binding_code_mismatch_error() -> AppError {
+    AppError::new(
+        "STORAGE_LOCATION_ID_MISMATCH",
+        haven_common::ErrorKind::Validation,
+        "绑定编号不匹配，请按当前行和确认区显示的编号重新输入。",
+        false,
+    )
 }
 
 fn not_found() -> AppError {

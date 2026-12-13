@@ -118,12 +118,47 @@ export async function rebindLocalDirectory(locationId: string): Promise<void> {
   }
 }
 
+/** Native picker confirmation: validates a binding's root without returning its path. */
+export async function verifyLocalDirectory(locationId: string): Promise<void> {
+  if (!isTauriRuntime()) demoUnsupported("核对本地目录");
+  try {
+    await invoke<void>("storage_location_verify_local_directory", {
+      storageLocationId: locationId,
+    });
+  } catch (error) {
+    throw toHavenError(error);
+  }
+}
+
+/** Rename a local binding without changing its root or indexed content. */
+export async function renameStorageLocation(locationId: string, displayName: string): Promise<void> {
+  if (!isTauriRuntime()) demoUnsupported("修改本地目录名称");
+  try {
+    await invoke<void>("storage_location_rename", {
+      storageLocationId: locationId,
+      displayName,
+    });
+  } catch (error) {
+    throw toHavenError(error);
+  }
+}
+
 /** 移除位置：同一事务删除该位置的资源索引、**仅由其派生的内容链**与关联
  * 用户状态（选错目录可整体撤销）；共享内容保留；原始文件不受影响。 */
-export async function removeStorageLocation(locationId: string, forgetLegacyHlsRecords = false): Promise<void> {
+export async function removeStorageLocation(
+  locationId: string,
+  forgetLegacyHlsRecords = false,
+  verifyLocalBinding = false,
+  unavailableBindingCode: string | null = null,
+): Promise<void> {
   if (!isTauriRuntime()) demoUnsupported("移除媒体库位置");
   try {
-    await invoke<void>("storage_location_remove", { storageLocationId: locationId, forgetLegacyHlsRecords });
+    await invoke<void>("storage_location_remove", {
+      storageLocationId: locationId,
+      forgetLegacyHlsRecords,
+      verifyLocalBinding,
+      unavailableBindingCode,
+    });
   } catch (error) {
     throw toHavenError(error);
   }

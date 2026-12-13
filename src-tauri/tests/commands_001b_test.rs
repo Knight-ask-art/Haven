@@ -142,7 +142,7 @@ async fn storage_rebind_disconnect_remove_lifecycle() {
     assert_eq!(serialized["status"], "disconnected");
 
     // 移除
-    run_storage_location_remove(&state, id, false)
+    run_storage_location_remove(&state, id, false, false, None)
         .await
         .unwrap();
     assert!(run_storage_location_list(&state).await.unwrap().is_empty());
@@ -157,11 +157,34 @@ async fn storage_unknown_id_returns_invalid_id_or_not_found() {
         .expect_err("非法 ID");
     assert_error(&err, "INVALID_ID");
 
-    let err =
-        run_storage_location_remove(&state, "0196f0d2-0000-7000-8000-0000000000ff".into(), false)
-            .await
-            .expect_err("未知 ID");
+    let err = run_storage_location_remove(
+        &state,
+        "0196f0d2-0000-7000-8000-0000000000ff".into(),
+        false,
+        false,
+        None,
+    )
+    .await
+    .expect_err("未知 ID");
     assert_error(&err, "RESOURCE_NOT_FOUND");
+}
+
+#[tokio::test]
+async fn storage_remove_without_picker_or_code_rejects_duplicate_local_names() {
+    let base = tempfile::TempDir::new().unwrap();
+    let first = base.path().join("first");
+    let second = base.path().join("second");
+    std::fs::create_dir(&first).unwrap();
+    std::fs::create_dir(&second).unwrap();
+    let state = app_state();
+    let first_id = register_local(&state, "同名目录", first).await;
+    register_local(&state, "同名目录", second).await;
+
+    let err = run_storage_location_remove(&state, first_id, false, false, None)
+        .await
+        .expect_err("默认 IPC 不应绕过同名绑定核对");
+    assert_error(&err, "STORAGE_LOCATION_NAME_COLLISION");
+    assert_eq!(run_storage_location_list(&state).await.unwrap().len(), 2);
 }
 
 #[tokio::test]

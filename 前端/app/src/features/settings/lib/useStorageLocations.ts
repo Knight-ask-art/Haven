@@ -2,7 +2,8 @@ import { publishStorageLocationRemoved } from "./storage-location-removal"
 import { useCallback, useEffect, useRef, useState } from "react"
 import { toHavenError, type HavenError } from "@/lib/ipc/errors"
 import {
-  listStorageLocations, pickLocalDirectory, rebindLocalDirectory, removeStorageLocation, type StorageLocationWire,
+  listStorageLocations, pickLocalDirectory, rebindLocalDirectory, removeStorageLocation,
+  renameStorageLocation, verifyLocalDirectory, type StorageLocationWire,
 } from "../ipc/storage-gateway"
 import {
   cancelTrackedScan, captureTrackedLocationReadbacks, removeTrackedScan, startTrackedScan, useTrackedScans, type StorageScanState,
@@ -84,17 +85,43 @@ export function useStorageLocations(showNotice: (message: string) => void, local
     showNotice(`已重新绑定：${location.displayName}。请扫描新目录以检查文件与索引。`)
   })
 
-  const removeDirectory = (location: StorageLocationWire) => action(async () => {
+  const verifyDirectory = async (location: StorageLocationWire): Promise<boolean> => {
+    let verified = false
+    await action(async () => {
+      await verifyLocalDirectory(location.locationId)
+      verified = true
+      if (alive.current) showNotice(`已核对：${location.displayName}`)
+    })
+    return verified
+  }
+
+  const renameDirectory = async (location: StorageLocationWire, displayName: string): Promise<boolean> => {
+    let renamed = false
+    await action(async () => {
+      await renameStorageLocation(location.locationId, displayName)
+      renamed = true
+      if (!alive.current) return
+      await reload()
+      showNotice(`已更新名称：${displayName.trim()}`)
+    })
+    return renamed
+  }
+
+  const removeDirectory = (
+    location: StorageLocationWire,
+    verifyLocalBinding = false,
+    unavailableBindingCode: string | null = null,
+  ) => action(async () => {
     let forgottenLegacyHls = false
     try {
-      await removeStorageLocation(location.locationId)
+      await removeStorageLocation(location.locationId, false, verifyLocalBinding, unavailableBindingCode)
     } catch (failure) {
       const error = toHavenError(failure)
       if (error.code !== "STORAGE_LEGACY_HLS_RECORDS") throw error
       if (!alive.current || !window.confirm(`${location.displayName}：${error.message}
 
 仍要移除这项绑定吗？`)) return
-      await removeStorageLocation(location.locationId, true)
+      await removeStorageLocation(location.locationId, true, verifyLocalBinding, unavailableBindingCode)
       forgottenLegacyHls = true
     }
     removeTrackedScan(location.locationId)
@@ -120,5 +147,5 @@ export function useStorageLocations(showNotice: (message: string) => void, local
   const cancelDirectoryScan = (location: StorageLocationWire, scan: StorageScanState) =>
     action(() => cancelTrackedScan(location.locationId, scan.taskId))
 
-  return { locations, scans, isLoading, error, busy, reload, addDirectory, rebindDirectory, removeDirectory, scanDirectory, cancelDirectoryScan }
+  return { locations, scans, isLoading, error, busy, reload, addDirectory, rebindDirectory, verifyDirectory, renameDirectory, removeDirectory, scanDirectory, cancelDirectoryScan }
 }

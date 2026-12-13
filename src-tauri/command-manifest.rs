@@ -111,6 +111,16 @@ define_commands!(
         commands::storage_location::storage_location_rebind_local_directory
     ),
     (
+        "storage_location_verify_local_directory",
+        "allow-storage-location-verify-local-directory",
+        commands::storage_location::storage_location_verify_local_directory
+    ),
+    (
+        "storage_location_rename",
+        "allow-storage-location-rename",
+        commands::storage_location::storage_location_rename
+    ),
+    (
         "storage_location_disconnect",
         "allow-storage-location-disconnect",
         commands::storage_location::storage_location_disconnect

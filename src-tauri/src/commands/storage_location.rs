@@ -48,6 +48,50 @@ pub async fn run_rebind_local(
         .map_err(|e| to_error_dto(&e))
 }
 
+/// Update a local binding's user-facing label by opaque ID.
+pub async fn run_storage_location_rename(
+    state: &AppState,
+    storage_location_id: String,
+    display_name: String,
+) -> Result<(), ErrorDto> {
+    if display_name.trim().chars().count() > MAX_DISPLAY_NAME_LEN {
+        return Err(invalid_argument("目录名称过长（不超过 100 字符）"));
+    }
+    let id = parse_location_id(&storage_location_id)?;
+    state
+        .storage_location
+        .rename_local(id, &display_name)
+        .await
+        .map_err(|e| to_error_dto(&e))
+}
+
+/// Native folder selection verifies the exact binding without returning its path.
+async fn run_verify_picked_local_directory(
+    state: &AppState,
+    storage_location_id: String,
+) -> Result<(), ErrorDto> {
+    let id = parse_location_id(&storage_location_id)?;
+    let picked = tauri::async_runtime::spawn_blocking(|| rfd::FileDialog::new().pick_folder())
+        .await
+        .map_err(|_| ErrorDto {
+            code: "INTERNAL_ERROR".into(),
+            user_message: "目录选择器执行失败".into(),
+            retryable: false,
+        })?;
+    let Some(path) = picked else {
+        return Err(ErrorDto {
+            code: "OPERATION_CANCELLED".into(),
+            user_message: "已取消核对目录".into(),
+            retryable: false,
+        });
+    };
+    state
+        .storage_location
+        .verify_local_binding(id, &path)
+        .await
+        .map_err(|e| to_error_dto(&e))
+}
+
 /// 列出全部存储位置（设置页"已连接位置"数据源）。
 pub async fn run_storage_location_list(
     state: &AppState,
@@ -78,13 +122,46 @@ pub async fn run_storage_location_remove(
     state: &AppState,
     storage_location_id: String,
     forget_legacy_hls_records: bool,
+    verify_local_binding: bool,
+    unavailable_binding_code: Option<String>,
 ) -> Result<(), ErrorDto> {
     let id = parse_location_id(&storage_location_id)?;
-    state
-        .storage_location
-        .remove_with_legacy_hls_confirmation(id, forget_legacy_hls_records)
-        .await
-        .map_err(|e| to_error_dto(&e))
+    if verify_local_binding && unavailable_binding_code.is_some() {
+        return Err(invalid_argument("目录移除核对方式冲突"));
+    }
+    if verify_local_binding {
+        let picked = tauri::async_runtime::spawn_blocking(|| rfd::FileDialog::new().pick_folder())
+            .await
+            .map_err(|_| ErrorDto {
+                code: "INTERNAL_ERROR".into(),
+                user_message: "目录选择器执行失败".into(),
+                retryable: false,
+            })?;
+        let Some(path) = picked else {
+            return Err(ErrorDto {
+                code: "OPERATION_CANCELLED".into(),
+                user_message: "已取消核对目录".into(),
+                retryable: false,
+            });
+        };
+        state
+            .storage_location
+            .remove_local_after_picker_confirmation(id, &path, forget_legacy_hls_records)
+            .await
+            .map_err(|e| to_error_dto(&e))
+    } else if let Some(code) = unavailable_binding_code {
+        state
+            .storage_location
+            .remove_local_if_still_unavailable(id, Some(&code), forget_legacy_hls_records)
+            .await
+            .map_err(|e| to_error_dto(&e))
+    } else {
+        state
+            .storage_location
+            .remove_with_legacy_hls_confirmation(id, forget_legacy_hls_records)
+            .await
+            .map_err(|e| to_error_dto(&e))
+    }
 }
 
 fn parse_location_id(raw: &str) -> Result<StorageLocationId, ErrorDto> {
@@ -192,6 +269,31 @@ pub async fn storage_location_rebind_local_directory(
 }
 
 #[tauri::command]
+pub async fn storage_location_verify_local_directory(
+    state: State<'_, AppState>,
+    storage_location_id: String,
+) -> Result<(), ErrorDto> {
+    let state = (*state.inner()).clone();
+    run_blocking(move || async move {
+        run_verify_picked_local_directory(&state, storage_location_id).await
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn storage_location_rename(
+    state: State<'_, AppState>,
+    storage_location_id: String,
+    display_name: String,
+) -> Result<(), ErrorDto> {
+    let state = (*state.inner()).clone();
+    run_blocking(move || async move {
+        run_storage_location_rename(&state, storage_location_id, display_name).await
+    })
+    .await
+}
+
+#[tauri::command]
 pub async fn storage_location_disconnect(
     state: State<'_, AppState>,
     storage_location_id: String,
@@ -209,6 +311,8 @@ pub async fn storage_location_remove<R: Runtime>(
     state: State<'_, AppState>,
     storage_location_id: String,
     forget_legacy_hls_records: Option<bool>,
+    verify_local_binding: Option<bool>,
+    unavailable_binding_code: Option<String>,
 ) -> Result<(), ErrorDto> {
     let state = (*state.inner()).clone();
     run_blocking(move || async move {
@@ -216,6 +320,8 @@ pub async fn storage_location_remove<R: Runtime>(
             &state,
             storage_location_id,
             forget_legacy_hls_records.unwrap_or(false),
+            verify_local_binding.unwrap_or(false),
+            unavailable_binding_code,
         )
         .await
     })

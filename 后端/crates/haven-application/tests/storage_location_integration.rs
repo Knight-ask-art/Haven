@@ -7,7 +7,9 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use haven_application::services::storage_location::StorageLocationService;
+use haven_application::services::storage_location::{
+    ProbeOutcome, RootProbe, StorageLocationService, StorageLocationUoW,
+};
 use haven_domain::contracts::{EditionRepository, MediaItemRepository};
 use haven_domain::enums::{AvailabilitySource, StorageStatus};
 use haven_infrastructure::Db;
@@ -17,6 +19,26 @@ use haven_infrastructure::scanner::LocalLibraryScanner;
 
 fn service(db: &Arc<Db>) -> StorageLocationService {
     StorageLocationService::new(Arc::new(SqliteStorageUoW::new(db.clone())))
+}
+
+struct ReconnectDuringProbe {
+    uow: Arc<dyn StorageLocationUoW>,
+    id: haven_domain::ids::StorageLocationId,
+}
+
+impl RootProbe for ReconnectDuringProbe {
+    fn probe(&self, _root_ref: &str) -> ProbeOutcome {
+        self.uow
+            .run(&|tx| {
+                if let Some(mut location) = tx.load_location(self.id)? {
+                    location.status = StorageStatus::Connected;
+                    tx.save_location(&location)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        ProbeOutcome::Unreachable
+    }
 }
 
 /// R-MAIN-09B：经生产入口扫描——`get_scan_target` 取得带 token 的 target 后 `scan_target`。
@@ -91,6 +113,188 @@ async fn add_local_rejects_parent_child_bindings_without_creating_second_identit
     std::fs::create_dir(&sibling).unwrap();
     assert!(svc.add_local("副本".into(), &sibling).await.is_ok());
     assert_eq!(svc.list().await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn same_named_local_bindings_can_be_verified_and_renamed_by_exact_id() {
+    let base = tempfile::TempDir::new().unwrap();
+    let first = base.path().join("first");
+    let second = base.path().join("second");
+    std::fs::create_dir(&first).unwrap();
+    std::fs::create_dir(&second).unwrap();
+    let db = Arc::new(Db::open_in_memory().unwrap());
+    let svc = service(&db);
+    let first_id = svc.add_local("同名目录".into(), &first).await.unwrap();
+    let second_id = svc.add_local("同名目录".into(), &second).await.unwrap();
+
+    svc.verify_local_binding(first_id, &first).await.unwrap();
+    let wrong = svc
+        .verify_local_binding(first_id, &second)
+        .await
+        .unwrap_err();
+    assert_eq!(wrong.code().as_str(), "INVALID_ARGUMENT");
+    assert!(wrong.user_message().contains("不一致"));
+    svc.rename_local(first_id, "漫画原稿").await.unwrap();
+    let locations = svc.list().await.unwrap();
+    assert_eq!(
+        locations
+            .iter()
+            .find(|row| row.id == first_id)
+            .unwrap()
+            .display_name,
+        "漫画原稿"
+    );
+    assert_eq!(
+        locations
+            .iter()
+            .find(|row| row.id == second_id)
+            .unwrap()
+            .display_name,
+        "同名目录"
+    );
+    assert!(svc.rename_local(second_id, "  ").await.is_err());
+}
+
+#[tokio::test]
+async fn unavailable_remove_refuses_a_directory_that_has_recovered() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let db = Arc::new(Db::open_in_memory().unwrap());
+    let svc = service(&db);
+    let id = svc
+        .add_local("不可用绑定".into(), dir.path())
+        .await
+        .unwrap();
+    let uow = SqliteStorageUoW::new(db.clone());
+    uow.run(&|tx| {
+        let Some(mut location) = tx.load_location(id)? else {
+            return Ok(());
+        };
+        location.status = StorageStatus::Missing;
+        tx.save_location(&location)
+    })
+    .unwrap();
+
+    let error = svc
+        .remove_local_if_still_unavailable(id, None, false)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code().as_str(), "INVALID_ARGUMENT");
+    assert!(error.user_message().contains("可访问"));
+    assert_eq!(svc.list().await.unwrap().len(), 1);
+    assert!(dir.path().is_dir());
+}
+
+#[tokio::test]
+async fn unavailable_remove_rechecks_status_after_filesystem_probe() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let db = Arc::new(Db::open_in_memory().unwrap());
+    let uow: Arc<dyn StorageLocationUoW> = Arc::new(SqliteStorageUoW::new(db.clone()));
+    let setup = StorageLocationService::new(uow.clone());
+    let id = setup
+        .add_local("待恢复绑定".into(), dir.path())
+        .await
+        .unwrap();
+    uow.run(&|tx| {
+        let Some(mut location) = tx.load_location(id)? else {
+            return Ok(());
+        };
+        location.status = StorageStatus::Missing;
+        tx.save_location(&location)
+    })
+    .unwrap();
+    let svc = StorageLocationService::with_probe(
+        uow,
+        Arc::new(ReconnectDuringProbe {
+            uow: Arc::new(SqliteStorageUoW::new(db.clone())),
+            id,
+        }),
+    );
+
+    let error = svc
+        .remove_local_if_still_unavailable(id, None, false)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code().as_str(), "INVALID_ARGUMENT");
+    assert!(error.user_message().contains("状态已变化"));
+    let locations = setup.list().await.unwrap();
+    assert_eq!(locations.len(), 1);
+    assert_eq!(locations[0].status, StorageStatus::Connected);
+    assert!(dir.path().is_dir());
+}
+
+#[tokio::test]
+async fn offline_duplicate_remove_requires_current_binding_code_and_expands_collisions() {
+    let base = tempfile::TempDir::new().unwrap();
+    let first_root = base.path().join("first");
+    let second_root = base.path().join("second");
+    std::fs::create_dir(&first_root).unwrap();
+    std::fs::create_dir(&second_root).unwrap();
+    let db = Arc::new(Db::open_in_memory().unwrap());
+    let svc = service(&db);
+    svc.add_local("同名目录".into(), &first_root).await.unwrap();
+    svc.add_local("同名目录".into(), &second_root)
+        .await
+        .unwrap();
+    let first_id: haven_domain::ids::StorageLocationId =
+        "00000000-0000-7000-8000-1111ABCD1234".parse().unwrap();
+    let second_id: haven_domain::ids::StorageLocationId =
+        "00000000-0000-7000-8001-2222ABCD1234".parse().unwrap();
+    let uow = SqliteStorageUoW::new(db.clone());
+    uow.run(&|tx| {
+        let mut locations = tx.load_all()?;
+        for location in &locations {
+            tx.delete_location(location.id)?;
+        }
+        for (location, id) in locations.iter_mut().zip([first_id, second_id]) {
+            location.id = id;
+            location.status = StorageStatus::Missing;
+            tx.save_location(location)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    std::fs::remove_dir_all(&first_root).unwrap();
+    std::fs::remove_dir_all(&second_root).unwrap();
+
+    let wrong_code = svc
+        .remove_local_if_still_unavailable(first_id, Some("ABCD1234"), false)
+        .await
+        .unwrap_err();
+    assert_eq!(wrong_code.code().as_str(), "STORAGE_LOCATION_ID_MISMATCH");
+    assert_eq!(svc.list().await.unwrap().len(), 2);
+
+    let full_code = first_id.to_string().replace('-', "").to_ascii_uppercase();
+    svc.remove_local_if_still_unavailable(first_id, Some(&full_code), false)
+        .await
+        .unwrap();
+    let remaining = svc.list().await.unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].id, second_id);
+}
+
+#[tokio::test]
+async fn remove_after_picker_confirmation_rejects_a_path_stale_after_rebind() {
+    let base = tempfile::TempDir::new().unwrap();
+    let old_root = base.path().join("old");
+    let new_root = base.path().join("new");
+    std::fs::create_dir(&old_root).unwrap();
+    std::fs::create_dir(&new_root).unwrap();
+    let db = Arc::new(Db::open_in_memory().unwrap());
+    let svc = service(&db);
+    let id = svc.add_local("同名目录".into(), &old_root).await.unwrap();
+    svc.rebind_local(id, &new_root).await.unwrap();
+
+    let stale = svc
+        .remove_local_after_picker_confirmation(id, &old_root, false)
+        .await
+        .unwrap_err();
+    assert_eq!(stale.code().as_str(), "INVALID_ARGUMENT");
+    assert_eq!(svc.list().await.unwrap().len(), 1);
+
+    svc.remove_local_after_picker_confirmation(id, &new_root, false)
+        .await
+        .unwrap();
+    assert!(svc.list().await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -666,7 +870,7 @@ async fn disconnect_marks_resources_unavailable_but_keeps_user_data() {
 
 // ---- 审阅修复测试（P0-5 事务回滚 / P1-6 排己 / P1-7 UNC 拒绝 + Missing 资源标记）----
 
-use haven_application::services::storage_location::{StorageLocationUoW, StorageTxPorts};
+use haven_application::services::storage_location::StorageTxPorts;
 use haven_common::AppError;
 use haven_domain::enums::Availability;
 
@@ -1842,7 +2046,7 @@ async fn rebind_rejects_drive_relative_reinterpretation_locator() {
 use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use haven_application::services::storage_location::{DefaultRootProbe, ProbeOutcome, RootProbe};
+use haven_application::services::storage_location::DefaultRootProbe;
 
 /// 测试用 probe：可注入 hook（在 probe 与短事务复核之间确定性执行 disconnect/rebind），
 /// 并跟踪内层 DefaultRootProbe 的 FS canonicalize/read_dir 调用次数（证明预拒绝零 FS）。

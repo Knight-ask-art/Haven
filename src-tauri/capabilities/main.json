@@ -33,6 +33,8 @@
     "allow-storage-location-list",
     "allow-storage-location-pick-local-directory",
     "allow-storage-location-rebind-local-directory",
+    "allow-storage-location-verify-local-directory",
+    "allow-storage-location-rename",
     "allow-storage-location-disconnect",
     "allow-storage-location-remove",
     "allow-agent-capability-manifest-get",
