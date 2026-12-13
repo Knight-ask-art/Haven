@@ -92,11 +92,12 @@ jobs:
               lines='\n'.join(logs).splitlines()
           else:
               lines=result.stdout.splitlines()
+          lines = [re.sub(r'\x1b\[[0-9;]*m', '', line) for line in lines]
           selected=set()
           for i,line in enumerate(lines):
-              if re.search(r'^(?:.*?Z )?(?:error(?:\[.+?\])?:|.*?panicked at |.*?test result: FAILED|.*?##\[error\])',line,re.I):
+              if re.search(r'\berror(?:\[.+?\])?:|panicked at |test result: FAILED|##\[error\]',line,re.I):
                   selected.update(range(max(i-1,0),min(i+11,len(lines))))
-          tail='\n'.join([lines[i] for i in sorted(selected)[-220:]]+lines[-15:])
+          tail='\n'.join([lines[i] for i in sorted(selected)[-220:]])
           evidence=tempfile.mkdtemp(prefix='haven-native-diagnostic-')
           artifact=subprocess.run(['gh','run','download',run,'--repo',repo,'--name',f'pr75-windows-native-{run}','--dir',evidence],capture_output=True,text=True)
           if artifact.returncode == 0:
