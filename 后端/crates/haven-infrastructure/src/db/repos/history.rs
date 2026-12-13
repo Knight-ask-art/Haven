@@ -10,7 +10,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 use haven_common::AppError;
-use haven_domain::contracts::HistoryRepository;
+use haven_domain::contracts::{HistoryPageDirection, HistoryRepository};
 use haven_domain::entities::HistoryEntry;
 use haven_domain::ids::{EditionId, HistoryEntryId, MediaItemId, WorkId};
 
@@ -149,6 +149,42 @@ impl HistoryRepository for SqliteHistoryRepository {
             .map_err(map_db_error("查询最近历史失败"))
     }
 
+    async fn recent_cursor(
+        &self,
+        limit: u32,
+        last_active_at: haven_common::UtcMillis,
+        id: HistoryEntryId,
+        direction: HistoryPageDirection,
+    ) -> Result<Vec<HistoryEntry>, AppError> {
+        let conn = self.db.lock();
+        let (predicate, order) = match direction {
+            HistoryPageDirection::After => ("<", "DESC"),
+            // Query the nearest preceding entries then reverse them to the
+            // canonical descending order expected by every client.
+            HistoryPageDirection::Before => (">", "ASC"),
+        };
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT {SELECT_COLUMNS} FROM history_entries
+                 WHERE (last_active_at, id) {predicate} (?1, ?2)
+                 ORDER BY last_active_at {order}, id {order} LIMIT ?3"
+            ))
+            .map_err(map_db_error("查询历史分页失败"))?;
+        let rows = stmt
+            .query_map(
+                rusqlite::params![last_active_at.0, id.to_string(), limit],
+                row_to_history_entry,
+            )
+            .map_err(map_db_error("查询历史分页失败"))?;
+        let mut entries = rows
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(map_db_error("查询历史分页失败"))?;
+        if direction == HistoryPageDirection::Before {
+            entries.reverse();
+        }
+        Ok(entries)
+    }
+
     async fn clear_all(&self) -> Result<(), AppError> {
         let conn = self.db.lock();
         conn.execute("DELETE FROM history_entries", [])
@@ -241,6 +277,7 @@ mod tests {
             other.last_active_at = haven_common::UtcMillis(2_000 + counter);
             repo.save(&other).await.unwrap();
         }
+        assert_eq!(repo.recent_page(201, 0).await.unwrap().len(), 201);
         let older = repo.recent_page(200, 200).await.unwrap();
         assert_eq!(older[0].id, first.id);
         assert!(repo.delete(first.id).await.unwrap());
@@ -251,6 +288,94 @@ mod tests {
                 .unwrap(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn history_keyset_pages_use_timestamp_and_id_boundaries_during_updates() {
+        let db = Arc::new(Db::open_in_memory().unwrap());
+        let repo = SqliteHistoryRepository::new(db.clone());
+        let mut entries = Vec::new();
+        for _ in 0..203 {
+            let (work, edition, media) = seed_chain(&db);
+            let mut entry = sample_entry(work, edition, media);
+            entry.last_active_at = haven_common::UtcMillis(10_000);
+            repo.save(&entry).await.unwrap();
+            entries.push(entry);
+        }
+
+        let first_page = repo.recent_page(200, 0).await.unwrap();
+        assert_eq!(first_page.len(), 200);
+        let boundary = first_page.last().unwrap();
+        let moved = repo
+            .recent_cursor(
+                201,
+                boundary.last_active_at,
+                boundary.id,
+                HistoryPageDirection::After,
+            )
+            .await
+            .unwrap();
+        // AppState dispatches through the composite repository. Testing
+        // just the concrete history DAO would miss a disconnected adapter.
+        let ports = crate::db::repos::SqliteRepositories::new(db.clone());
+        let from_app = HistoryRepository::recent_cursor(
+            &ports,
+            201,
+            boundary.last_active_at,
+            boundary.id,
+            HistoryPageDirection::After,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            from_app.iter().map(|e| e.id).collect::<Vec<_>>(),
+            moved.iter().map(|e| e.id).collect::<Vec<_>>()
+        );
+        assert_eq!(moved.len(), 3);
+        assert!(
+            first_page
+                .iter()
+                .all(|entry| !moved.iter().any(|row| row.id == entry.id))
+        );
+
+        // A record that moves to the top after page one was read cannot be
+        // returned again below the saved (time, ID) boundary.
+        let moved_entry = moved[0].clone();
+        let mut refreshed = moved_entry.clone();
+        refreshed.last_active_at = haven_common::UtcMillis(20_000);
+        repo.save(&refreshed).await.unwrap();
+        let (work, edition, media) = seed_chain(&db);
+        let mut inserted = sample_entry(work, edition, media);
+        inserted.last_active_at = haven_common::UtcMillis(30_000);
+        repo.save(&inserted).await.unwrap();
+        let next_page = repo
+            .recent_cursor(
+                201,
+                boundary.last_active_at,
+                boundary.id,
+                HistoryPageDirection::After,
+            )
+            .await
+            .unwrap();
+        assert!(next_page.iter().all(|entry| entry.id != moved_entry.id));
+        assert!(next_page.iter().all(|entry| entry.id != inserted.id));
+
+        // Before uses the closest preceding entries and returns them in the
+        // same descending order as the first page, including same-time IDs.
+        let previous = repo
+            .recent_cursor(
+                200,
+                moved[0].last_active_at,
+                moved[0].id,
+                HistoryPageDirection::Before,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            previous.iter().map(|entry| entry.id).collect::<Vec<_>>(),
+            first_page.iter().map(|entry| entry.id).collect::<Vec<_>>(),
+        );
+        assert_eq!(entries.len(), 203);
     }
 
     #[tokio::test]

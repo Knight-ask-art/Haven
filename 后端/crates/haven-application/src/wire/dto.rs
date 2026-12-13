@@ -1121,6 +1121,10 @@ pub struct HistoryEntryDto {
     pub edition_id: String,
     pub started_at: String,
     pub last_active_at: String,
+    /// Exact UTC milliseconds for stable history keyset cursors. The display
+    /// field above is RFC3339 formatted to whole seconds and is not a cursor.
+    #[ts(type = "number")]
+    pub last_active_at_ms: i64,
     pub completed_at: Option<String>,
     /// 精确指向此历史条目的消费目标；绝不能从同一 Work 的首集或当前卡片投影推断。
     pub primary_action: Option<PrimaryActionDto>,
@@ -1129,7 +1133,8 @@ pub struct HistoryEntryDto {
 }
 
 /// `history_list` 请求（契约 §23.1）：最近活跃历史。
-/// `limit` 为 None 时由后端取默认上限（MAX_LIMIT）。
+/// `limit` 为 None 时由后端取默认上限；旧 offset 与新 keyset cursor 并存。
+/// `direction: after` 且无 cursor 表示稳定分页的首屏；缺省方向保留旧 offset 行为。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, rename_all = "camelCase")]
@@ -1137,6 +1142,31 @@ pub struct HistoryListRequest {
     pub limit: Option<u32>,
     #[ts(optional)]
     pub offset: Option<u32>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub cursor: Option<HistoryPageCursorDto>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub direction: Option<HistoryPageDirectionDto>,
+}
+
+/// Stable `(lastActiveAt, historyEntryId)` boundary for history keyset pages.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct HistoryPageCursorDto {
+    /// Exact UTC milliseconds (not the second-precision display timestamp).
+    #[ts(type = "number")]
+    pub last_active_at: i64,
+    pub history_entry_id: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, rename_all = "snake_case")]
+pub enum HistoryPageDirectionDto {
+    After,
+    Before,
 }
 
 /// 搜索历史条目（V02-SETTINGS-PRIVACY-DATA-007）。
@@ -1469,6 +1499,27 @@ mod tests {
         let paged: ProgressRecentRequest =
             serde_json::from_str(r#"{"limit":200,"offset":400}"#).expect("分页请求应可读取");
         assert_eq!(paged.offset, Some(400));
+    }
+
+    #[test]
+    fn history_list_request_keeps_legacy_offset_and_accepts_stable_cursor() {
+        let legacy: HistoryListRequest = serde_json::from_str(r#"{"limit":200,"offset":200}"#)
+            .expect("legacy history request remains readable");
+        assert_eq!(legacy.offset, Some(200));
+        assert!(legacy.cursor.is_none());
+        assert!(legacy.direction.is_none());
+
+        let paged: HistoryListRequest = serde_json::from_str(
+            r#"{"limit":201,"cursor":{"lastActiveAt":1700000000123,"historyEntryId":"0196f0d2-0000-7000-8000-000000000001"},"direction":"after"}"#,
+        )
+        .expect("stable keyset boundary should deserialize");
+        let cursor = paged.cursor.expect("cursor present");
+        assert_eq!(cursor.last_active_at, 1_700_000_000_123);
+        assert_eq!(
+            cursor.history_entry_id,
+            "0196f0d2-0000-7000-8000-000000000001"
+        );
+        assert_eq!(paged.direction, Some(HistoryPageDirectionDto::After));
     }
 
     #[test]

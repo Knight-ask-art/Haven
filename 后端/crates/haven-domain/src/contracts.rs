@@ -565,9 +565,23 @@ pub trait HistoryRepository: Send + Sync {
             false,
         ))
     }
+    /// Stable keyset page ordered by `(last_active_at DESC, id DESC)`.
+    async fn recent_cursor(
+        &self,
+        limit: u32,
+        last_active_at: haven_common::UtcMillis,
+        id: HistoryEntryId,
+        direction: HistoryPageDirection,
+    ) -> Result<Vec<HistoryEntry>, AppError>;
     /// 清空全部历史（`history_clear`；单条 DELETE 语句原子，无 10k 上限问题）。
     async fn clear_all(&self) -> Result<(), AppError>;
     async fn delete(&self, id: HistoryEntryId) -> Result<bool, AppError>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryPageDirection {
+    After,
+    Before,
 }
 
 /// 搜索历史契约（V02-SETTINGS-PRIVACY-DATA-007）。

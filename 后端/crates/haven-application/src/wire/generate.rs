@@ -61,6 +61,8 @@ pub fn generate_wire_bindings() -> String {
         ProgressMarkCompletedRequest::export_to_string(&config).unwrap(),
         ProgressSaveResult::export_to_string(&config).unwrap(),
         HistoryEntryDto::export_to_string(&config).unwrap(),
+        HistoryPageCursorDto::export_to_string(&config).unwrap(),
+        HistoryPageDirectionDto::export_to_string(&config).unwrap(),
         HistoryListRequest::export_to_string(&config).unwrap(),
         SearchHistoryEntryDto::export_to_string(&config).unwrap(),
         SearchHistoryListRequest::export_to_string(&config).unwrap(),

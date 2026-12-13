@@ -48,6 +48,7 @@ function history(n: number): HistoryEntryDto {
   return {
     historyEntryId: id(n+10), mediaItemId: id(n+20), workId: id(n), editionId: id(n+30),
     startedAt: time, lastActiveAt: time, completedAt: null, progress: null, primaryAction: null,
+    lastActiveAtMs: Date.parse(time),
   }
 }
 function marker(n: number, title: string): MarkerDto {
@@ -99,7 +100,7 @@ describe("E05 protects proven metadata without losing real history or bookmarks"
     expect(missing).toBeTruthy()
     expect(screen.queryByText("暂无浏览记录")).toBeNull()
     expect(screen.queryByText(indexFailure)).toBeNull()
-    expect(ipc.historyList).toHaveBeenCalledExactlyOnceWith({ limit: 200 })
+    expect(ipc.historyList).toHaveBeenCalledExactlyOnceWith({ limit: 201, direction: "after" })
     expect(ipc.libraryList.mock.calls.map(([request]) => request.cursor)).toEqual([null, "synthetic-tail"])
   })
 

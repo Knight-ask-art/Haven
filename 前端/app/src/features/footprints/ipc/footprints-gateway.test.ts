@@ -20,7 +20,7 @@ vi.mock("@/lib/havenState", () => ({
   getStoredFavoriteIds: mocks.getStoredFavoriteIds,
 }))
 
-import { getContinueFootprintItems, getFavoriteFootprintItems, getRecentActivityFootprintItems } from "./footprints-gateway"
+import { getContinueFootprintItems, getFavoriteFootprintItems, getRecentActivityFootprintItems, getRecentActivityHistoryPage } from "./footprints-gateway"
 
 function workCard(): WorkCardDto {
   return {
@@ -92,6 +92,74 @@ describe("footprints gateway runtime boundary", () => {
     mocks.getHavenClient.mockReturnValue({ libraryList })
     expect((await getFavoriteFootprintItems()).map((item) => item.id)).toEqual(["old-favorite"])
     expect(libraryList.mock.calls[1][0].cursor).toBe("next")
+  })
+
+  it("requests one extra history row and returns a stable time plus ID boundary", async () => {
+    mocks.getHavenClientMode.mockReturnValue("tauri")
+    const card = workCard()
+    const rows = Array.from({ length: 201 }, (_, index) => ({
+      historyEntryId: `history-${index}`,
+      mediaItemId: `media-${index}`,
+      workId: card.workId,
+      editionId: "edition-1",
+      startedAt: "2026-09-06T00:00:00.000Z",
+      lastActiveAt: "2026-09-06T00:00:00Z",
+      lastActiveAtMs: 1_788_652_800_123,
+      completedAt: null,
+      primaryAction: null,
+      progress: null,
+    }))
+    const historyList = vi.fn().mockResolvedValue(rows)
+    mocks.getHavenClient.mockReturnValue({ historyList, libraryList: vi.fn().mockResolvedValue(page([card])) })
+
+    const result = await getRecentActivityHistoryPage(null)
+
+    expect(historyList).toHaveBeenCalledExactlyOnceWith({ limit: 201, direction: "after" })
+    expect(result.items).toHaveLength(200)
+    expect(result.hasMore).toBe(true)
+    expect(result.nextCursor).toEqual({ lastActiveAt: rows[199].lastActiveAtMs, historyEntryId: "history-199" })
+  })
+
+  it("skips entries that move across the saved boundary and scans for the next distinct row", async () => {
+    mocks.getHavenClientMode.mockReturnValue("tauri")
+    const card = workCard()
+    const entry = (index: number, lastActiveAtMs = 1_788_652_800_123) => ({
+      historyEntryId: `history-${String(index).padStart(4, "0")}`,
+      mediaItemId: `media-${index}`,
+      workId: card.workId,
+      editionId: "edition-1",
+      startedAt: "2026-09-06T00:00:00.000Z",
+      lastActiveAt: "2026-09-06T00:00:00Z",
+      lastActiveAtMs,
+      completedAt: null,
+      primaryAction: null,
+      progress: null,
+    })
+    const firstRows = Array.from({ length: 201 }, (_, index) => entry(200 - index))
+    const laterRows = Array.from({ length: 200 }, (_, index) => entry(400 - index, 1_788_652_800_000))
+    const historyList = vi.fn()
+      .mockResolvedValueOnce(firstRows)
+      .mockResolvedValueOnce([...laterRows, entry(100, 1_788_652_800_000)])
+      .mockResolvedValueOnce([entry(0, 1_788_652_800_000)])
+    mocks.getHavenClient.mockReturnValue({ historyList, libraryList: vi.fn().mockResolvedValue(page([card])) })
+
+    const firstPage = await getRecentActivityHistoryPage(null)
+    const nextPage = await getRecentActivityHistoryPage(firstPage.nextCursor, firstPage.items.map((item) => item.id))
+
+    expect(nextPage.items).toHaveLength(200)
+    expect(nextPage.items.some((item) => item.id === "history-0100")).toBe(false)
+    expect(nextPage.hasMore).toBe(true)
+    expect(nextPage.nextCursor?.historyEntryId).toBe("history-0201")
+    expect(historyList).toHaveBeenCalledTimes(3)
+    expect(historyList.mock.calls[2]?.[0]).toMatchObject({ cursor: expect.objectContaining({ historyEntryId: "history-0100", lastActiveAt: 1_788_652_800_000 }) })
+  })
+
+  it("keeps the legacy offset-based historyList API available", async () => {
+    mocks.getHavenClientMode.mockReturnValue("tauri")
+    const historyList = vi.fn().mockResolvedValue([])
+    mocks.getHavenClient.mockReturnValue({ historyList, libraryList: vi.fn().mockResolvedValue(page([])) })
+    await expect(getRecentActivityFootprintItems(200)).resolves.toEqual([])
+    expect(historyList).toHaveBeenCalledExactlyOnceWith({ limit: 200, offset: 200 })
   })
 
   it("reads past duplicate progress rows before limiting Continue works", async () => {

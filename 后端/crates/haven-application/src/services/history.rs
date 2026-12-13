@@ -183,6 +183,35 @@ impl HistoryService {
         self.to_dtos(entries).await
     }
 
+    pub async fn recent_cursor(
+        &self,
+        limit: u32,
+        last_active_at: haven_common::UtcMillis,
+        id: HistoryEntryId,
+        direction: haven_domain::contracts::HistoryPageDirection,
+    ) -> Result<Vec<HistoryEntryDto>, AppError> {
+        let entries = self
+            .ports
+            .as_history()
+            .recent_cursor(
+                limit.min(crate::services::library::MAX_LIMIT + 1),
+                last_active_at,
+                id,
+                direction,
+            )
+            .await?;
+        self.to_dtos(entries).await
+    }
+
+    pub async fn recent_cursor_start(&self, limit: u32) -> Result<Vec<HistoryEntryDto>, AppError> {
+        let entries = self
+            .ports
+            .as_history()
+            .recent_page(limit.min(crate::services::library::MAX_LIMIT + 1), 0)
+            .await?;
+        self.to_dtos(entries).await
+    }
+
     pub async fn delete(&self, id: HistoryEntryId) -> Result<bool, AppError> {
         self.ports.as_history().delete(id).await
     }
@@ -204,8 +233,8 @@ impl HistoryService {
         if entries.is_empty() {
             return Ok(Vec::new());
         }
-        // `history_list` can return up to MAX_LIMIT rows. Resolve the content
-        // chain in bounded batch queries instead of reintroducing an N+1 query
+        // `history_list` can return MAX_LIMIT + 1 rows for the pagination
+        // sentinel. Resolve the content chain in bounded batches to avoid an N+1 query
         // path merely to preserve each historical item's action identity.
         let work_ids: Vec<_> = entries
             .iter()
@@ -260,6 +289,7 @@ fn to_dto(
         edition_id: entry.edition_id.to_string(),
         started_at: utc_millis_to_rfc3339(entry.started_at),
         last_active_at: utc_millis_to_rfc3339(entry.last_active_at),
+        last_active_at_ms: entry.last_active_at.0,
         completed_at: entry.completed_at.map(utc_millis_to_rfc3339),
         primary_action: match (media_item, edition) {
             (Some(media_item), Some(edition)) if media_item.edition_id == edition.id => {
@@ -499,6 +529,40 @@ mod tests {
         }
         async fn recent(&self, _limit: u32) -> Result<Vec<HistoryEntry>, AppError> {
             Ok(self.entries.lock().unwrap().clone())
+        }
+        async fn recent_cursor(
+            &self,
+            limit: u32,
+            last_active_at: haven_common::UtcMillis,
+            id: HistoryEntryId,
+            direction: haven_domain::contracts::HistoryPageDirection,
+        ) -> Result<Vec<HistoryEntry>, AppError> {
+            let boundary = (last_active_at.0, id.to_string());
+            let key = |e: &HistoryEntry| (e.last_active_at.0, e.id.to_string());
+            let before = direction == haven_domain::contracts::HistoryPageDirection::Before;
+            let mut rows: Vec<_> = self
+                .entries
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|e| {
+                    if before {
+                        key(e) > boundary
+                    } else {
+                        key(e) < boundary
+                    }
+                })
+                .cloned()
+                .collect();
+            rows.sort_by_key(key);
+            if !before {
+                rows.reverse();
+            }
+            rows.truncate(limit as usize);
+            if before {
+                rows.reverse();
+            }
+            Ok(rows)
         }
         async fn clear_all(&self) -> Result<(), AppError> {
             self.entries.lock().unwrap().clear();
