@@ -28,7 +28,7 @@ on:
       lifecycle_mode:
         description: 'Installer lifecycle on an isolated Windows profile'
         type: choice
-        options: [none, legacy, upgrade, failure, msi, reinstall, crash, soak, standard, vm-prerequisites]
+        options: [none, legacy, upgrade, failure, msi, reinstall, crash, soak, standard, vm-prerequisites, desktop10, desktop11]
         default: none
       windows_runner:
         description: 'Windows native acceptance OS/architecture'
@@ -152,9 +152,75 @@ jobs:
                          text=True, input=json.dumps(payload), stdout=subprocess.DEVNULL, check=True)
           PY
 
+  windows-desktop-guest:
+    name: Upgrade in disposable Windows desktop (${{ inputs.lifecycle_mode }})
+    if: github.event_name == 'workflow_dispatch' && inputs.windows_acceptance_only && inputs.diagnose_run_id == '' && (inputs.lifecycle_mode == 'desktop10' || inputs.lifecycle_mode == 'desktop11')
+    runs-on: ubuntu-latest
+    timeout-minutes: 85
+    permissions:
+      contents: read
+      actions: read
+      checks: write
+    env:
+      TARGET_WINDOWS: ${{ inputs.lifecycle_mode == 'desktop11' && '11' || '10' }}
+      PACKAGE_RUN: ${{ inputs.reuse_candidate_run_id }}
+    steps:
+      - name: Checkout test scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: harness
+          persist-credentials: false
+      - name: Checkout CLI and migrations from the exact application revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: app
+          ref: ${{ inputs.application_commit }}
+          persist-credentials: false
+      - name: Check PowerShell syntax and evidence checks
+        shell: pwsh
+        run: |
+          $parseErrors = $null
+          $path = (Resolve-Path 'harness/tools/windows-acceptance/desktop/guest.ps1').Path
+          [void][Management.Automation.Language.Parser]::ParseFile($path, [ref]$null, [ref]$parseErrors)
+          if ($parseErrors.Count) { throw ($parseErrors | Out-String) }
+          python3 harness/tools/windows-acceptance/desktop/test_validation.py
+      - name: Retrieve installer pair, previous release and isolated Python runtime
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          [[ "$HAVEN_APPLICATION_COMMIT" =~ ^[a-f0-9]{40}$ && "$PACKAGE_RUN" =~ ^[0-9]+$ ]]
+          [[ "$(git -C app rev-parse HEAD)" == "$HAVEN_APPLICATION_COMMIT" ]]
+          root="$RUNNER_TEMP/haven-guest"
+          mkdir -p "$root"/{candidate,legacy} "$RUNNER_TEMP/haven-desktop"
+          echo fetching-validated-inputs > "$RUNNER_TEMP/haven-desktop/stage.txt"
+          gh release download v0.1.0 -R "$GITHUB_REPOSITORY" -p 'Haven_0.1.0_x64-setup.exe' -D "$root/legacy"
+          gh run download "$PACKAGE_RUN" -R "$GITHUB_REPOSITORY" --name "haven-release-candidate-X64-$PACKAGE_RUN" --dir "$root/candidate"
+          curl -fsSL --max-time 180 --retry 2 --proto '=https' --proto-redir '=https' \
+            https://api.nuget.org/v3-flatcontainer/python/3.12.10/python.3.12.10.nupkg -o "$root/python.nupkg"
+      - name: Verify hashes and stage only the required guest files
+        run: |
+          echo preparing-oem > "$RUNNER_TEMP/haven-desktop/stage.txt"
+          python3 harness/tools/windows-acceptance/desktop/prepare.py
+      - name: Install official Enterprise Evaluation and run the packaged native upgrade test
+        run: bash harness/tools/windows-acceptance/desktop/boot.sh
+      - name: Validate guest evidence and attach a scoped result
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 harness/tools/windows-acceptance/desktop/collect.py
+      - name: Preserve only scoped JSON and test screenshots
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: haven-win${{ env.TARGET_WINDOWS }}-x64-upgrade-${{ github.run_id }}
+          path: ${{ runner.temp }}/haven-desktop
+          if-no-files-found: error
+          retention-days: 30
+
   windows-lifecycle:
     name: Windows package validation (${{ inputs.lifecycle_mode }})
-    if: github.event_name == 'workflow_dispatch' && inputs.windows_acceptance_only && inputs.diagnose_run_id == '' && inputs.lifecycle_mode != 'none' && inputs.lifecycle_mode != 'vm-prerequisites'
+    if: github.event_name == 'workflow_dispatch' && inputs.windows_acceptance_only && inputs.diagnose_run_id == '' && inputs.lifecycle_mode != 'none' && inputs.lifecycle_mode != 'vm-prerequisites' && !startsWith(inputs.lifecycle_mode, 'desktop')
     runs-on: ${{ inputs.windows_runner || 'windows-latest' }}
     timeout-minutes: ${{ inputs.lifecycle_mode == 'soak' && 90 || 30 }}
     permissions:

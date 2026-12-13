@@ -612,9 +612,30 @@ def main():
     parser.add_argument("--legacy", type=Path)
     parser.add_argument("--packages", type=Path)
     parser.add_argument("--checkout", type=Path)
+    parser.add_argument("--disposable-guest", action="store_true")
     args = parser.parse_args()
-    require(sys.platform == "win32" and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted",
-            "Run only on an isolated GitHub-hosted Windows runner")
+    require(sys.platform == "win32", "Windows is required")
+    if args.disposable_guest:
+        # Never relax the hosted-runner condition on ordinary workstations.
+        # The harness is staged only in the disposable install's OEM tree.
+        import winreg
+        oem = Path(r"C:\OEM")
+        require(Path(__file__).resolve().is_relative_to(oem) and args.checkout.resolve() == oem,
+                "Expected the ephemeral OEM staging tree")
+        require(re.fullmatch("[a-f0-9]{40}", args.source)
+                and os.getenv("HAVEN_DISPOSABLE_DESKTOP") == args.source
+                and (oem / "source.txt").read_text("ascii").strip() == args.source,
+                "Missing exact disposable guest scope")
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\BIOS") as key:
+            machine = " ".join(winreg.QueryValueEx(key, field)[0]
+                               for field in ("SystemManufacturer", "SystemProductName"))
+        require(re.search(r"QEMU|Standard PC \((?:Q35|i440FX)|Bochs", machine, re.I),
+                "Desktop acceptance requires a disposable QEMU guest")
+        require(Path(os.environ["RUNNER_TEMP"]).resolve().is_relative_to(
+                Path(os.environ["TEMP"]).resolve()), "Test storage must use the temporary profile")
+    else:
+        require(os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted",
+                "Run only on an isolated GitHub-hosted Windows runner")
     args.out.mkdir(parents=True, exist_ok=True)
     session = Lifecycle(args)
     try:
