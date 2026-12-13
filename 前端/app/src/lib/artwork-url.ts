@@ -24,22 +24,28 @@ export function controlledResourceUri(contentUri: string | null | undefined): st
  */
 export function artworkRequestUri(posterUri: string | null | undefined): string {
   if (!posterUri) return ""
-  if (!posterUri.startsWith("haven://artwork/")) {
-    // Desktop artwork must go through an app-owned authority. Keep legacy demo
-    // URLs untouched in browsers, where callers opt into external artwork.
-    if (isTauriRuntime() && isUncontrolledImageAddress(posterUri)) return ""
-    return posterUri
+  if (posterUri.startsWith("haven://artwork/")) {
+    const id = posterUri.slice("haven://artwork/".length)
+    if (!/^[A-Za-z0-9_-]+$/.test(id)) return ""
+    return controlledResourceUri(`haven-resource://artwork/${id}`)
   }
-  const id = posterUri.slice("haven://artwork/".length)
-  if (!id || !/^[A-Za-z0-9_-]+$/.test(id)) return ""
-  return controlledResourceUri(`haven-resource://artwork/${id}`)
+  // Windows and other platforms must use their own custom-protocol format.
+  if (isControlledArtworkRequest(posterUri)) {
+    const canonical = posterUri.replace(/^http:\/\/haven-resource\.artwork\//i, "haven-resource://artwork/")
+    return isTauriRuntime() ? controlledResourceUri(canonical) : posterUri
+  }
+  if (isLocalArtworkUri(posterUri)) return posterUri
+  // Browser demos can opt into external art. Desktop DTOs are untrusted.
+  return isTauriRuntime() ? "" : posterUri
 }
 
-function isUncontrolledImageAddress(value: string): boolean {
-  if (isControlledArtworkRequest(value)) return false
-  return /^https?:/i.test(value)
-    || value.startsWith("//")
-    || value.includes("\\")
+export function isLocalArtworkUri(value: string): boolean {
+  // Browsers strip some controls before interpreting a URL. Reject them
+  // before checking for a single root-relative slash.
+  if (/[\u0000-\u001f\u007f]/.test(value)) return false
+  return /^data:image\//i.test(value)
+    || value.startsWith("blob:")
+    || (value.startsWith("/") && !value.startsWith("//") && !value.includes("\\"))
 }
 
 /** True only for renderer image URLs handled by Haven's artwork resource authority. */
@@ -55,6 +61,7 @@ export function isControlledArtworkRequest(value: string): boolean {
 export function artworkSrcSet(posterUri: string | null | undefined): string | undefined {
   const base = artworkRequestUri(posterUri)
   if (!base || !isControlledArtworkRequest(base)) return undefined
+  const original = base.split("?")[0]
   const widths = [200, 400]
-  return widths.map((w) => `${base}?w=${w} ${w}w`).join(", ")
+  return widths.map((w) => `${original}?w=${w} ${w}w`).join(", ")
 }

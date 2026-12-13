@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react"
 
-import { artworkRequestUri, artworkSrcSet, controlledResourceUri, isControlledArtworkRequest } from "@/lib/artwork-url"
+import { artworkRequestUri, artworkSrcSet, isControlledArtworkRequest, isLocalArtworkUri } from "@/lib/artwork-url"
 import { isTauriRuntime } from "@/lib/ipc/runtime"
 import { defaultCoverPath, type DefaultCoverCategory } from "@/lib/default-cover"
 import { cn } from "@/lib/utils"
@@ -112,23 +112,10 @@ export function ArtworkImage({
 
 function normalizeArtworkSource(value: string | null | undefined, allowExternal: boolean): string | null {
   if (!value) return null
-  if (value.startsWith("haven://artwork/")) {
+  if (value.startsWith("haven://artwork/") || isControlledArtworkRequest(value)) {
     return artworkRequestUri(value) || null
   }
-  if (value.startsWith("haven-resource://artwork/")) {
-    if (!isControlledArtworkRequest(value)) return null
-    return controlledResourceUri(value)
-  }
-  if (isControlledArtworkRequest(value)) return value
-  if (/^data:image\//i.test(value) || value.startsWith("blob:")) return value
-  if (isSafePackagedImagePath(value)) return value
+  if (isLocalArtworkUri(value)) return value
   if (!isTauriRuntime() && allowExternal && /^https?:\/\//i.test(value)) return value
   return null
-}
-
-function isSafePackagedImagePath(value: string): boolean {
-  return value.startsWith("/")
-    && !value.startsWith("//")
-    && !value.includes("\\")
-    && !/[\u0000-\u001f\u007f]/.test(value)
 }

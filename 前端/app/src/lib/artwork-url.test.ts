@@ -67,6 +67,15 @@ describe("artworkRequestUri", () => {
       for (const uri of [
         "https://example.com/poster.jpg",
         "http://example.com/poster.jpg",
+        "  https://example.com/secret",
+        "h\tttps://example.com/secret",
+        "  //example.com/poster.jpg",
+        "/\n/example.com/poster.jpg",
+        "file:///c:/private.png",
+        "data:text/html,ignored",
+        "haven-resource://stream/video-id",
+        "https://haven-resource.artwork/foreign",
+        "ftp://example.com/image.png",
         "//example.com/poster.jpg",
         "\\evil.example.com\\poster.jpg",
         "\\\\example.com\\poster.jpg",
@@ -75,6 +84,17 @@ describe("artworkRequestUri", () => {
         expect(artworkRequestUri(uri), uri).toBe("")
       }
     })
+  })
+
+  it("does not duplicate size parameters when generating sizes from a controlled thumbnail", () => {
+    withTauriRuntime(() => withUserAgent("Windows NT", () => {
+      expect(artworkSrcSet("haven-resource://artwork/xyz?w=400")).toBe(
+        "http://haven-resource.artwork/xyz?w=200 200w, http://haven-resource.artwork/xyz?w=400 400w",
+      )
+      for (const uri of ["/covers/图 书.png", "blob:app-id", "data:image/png;base64,abc"]) {
+        expect(artworkRequestUri(uri)).toBe(uri)
+      }
+    }))
   })
 
   it("recognizes only exact controlled artwork authorities and supported variants", () => {

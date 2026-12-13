@@ -20,7 +20,7 @@ function deriveType(mediaTypes: WorkDetailHeaderDto["availableMediaTypes"], cate
 /** Maps only WorkDetailHeaderDto facts; editions are loaded by edition_list_by_work. */
 export function mapWorkDetailHeaderToMediaDetail(dto: WorkDetailHeaderDto): MediaDetailData {
   const progress = dto.progress?.progressRatio
-  const backdropUrl = artworkRequestUri(dto.backdropUri) || artworkRequestUri(dto.posterUri) || dto.backdropUri || ""
+  const backdropUrl = artworkRequestUri(dto.backdropUri) || artworkRequestUri(dto.posterUri)
   return {
     id: dto.workId,
     title: dto.title,

@@ -12,6 +12,7 @@ const mocks = vi.hoisted(() => ({
 vi.mock("@/lib/ipc/runtime", () => ({
   getHavenClient: mocks.getHavenClient,
   getHavenClientMode: mocks.getHavenClientMode,
+  isTauriRuntime: () => mocks.getHavenClientMode() === "tauri",
 }))
 
 vi.mock("@/lib/havenState", () => ({
@@ -29,7 +30,7 @@ function workCard(): WorkCardDto {
     description: null,
     categories: ["book"],
     availableMediaTypes: ["book"],
-    posterUri: "session://poster",
+    posterUri: "haven://artwork/poster",
     backdropUri: null,
     releaseYear: 2025,
     ratingValue: null,
@@ -74,7 +75,7 @@ describe("footprints gateway runtime boundary", () => {
         title: "真实作品",
         subtitle: "已收藏 · 图书",
         typeBadge: "图书",
-        imageUrl: "session://poster",
+        imageUrl: "haven-resource://artwork/poster",
         artworkCategory: "book",
       },
     ])
