@@ -4,6 +4,7 @@
 //! allowlisted remote source identity. It deliberately does not create
 //! History and does not know about the Tauri session registry.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -637,6 +638,34 @@ fn discover_local_subtitles(root: &Path, media_file: &Path) -> Vec<PreparedSubti
         return Vec::new();
     };
 
+    // When a longer sibling video exists with the same extension, subtitles
+    // whose stem clearly identifies that cut belong to it rather than to the
+    // shorter prefix match (for example `Film.Directors.Cut.zh.srt`).
+    let media_extension = media_file
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default();
+    let mut sibling_video_stems = HashSet::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_regular_file = entry.file_type().is_ok_and(|kind| kind.is_file());
+        if is_regular_file
+            && path
+                .extension()
+                .and_then(|value| value.to_str())
+                .is_some_and(|extension| extension.eq_ignore_ascii_case(media_extension))
+        {
+            if let Some(stem) = path.file_stem().and_then(|value| value.to_str()) {
+                if stem.len() > media_stem.len() && is_sibling_subtitle_stem(media_stem, stem) {
+                    sibling_video_stems.insert(stem.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return Vec::new();
+    };
     let mut candidates = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
@@ -662,6 +691,9 @@ fn discover_local_subtitles(root: &Path, media_file: &Path) -> Vec<PreparedSubti
             continue;
         };
         if !is_sibling_subtitle_stem(media_stem, candidate_stem) {
+            continue;
+        }
+        if candidate_has_longer_video_match(candidate_stem, &sibling_video_stems) {
             continue;
         }
         candidates.push((
@@ -690,6 +722,21 @@ fn discover_local_subtitles(root: &Path, media_file: &Path) -> Vec<PreparedSubti
             },
         )
         .collect()
+}
+
+fn candidate_has_longer_video_match(
+    candidate_stem: &str,
+    sibling_video_stems: &HashSet<String>,
+) -> bool {
+    let normalized_candidate = candidate_stem.to_ascii_lowercase();
+    sibling_video_stems.contains(&normalized_candidate)
+        || candidate_stem
+            .char_indices()
+            .filter_map(|(index, character)| {
+                (index > 0 && matches!(character, '.' | '_' | '-'))
+                    .then(|| candidate_stem[..index].to_ascii_lowercase())
+            })
+            .any(|prefix| sibling_video_stems.contains(&prefix))
 }
 
 fn subtitle_format_for_path(path: &Path) -> Option<SubtitleFormatDto> {
@@ -725,9 +772,27 @@ fn subtitle_language(media_stem: &str, candidate_stem: &str) -> Option<String> {
     let suffix = candidate_stem
         .get(media_stem.len()..)?
         .trim_start_matches(['.', '_', '-']);
-    let first = suffix.split(['.', '_']).next()?.to_ascii_lowercase();
-    Some(match first.as_str() {
-        "zh" | "zh-cn" | "chs" | "cht" => "zh-CN".to_owned(),
+    let first = suffix.split('.').next()?.split('_');
+    let mut parts = first.map(str::to_ascii_lowercase);
+    let language = parts.next()?;
+    let language = if language == "zh" {
+        match parts.next().as_deref() {
+            Some(region_or_script @ ("cn" | "tw" | "hk" | "hans" | "hant")) => {
+                format!("zh-{region_or_script}")
+            }
+            _ => language,
+        }
+    } else {
+        language
+    };
+    Some(match language.as_str() {
+        "zh" => "zh".to_owned(),
+        "zh-cn" => "zh-CN".to_owned(),
+        "chs" => "zh-Hans".to_owned(),
+        "zh-hans" => "zh-Hans".to_owned(),
+        "zh-tw" => "zh-TW".to_owned(),
+        "zh-hk" => "zh-HK".to_owned(),
+        "cht" | "zh-hant" => "zh-Hant".to_owned(),
         "en" | "eng" | "en-us" => "en".to_owned(),
         "ja" | "jpn" => "ja".to_owned(),
         "ko" | "kor" => "ko".to_owned(),
@@ -741,7 +806,9 @@ fn subtitle_language(media_stem: &str, candidate_stem: &str) -> Option<String> {
 
 fn subtitle_label(language: Option<&str>, index: usize) -> String {
     match language {
-        Some("zh-CN") => "中文".to_owned(),
+        Some("zh") => "中文".to_owned(),
+        Some("zh-Hans" | "zh-CN") => "简体中文".to_owned(),
+        Some("zh-Hant" | "zh-TW" | "zh-HK") => "繁體中文".to_owned(),
         Some("en") => "English".to_owned(),
         Some("ja") => "日本語".to_owned(),
         Some("ko") => "한국어".to_owned(),
@@ -1431,6 +1498,94 @@ mod tests {
             service.prepare(request(None)).await.unwrap().resource_id,
             first.id
         );
+    }
+
+    #[test]
+    fn subtitles_belong_to_the_longest_matching_sibling_video() {
+        let root = TempDir::new().unwrap();
+        let dir = root.path().canonicalize().unwrap();
+        for name in [
+            "影片.mkv",
+            "影片-extended.mkv",
+            "影片.Directors.Cut.MKV",
+            "影片_special.mp4",
+            "影片.srt",
+            "影片.en.vtt",
+            "影片.directors.cut.zh-TW.srt",
+            "影片.Directors.Cut.vtt",
+            "影片_special-jpn.srt",
+            "影片_More.srt",
+            "影片-extended.txt",
+            "影片-extended.en.srt",
+            "影片2.zh.srt",
+        ] {
+            std::fs::write(dir.join(name), "fixture").unwrap();
+        }
+        std::fs::create_dir(dir.join("影片_More.mkv")).unwrap();
+        let names = |name: &str| {
+            discover_local_subtitles(&dir, &dir.join(name))
+                .into_iter()
+                .map(|track| {
+                    track
+                        .canonical_file
+                        .file_name()
+                        .unwrap()
+                        .to_str()
+                        .unwrap()
+                        .to_owned()
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names("影片.mkv"),
+            [
+                "影片.en.vtt",
+                "影片.srt",
+                "影片_More.srt",
+                "影片_special-jpn.srt"
+            ]
+        );
+        assert_eq!(
+            names("影片.Directors.Cut.MKV"),
+            ["影片.Directors.Cut.vtt", "影片.directors.cut.zh-TW.srt"]
+        );
+        assert_eq!(names("影片-extended.mkv"), ["影片-extended.en.srt"]);
+        assert_eq!(names("影片_special.mp4"), ["影片_special-jpn.srt"]);
+        #[cfg(unix)]
+        {
+            let external = TempDir::new().unwrap();
+            std::fs::write(external.path().join("external.mkv"), b"outside").unwrap();
+            std::os::unix::fs::symlink(
+                external.path().join("external.mkv"),
+                dir.join("影片.Linked.Cut.mkv"),
+            )
+            .unwrap();
+            std::fs::write(dir.join("影片.Linked.Cut.zh.srt"), "subtitle").unwrap();
+            assert!(names("影片.mkv").contains(&"影片.Linked.Cut.zh.srt".to_owned()));
+        }
+    }
+
+    #[test]
+    fn local_subtitle_labels_distinguish_chinese_scripts_without_guessing_generic_zh() {
+        for (suffix, language, label) in [
+            ("zh", "zh", "中文"),
+            ("chs", "zh-Hans", "简体中文"),
+            ("CHT", "zh-Hant", "繁體中文"),
+            ("zh-Hans", "zh-Hans", "简体中文"),
+            ("zh-Hant", "zh-Hant", "繁體中文"),
+            ("zh-CN", "zh-CN", "简体中文"),
+            ("zh_TW", "zh-TW", "繁體中文"),
+            ("zh-HK.forced", "zh-HK", "繁體中文"),
+            ("zh_TW_forced", "zh-TW", "繁體中文"),
+            ("eng", "en", "English"),
+            ("en_forced", "en", "English"),
+        ] {
+            let actual = subtitle_language("movie", &format!("movie.{suffix}"));
+            assert_eq!(actual.as_deref(), Some(language), "{suffix}");
+            assert_eq!(subtitle_label(actual.as_deref(), 0), label);
+        }
+        assert_eq!(subtitle_language("movie", "movie.scenes"), None);
+        assert_eq!(subtitle_label(None, 1), "字幕 2");
     }
 
     #[tokio::test]

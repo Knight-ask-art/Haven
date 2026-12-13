@@ -2,6 +2,10 @@ import type { InitialPosition } from "@/features/progress/lib/restore-position"
 import { isLocator } from "@/features/progress/ipc/progress-gateway"
 import { videoSecondsToMilliseconds } from "./video-marker-position"
 
+export function canSwitchWithoutSavingProgress(status: "idle" | "opening" | "ready" | "retryable_error" | "terminal_error"): boolean {
+  return status === "retryable_error" || status === "terminal_error"
+}
+
 /** Explicit navigation intent after a verified same-episode source match.
  * This is not saved progress and never creates a fake bookmark.
  */

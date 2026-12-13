@@ -28,6 +28,7 @@ interface VideoControlsProps {
   selectedSubtitleId?: string | null
   subtitleLoading?: boolean
   subtitleError?: string | null
+  subtitleNotice?: string | null
   onPlayPause: () => void
   onSeek: (time: number, renderedKind: SeekTimelineKind) => void
   onVolumeChange: (vol: number) => void
@@ -82,6 +83,7 @@ export function VideoControls({
   selectedSubtitleId = null,
   subtitleLoading = false,
   subtitleError = null,
+  subtitleNotice = null,
   onPlayPause,
   onSeek,
   onVolumeChange,
@@ -129,6 +131,7 @@ export function VideoControls({
 
   return (
     <div 
+      inert={!showControls}
       className={cn(
         "absolute inset-0 z-30 flex flex-col justify-between p-6 select-none transition-opacity duration-300 pointer-events-none",
         showControls ? "opacity-100 pointer-events-auto" : "opacity-0"
@@ -368,7 +371,7 @@ export function VideoControls({
               )}
 
             {/* 字幕选择器：外挂字幕和 HLS 字幕共用一个用户入口。 */}
-            {onSubtitleChange && (subtitleOptions.length > 0 || subtitleLoading || subtitleError) && (
+            {onSubtitleChange && (subtitleOptions.length > 0 || subtitleLoading || subtitleError || subtitleNotice) && (
               <div className="relative">
                 <button
                   type="button"
@@ -381,7 +384,7 @@ export function VideoControls({
                     "bg-transparent hover:bg-white/10 text-white border border-transparent",
                     "hover:scale-105 active:scale-95",
                   )}
-                  title={subtitleError ?? (subtitleLoading ? "正在加载字幕" : "字幕")}
+                  title={subtitleError ?? subtitleNotice ?? (subtitleLoading ? "正在加载字幕" : "字幕")}
                 >
                   <Captions className="w-5 h-5" />
                   <span className="hidden sm:inline">字幕</span>
@@ -418,6 +421,11 @@ export function VideoControls({
                     {subtitleError && (
                       <div role="alert" className="px-3 py-2 text-xs leading-5 text-red-300">
                         {subtitleError}
+                      </div>
+                    )}
+                    {subtitleNotice && (
+                      <div role="status" className="px-3 py-2 text-xs leading-5 text-amber-200">
+                        {subtitleNotice}
                       </div>
                     )}
 

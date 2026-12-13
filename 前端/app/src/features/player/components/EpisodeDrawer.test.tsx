@@ -21,6 +21,20 @@ const result = { schemaVersion: 1, castSessionId: "grant-a", lanUrl: "http://192
 beforeEach(() => { cast.play.mockReset(); cast.stop.mockReset().mockResolvedValue({ stopped: true }); localStorage.clear() })
 afterEach(cleanup)
 
+it("does not imply a fixed airing schedule for unrelated videos", () => {
+  render(<EpisodeDrawer {...props} />)
+  expect(screen.queryByText("05|周五上午")).toBeNull()
+})
+
+it("marks completed and partially watched episodes in the selector", () => {
+  render(<EpisodeDrawer {...props} episodes={[
+    { id: "watched", number: 1, title: "看完", progress: 100 },
+    { id: "partial", number: 2, title: "看了一部分", progress: 38 },
+  ]} currentEpisodeId="watched" />)
+  expect(screen.getByTitle("1 看完 · 已看")).toBeTruthy()
+  expect(screen.getByTitle("2 看了一部分 · 38%")).toBeTruthy()
+})
+
 function selectTv() {
   fireEvent.click(screen.getByRole("button", { name: "投屏" }))
   fireEvent.click(screen.getByText("Test TV"))

@@ -29,7 +29,7 @@ import { compareVideoEpisodeOrder, selectNextEpisodeId } from "../lib/select-nex
 import { isVideoScreenshotShortcut, saveVideoScreenshot } from "../lib/video-screenshot"
 import { fetchSessionResource } from "@/features/session/ipc/resource-fetch"
 import { SubtitleTrackRuntime, type SubtitleTrackAsset } from "../lib/subtitle-track-runtime"
-import { externalSubtitleOption, hlsSubtitleOptions as mapHlsSubtitleOptions, type PlayerSubtitleOption } from "../lib/subtitle-options"
+import { externalSubtitleOption, hlsSubtitleOptions as mapHlsSubtitleOptions, loadedHlsTrackMatchesSelection, retainHlsSubtitleSelection, shouldReuseReadyHlsSubtitle, type PlayerSubtitleOption } from "../lib/subtitle-options"
 import { defaultCoverPath } from "@/lib/default-cover"
 import { useNotice } from "@/app/notice-center/notice-context"
 import { usePlayerEpisodeActions } from "../hooks/usePlayerEpisodeActions"
@@ -37,7 +37,7 @@ import { observePlaybackHealth } from "../lib/playback-health"
 import { nativeHlsLoadPolicies } from "../lib/hls-load-policies"
 import { uniqueOfflineAlternative, comparableVideoDuration } from "../lib/episode-recovery"
 import { listStoredResources } from "@/features/session/ipc/stored-source-gateway"
-import { sourceSwitchDuration, sourceSwitchInitialPosition, sourceSwitchNavigationState } from "../lib/source-switch-position"
+import { canSwitchWithoutSavingProgress, sourceSwitchDuration, sourceSwitchInitialPosition, sourceSwitchNavigationState } from "../lib/source-switch-position"
 import { useVideoSources } from "../hooks/useVideoSources"
 import {
   episodeBadgeLabel,
@@ -276,16 +276,19 @@ export function PlayerPage() {
   const [isBuffering, setIsBuffering] = useState(false)
   const [bufferedRanges, setBufferedRanges] = useState<Array<[number, number]>>([])
   const [hlsSubtitleOptionList, setHlsSubtitleOptionList] = useState<PlayerSubtitleOption[]>([])
+  const hlsSubtitleOptionListRef = useRef<PlayerSubtitleOption[]>([])
   const [selectedSubtitleId, setSelectedSubtitleId] = useState<string | null>(null)
   const [subtitleAsset, setSubtitleAsset] = useState<SubtitleTrackAsset | null>(null)
   const [subtitleStatus, setSubtitleStatus] = useState<"idle" | "loading" | "ready" | "failed">("idle")
   const [subtitleError, setSubtitleError] = useState<string | null>(null)
+  const [subtitleNotice, setSubtitleNotice] = useState<string | null>(null)
   const lastAudibleVolumeRef = useRef(0.8)
   const playbackRateInitializedRef = useRef(false)
   const screenshotBusyRef = useRef(false)
   const screenshotAbortRef = useRef<AbortController | null>(null)
   const subtitleRuntimeRef = useRef<SubtitleTrackRuntime | null>(null)
   const selectedSubtitleIdRef = useRef<string | null>(null)
+  const selectedHlsSubtitleIdentityRef = useRef<{ label: string; language: string | null } | null>(null)
   const hlsRef = useRef<import("hls.js").default | null>(null)
   const hlsTimelines = useRef(new WeakMap<HTMLVideoElement, HlsPlaylistTimeline>())
   const readPlaybackTimeline = useCallback((video: HTMLVideoElement) => (
@@ -571,6 +574,11 @@ export function PlayerPage() {
   const switchEdition = async (target: string) => {
     const generation = ++switchGeneration.current
     autoTriedItem.current = mediaItemId ?? null
+    if (canSwitchWithoutSavingProgress(sessionView.status)) {
+      cancelPendingAutoAdvance()
+      navigate(`/player/${target}`)
+      return
+    }
     const controller = progressControllerRef.current
     try {
       if (!controller) throw new Error("进度不可用")
@@ -595,12 +603,15 @@ export function PlayerPage() {
   // 字幕资源属于当前播放 Session：切集、重开会话或离开播放器时，立即撤销旧请求和 Object URL。
   useEffect(() => {
     selectedSubtitleIdRef.current = null
+    selectedHlsSubtitleIdentityRef.current = null
     subtitleRuntimeRef.current?.clear()
     setSelectedSubtitleId(null)
     setSubtitleAsset(null)
     setSubtitleStatus("idle")
     setSubtitleError(null)
+    setSubtitleNotice(null)
     setHlsSubtitleOptionList([])
+    hlsSubtitleOptionListRef.current = []
     try {
       if (hlsRef.current) hlsRef.current.subtitleTrack = -1
     } catch { /* ignore teardown races */ }
@@ -618,6 +629,7 @@ export function PlayerPage() {
   useEffect(() => {
     hlsRef.current = null
     setHlsSubtitleOptionList([])
+    hlsSubtitleOptionListRef.current = []
     const video = videoRef.current
     if (!video || !sessionContentUri || streamKind !== "hls") {
       if (video && sessionContentUri && streamKind === "direct") {
@@ -657,10 +669,31 @@ export function PlayerPage() {
             if (destroyed) return
             const options = mapHlsSubtitleOptions(data.subtitleTracks)
             setHlsSubtitleOptionList(options)
-            const selected = options.find((option) => option.id === selectedSubtitleIdRef.current)
+            hlsSubtitleOptionListRef.current = options
+            let selected = selectedHlsSubtitleIdentityRef.current
+              ? retainHlsSubtitleSelection(selectedHlsSubtitleIdentityRef.current, options)
+              : null
+            if (selected?.source === "hls") {
+              selectedSubtitleIdRef.current = selected.id
+              setSelectedSubtitleId(selected.id)
+            } else if (selectedSubtitleIdRef.current?.startsWith("hls:")) {
+              // Track IDs and order can change with the selected quality group.
+              // If language/name identity is not uniquely available, stop using
+              // captions rather than silently switching to another language.
+              selectedSubtitleIdRef.current = null
+              selectedHlsSubtitleIdentityRef.current = null
+              setSelectedSubtitleId(null)
+              setSubtitleAsset(null)
+              setSubtitleStatus("idle")
+              setSubtitleError(null)
+              setSubtitleNotice(null)
+            } else {
+              selected = options.find((option) => option.id === selectedSubtitleIdRef.current) ?? null
+            }
             if (selected?.source === "hls") {
               setSubtitleStatus("loading")
               setSubtitleError(null)
+              setSubtitleNotice(null)
             }
             try {
               hls!.subtitleTrack = selected?.source === "hls" && selected.hlsIndex !== undefined
@@ -671,12 +704,15 @@ export function PlayerPage() {
           const onSubtitleTracksCleared = () => {
             if (destroyed) return
             setHlsSubtitleOptionList([])
+            hlsSubtitleOptionListRef.current = []
             if (selectedSubtitleIdRef.current?.startsWith("hls:")) setSubtitleStatus("loading")
           }
-          const onSubtitleTrackLoaded = () => {
-            if (destroyed || !selectedSubtitleIdRef.current?.startsWith("hls:")) return
+          const onSubtitleTrackLoaded = (_event: unknown, data: { id: number }) => {
+            const selected = hlsSubtitleOptionListRef.current.find((option) => option.id === selectedSubtitleIdRef.current)
+            if (destroyed || !selected || !loadedHlsTrackMatchesSelection(selectedSubtitleIdRef.current, selected.hlsIndex, data.id)) return
             setSubtitleStatus("ready")
             setSubtitleError(null)
+            setSubtitleNotice(null)
           }
           hls.on(Hls.Events.SUBTITLE_TRACKS_UPDATED, onSubtitleTracksUpdated)
           hls.on(Hls.Events.SUBTITLE_TRACKS_CLEARED, onSubtitleTracksCleared)
@@ -938,11 +974,13 @@ export function PlayerPage() {
 
     if (subtitleId === null) {
       selectedSubtitleIdRef.current = null
+      selectedHlsSubtitleIdentityRef.current = null
       runtime.clear()
       setSelectedSubtitleId(null)
       setSubtitleAsset(null)
       setSubtitleStatus("idle")
       setSubtitleError(null)
+      setSubtitleNotice(null)
       try {
         if (hlsRef.current) hlsRef.current.subtitleTrack = -1
       } catch { /* ignore teardown races */ }
@@ -952,10 +990,18 @@ export function PlayerPage() {
     const option = subtitleOptions.find((candidate) => candidate.id === subtitleId)
     if (!option) return
 
+    if (shouldReuseReadyHlsSubtitle(selectedSubtitleIdRef.current, subtitleId, subtitleStatus)) {
+      return
+    }
+
     selectedSubtitleIdRef.current = option.id
+    selectedHlsSubtitleIdentityRef.current = option.source === "hls"
+      ? { label: option.label, language: option.language }
+      : null
     setSelectedSubtitleId(option.id)
     setSubtitleAsset(null)
     setSubtitleError(null)
+    setSubtitleNotice(null)
     runtime.clear()
 
     if (option.source === "hls") {
@@ -998,6 +1044,9 @@ export function PlayerPage() {
       if (result.status === "ready") {
         setSubtitleAsset(result.asset)
         setSubtitleStatus("ready")
+        setSubtitleNotice(result.partial && result.warnings.length > 0
+          ? `字幕已加载，但部分内容未能显示：${result.warnings[0].message}`
+          : null)
         return
       }
       setSubtitleAsset(null)
@@ -1282,6 +1331,10 @@ export function PlayerPage() {
             setPlaybackError(null)
           }}
           onPlay={() => setIsPlaying(true)}
+          onPlaying={() => {
+            setPlaybackError(null)
+            setRecoveryNote(null)
+          }}
           onPause={(event) => {
             setIsPlaying(false)
             const position = vodPosition(event.currentTarget)
@@ -1400,7 +1453,7 @@ export function PlayerPage() {
           {showVideoSources && <div className="pointer-events-auto max-w-[min(320px,70vw)] rounded-xl bg-black/80 p-3 text-sm">
             {videoSources.sources.length > 0 && <label className="flex items-center gap-2">
               <span className="shrink-0">播放来源</span>
-              <select aria-label="播放来源" value={editionId ?? ""} disabled={videoSources.switching || sessionView.status !== "ready"}
+              <select aria-label="播放来源" value={editionId ?? ""} disabled={videoSources.switching || sessionView.status === "opening"}
                 className="min-w-0 flex-1 rounded bg-neutral-900 p-1.5"
                 onChange={(event) => {
                   void videoSources.select(event.target.value).then((target) => {
@@ -1434,7 +1487,7 @@ export function PlayerPage() {
           playbackRate={playbackRate}
           quality={demoMode ? quality : undefined}
           isFullscreen={isFullscreen}
-          showControls={showControls}
+          showControls={showControls && sessionView.status === "ready" && playbackError === null}
           isBookmarked={isBookmarked}
           isBookmarkPending={isBookmarkPending}
           isBookmarkDisabled={!mediaItemId || sessionView.status !== "ready" || isBookmarkPending || (productionMode && (!markersLoaded || bookmarkPosition === null))}
@@ -1444,6 +1497,7 @@ export function PlayerPage() {
           selectedSubtitleId={selectedSubtitleId}
           subtitleLoading={subtitleStatus === "loading"}
           subtitleError={subtitleStatus === "failed" ? subtitleError : null}
+          subtitleNotice={subtitleNotice}
           onPlayPause={togglePlay}
           onSeek={handleSeek}
           onVolumeChange={handleVolumeChange}

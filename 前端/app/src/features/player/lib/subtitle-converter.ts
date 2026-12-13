@@ -233,6 +233,8 @@ function escapeWebVttText(value: string): string {
 
 function isSafeWebVttTag(value: string): boolean {
   return /^<\/?(?:b|i|u|ruby|rt)>$/i.test(value)
+    || /^<v\s+[^<>]{1,128}>$/i.test(value)
+    || /^<\/v>$/i.test(value)
 }
 
 function sanitiseCueText(
@@ -248,7 +250,7 @@ function sanitiseCueText(
       // Decode only text segments: `&lt;b&gt;` is cue text, not markup.
       if (!part.startsWith("<")) return escapeWebVttText(decodeWebVttEntities(part))
       if (/^<br\s*\/?>(?:$)/i.test(part)) return "\n"
-      if (isSafeWebVttTag(part)) return part.toLowerCase()
+      if (isSafeWebVttTag(part)) return /^<v\s/i.test(part) ? "<v" + part.slice(2) : part.toLowerCase()
       warnings.push(diagnostic("unsafe_markup", "字幕标签已转义，未允许的标记不会交给播放器解析。", cueIndex, line))
       return escapeWebVttText(part)
     })

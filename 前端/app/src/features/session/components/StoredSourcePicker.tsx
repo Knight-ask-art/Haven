@@ -75,7 +75,7 @@ export function StoredSourcePicker({ session, editions = false, beforeSwitch, on
   }
   return <div className="relative text-sm">
     <button type="button" disabled={busy} onClick={() => setOpen(!open)} className="rounded-full border border-current/20 px-3 py-1.5">切换来源</button>
-    {open && <div className="absolute right-0 top-full z-50 mt-2 w-80 max-h-96 overflow-auto rounded-xl border border-white/15 bg-zinc-900 p-4 text-white shadow-xl">
+    {open && <div className="absolute left-0 top-full z-50 mt-2 w-[min(20rem,calc(100vw-2.5rem))] max-h-96 overflow-auto rounded-xl border border-white/15 bg-zinc-900 p-4 text-white shadow-xl">
       <p className="mb-2 font-semibold">已入库来源</p>
       {busy && <p role="status">正在读取或保存…</p>}
       {error && <p role="alert" className="mb-2 text-red-300">{error}</p>}
