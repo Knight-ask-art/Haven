@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
+import { useCallback, useEffect, useRef } from "react"
 import { MemoryRouter, Route, Routes, useLocation } from "react-router"
 import { afterEach, beforeEach, expect, it, vi } from "vitest"
 
@@ -17,6 +18,7 @@ const ipc = vi.hoisted(() => ({
   priorProgress: new Map<string, { completion: "completed" | "in_progress" | "not_started"; positionMs: number }>(),
   retry: vi.fn(),
   barrier: vi.fn(),
+  releasePromises: [] as Promise<void>[],
   save: vi.fn<(request: ProgressSaveRequest) => Promise<ProgressSaveResult>>(),
   settingsGet: vi.fn<(section: string) => Promise<SettingsSnapshot>>(),
   push: vi.fn<(_notice: NoticeInput) => string>(() => "notice"),
@@ -25,6 +27,15 @@ const ipc = vi.hoisted(() => ({
 
 vi.mock("@/features/session/useMediaSession", () => ({
   useMediaSession: (mediaItemId: string) => {
+    const releaseBarrier = useRef<(() => Promise<void>) | null>(null)
+    const registerReleaseBarrier = useCallback((barrier: (() => Promise<void>) | null) => {
+      releaseBarrier.current = barrier
+      ipc.barrier(barrier)
+    }, [])
+    useEffect(() => () => {
+      const release = releaseBarrier.current
+      if (release) ipc.releasePromises.push(release())
+    }, [])
     if (!ipc.states.has(mediaItemId)) {
       const prior = ipc.priorProgress.get(mediaItemId) ?? { completion: "in_progress", positionMs: 30_000 }
       ipc.states.set(mediaItemId, { status: "ready", session: {
@@ -38,7 +49,7 @@ vi.mock("@/features/session/useMediaSession", () => ({
         },
       } })
     }
-    return { state: ipc.states.get(mediaItemId), retry: ipc.retry, registerReleaseBarrier: ipc.barrier }
+    return { state: ipc.states.get(mediaItemId), retry: ipc.retry, registerReleaseBarrier }
   },
 }))
 vi.mock("@/lib/ipc/runtime", async (original) => ({
@@ -116,6 +127,7 @@ async function end(video: HTMLVideoElement) {
 function route() { return screen.getByTestId("route").textContent }
 
 beforeEach(() => {
+  ipc.releasePromises = []
   ipc.states.clear()
   ipc.priorProgress.clear()
   ipc.push.mockClear()
@@ -127,7 +139,11 @@ beforeEach(() => {
   vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => {})
   vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue()
 })
-afterEach(() => { cleanup(); vi.restoreAllMocks() })
+afterEach(async () => {
+  cleanup()
+  await Promise.all(ipc.releasePromises.splice(0))
+  vi.restoreAllMocks()
+})
 
 it("does not seek to saved progress when the playback settings IPC fails", async () => {
   ipc.settingsGet.mockRejectedValueOnce(new Error("synthetic read failure"))
