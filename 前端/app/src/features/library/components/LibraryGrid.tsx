@@ -360,64 +360,75 @@ export function LibraryGrid({
     return (
       <div className="flex flex-col gap-3 w-full max-w-5xl">
         {items.map((item) => (
-          <div 
-            key={item.id} 
-            role="button"
-            tabIndex={0}
-            onClick={() => selectionMode ? onToggleSelect?.(item.id) : navigate(`/work/${item.id}`, { state: { favorite: item.favorite } })}
-            onKeyDown={(event) => {
-              if (event.key !== "Enter" && event.key !== " ") return
-              event.preventDefault()
+          <article
+            key={item.id}
+            onClick={(event) => {
+              if (event.target !== event.currentTarget) return
               if (selectionMode) onToggleSelect?.(item.id)
               else navigate(`/work/${item.id}`, { state: { favorite: item.favorite } })
             }}
             onMouseEnter={() => onHoverItem?.(item, "hover")}
             onMouseLeave={() => onHoverItem?.(item, "leave")}
-            onFocus={() => onHoverItem?.(item, "focus")}
-            className="flex items-center gap-6 p-3.5 rounded-2xl bg-black/5 dark:bg-white/5 hover:bg-black/10 dark:hover:bg-white/10 transition-all cursor-pointer group border border-black/5 dark:border-white/5"
+            onFocusCapture={() => onHoverItem?.(item, "focus")}
+            className="flex cursor-pointer items-center gap-3 sm:gap-6 p-3.5 rounded-2xl bg-black/5 dark:bg-white/5 hover:bg-black/10 dark:hover:bg-white/10 transition-all group border border-black/5 dark:border-white/5"
           >
-            {/* Thumbnail */}
-            <div className="w-[72px] sm:w-[90px] aspect-[2/3] rounded-xl overflow-hidden bg-muted shrink-0 shadow-sm border border-black/10 dark:border-white/10 group-hover:scale-105 transition-transform">
-              <ArtworkImage
-                src={item.imageUrl}
-                alt={item.title}
-                allowExternal={allowExternal}
-                fallbackCategory={defaultCoverCategoryForMediaType(item.type)}
-                fallbackSeed={item.id}
-                className="w-full h-full object-cover"
-                loading="lazy"
-              />
-            </div>
-            
-            {/* Details */}
-            <div className="flex flex-col flex-1 min-w-0 gap-1">
-              <h3 className="text-base sm:text-lg font-bold text-foreground truncate group-hover:text-primary transition-colors">
-                {item.title}
-              </h3>
-              {item.description && (
-                <p className="text-xs text-muted-foreground line-clamp-1 font-medium">
-                  {item.description}
-                </p>
-              )}
-              <div className="flex items-center gap-[8px] text-xs font-semibold text-muted-foreground/80 mt-0.5">
-                {item.year > 0 && <><span>{item.year}</span><span>•</span></>}
-                <span>{getCategoryLabel(item.type)}</span>
-                {item.rating && (
-                  <>
-                    <span>•</span>
-                    <span className="text-amber-500">★ {item.rating}</span>
-                  </>
+            <button
+              type="button"
+              aria-label={selectionMode ? `${selectedIds.has(item.id) ? "取消选择" : "选择"} ${item.title}` : `打开 ${item.title} 详情`}
+              aria-pressed={selectionMode ? selectedIds.has(item.id) : undefined}
+              onClick={() => selectionMode
+                ? onToggleSelect?.(item.id)
+                : navigate(`/work/${item.id}`, { state: { favorite: item.favorite } })}
+              className="flex flex-1 min-w-0 cursor-pointer items-center gap-3 sm:gap-6 text-left outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2 focus-visible:ring-offset-background rounded-xl"
+            >
+              <span className="w-[64px] sm:w-[90px] aspect-[2/3] rounded-xl overflow-hidden bg-muted shrink-0 shadow-sm border border-black/10 dark:border-white/10 group-hover:scale-105 transition-transform">
+                <ArtworkImage
+                  src={item.imageUrl}
+                  alt={item.title}
+                  allowExternal={allowExternal}
+                  fallbackCategory={defaultCoverCategoryForMediaType(item.type)}
+                  fallbackSeed={item.id}
+                  className="w-full h-full object-cover"
+                  loading="lazy"
+                />
+              </span>
+              <span className="flex flex-col flex-1 min-w-0 gap-1">
+                <span className="text-base sm:text-lg font-bold text-foreground truncate group-hover:text-primary transition-colors">
+                  {item.title}
+                </span>
+                {item.description && (
+                  <span className="text-xs text-muted-foreground line-clamp-1 font-medium">
+                    {item.description}
+                  </span>
                 )}
-              </div>
-            </div>
-
-            {/* Action button */}
-            <div className="hidden sm:flex items-center pr-[16px]">
-              <button className="inline-flex h-[40px] min-w-[112px] items-center justify-center rounded-full bg-foreground px-5 text-xs font-bold text-background transition-transform hover:scale-105">
+                <span className="flex items-center gap-[8px] text-xs font-semibold text-muted-foreground/80 mt-0.5">
+                  {item.year > 0 && <><span>{item.year}</span><span>•</span></>}
+                  <span>{getCategoryLabel(item.type)}</span>
+                  {item.rating && (
+                    <>
+                      <span>•</span>
+                      <span className="text-amber-500">★ {item.rating}</span>
+                    </>
+                  )}
+                </span>
+              </span>
+              {!selectionMode && (
+                <span aria-hidden="true" className="inline-flex h-9 sm:h-[40px] shrink-0 items-center justify-center rounded-full bg-foreground px-3 sm:px-5 text-[11px] sm:text-xs font-bold text-background transition-transform group-hover:scale-105">
+                查看详情
+                </span>
+              )}
+            </button>
+            {selectionMode && (
+              <button
+                type="button"
+                aria-label={`查看 ${item.title} 详情`}
+                onClick={() => navigate(`/work/${item.id}`, { state: { favorite: item.favorite } })}
+                className="inline-flex h-9 sm:h-[40px] shrink-0 cursor-pointer items-center justify-center rounded-full bg-foreground px-3 sm:px-5 text-[11px] sm:text-xs font-bold text-background transition-transform hover:scale-105 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2"
+              >
                 查看详情
               </button>
-            </div>
-          </div>
+            )}
+          </article>
         ))}
       </div>
     )
