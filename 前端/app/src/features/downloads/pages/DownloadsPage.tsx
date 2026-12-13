@@ -214,11 +214,11 @@ export function DownloadsPage() {
       if (!mounted || !acceptDownloadEvent(eventStateRef.current, event)) return
       const currentTask = tasksRef.current.find((task) => task.taskId === event.data.taskId)
       const errorCode = event.data.errorCode
-      // Match the row's freshness check: a superseded disk error must not
-      // make a newer task look failed. Missing rows are not evidence of age.
-      const staleDiskFailure = errorCode === "DOWNLOAD_DISK_SPACE_LOW" && currentTask !== undefined
-        && !isCurrentDownloadEvent(currentTask, event)
-      if (!staleDiskFailure && (event.data.state === "failed" || event.data.state === "interrupted") && errorCode) {
+      // Use the same freshness rule as the row for every cause. A worker
+      // unable to commit the terminal transition reports the real saved state.
+      const current = !currentTask || isCurrentDownloadEvent(currentTask, event)
+      const failed = event.data.state === "failed" || event.data.state === "interrupted"
+      if (current && errorCode && (failed || errorCode === "DOWNLOAD_FAILURE_STATE_WRITE_FAILED")) {
         const retryable = downloadErrorRetryable(errorCode)
         push({
           kind: "error",

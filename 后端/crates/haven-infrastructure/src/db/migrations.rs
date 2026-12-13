@@ -245,6 +245,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "057_local_series_directories",
         include_str!("../../../../migrations/057_local_series_directories.sql"),
     ),
+    (
+        "058_download_failure_reason",
+        include_str!("../../../../migrations/058_download_failure_reason.sql"),
+    ),
 ];
 
 /// Hold a single writer reservation from the decision to back up until the
@@ -2663,7 +2667,7 @@ mod tests {
             before.as_slice(),
             "已有 001-048 迁移记录必须原样保留",
         );
-        assert_eq!(after.len(), before.len() + 9);
+        assert_eq!(after.len(), before.len() + 10);
         assert_eq!(
             after[before.len()..]
                 .iter()
@@ -2679,6 +2683,7 @@ mod tests {
                 "055_ai_conversations",
                 "056_ai_conversation_traces",
                 "057_local_series_directories",
+                "058_download_failure_reason",
             ],
         );
 
@@ -2782,12 +2787,12 @@ mod tests {
         );
         assert_eq!(
             migrations_after.len(),
-            migrations_before.len() + 14,
-            "只允许追加已登记的外观、AI、来源缓存、云盘与本地路径索引迁移"
+            migrations_before.len() + 15,
+            "只允许追加已登记的外观、AI、来源缓存、云盘与本地路径索引和下载失败原因迁移"
         );
         assert_eq!(
             migrations_after.last().map(|(version, _)| version.as_str()),
-            Some("057_local_series_directories")
+            Some("058_download_failure_reason")
         );
         for expected in [
             "045_interface_font_assets",

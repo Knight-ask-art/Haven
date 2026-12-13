@@ -35,3 +35,11 @@ describe("download batch summary", () => {
     expect(summary.active).toBe(5)
   })
 })
+
+it("excludes cancelled work from the active percentage while counting each cancellation", () => {
+  const cancelled = { ...task("old", 0.95), state: "cancelled" as const }
+  expect(summarizeDownloadBatch([cancelled, task("running", 0.25)])).toMatchObject({
+    total: 2, active: 1, cancelled: 1, progress: 25,
+  })
+  expect(summarizeDownloadBatch([cancelled]).progress).toBe(0)
+})

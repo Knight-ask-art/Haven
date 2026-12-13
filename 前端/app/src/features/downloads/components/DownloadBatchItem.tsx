@@ -29,9 +29,10 @@ export function summarizeDownloadBatch(tasks: DownloadTaskDto[]) {
   const completed = tasks.filter((task) => task.state === "completed").length - offlineIssues
   const failed = tasks.filter((task) => task.state === "failed" || task.state === "interrupted").length
   const active = tasks.filter((task) => ACTIVE_STATES.has(task.state)).length
-  const progress = total === 0 ? 0 : Math.round(tasks.reduce((sum, task) => (
+  const remaining = tasks.filter(task => task.state !== "cancelled")
+  const progress = remaining.length === 0 ? 0 : Math.round(remaining.reduce((sum, task) => (
     sum + (task.state === "completed" ? 1 : Math.max(0, Math.min(1, task.progressRatio ?? 0)))
-  ), 0) / total * 100)
+  ), 0) / remaining.length * 100)
   return { total, completed, cancelled, offlineIssues, failed, active, progress }
 }
 

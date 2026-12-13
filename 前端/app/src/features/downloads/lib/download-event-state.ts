@@ -129,6 +129,7 @@ function patchDownloadTask(
   return {
     ...task,
     state,
+    failureCode: state === "failed" ? event.data.errorCode ?? task.failureCode : undefined,
     offlineResourceId,
     offlineFileState: sameCompletedOfflineResource(task, state, offlineResourceId) ? task.offlineFileState : undefined,
     bytesTotal,

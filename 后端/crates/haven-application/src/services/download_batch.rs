@@ -177,6 +177,7 @@ mod tests {
             retry_count: 0,
             not_before: None,
             resumable: None,
+            failure_code: None,
         }
     }
 

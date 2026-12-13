@@ -353,6 +353,9 @@ pub struct DownloadTask {
     pub not_before: Option<UtcMillis>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resumable: Option<bool>,
+    /// Stable public worker code only, never source data or an operating-system error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_code: Option<String>,
 }
 
 /// 下载批次（整本/整季聚合，不直接拥有网络执行权）。
@@ -456,6 +459,7 @@ mod tests {
             retry_count: 0,
             not_before: None,
             resumable: None,
+            failure_code: None,
         };
         assert_eq!(task.bytes_downloaded, 250_000);
         assert_eq!(task.state, DownloadState::Downloading);

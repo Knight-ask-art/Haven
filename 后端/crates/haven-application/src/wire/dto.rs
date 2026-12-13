@@ -2677,6 +2677,9 @@ pub struct DownloadTaskDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, type = r#""available" | "missing" | "unavailable""#)]
     pub offline_file_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub failure_code: Option<String>,
     pub title: String,
     pub media_type: MediaTypeDto,
     pub category: ContentCategory,

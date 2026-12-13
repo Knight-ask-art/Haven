@@ -10,6 +10,7 @@ use haven_domain::enums::DownloadState;
 use haven_domain::ids::{
     DownloadBatchId, DownloadTaskId, EditionId, MediaItemId, ResourceId, StorageLocationId, WorkId,
 };
+use rusqlite::OptionalExtension;
 
 use crate::db::Db;
 use crate::db::repos::{enum_to_db_str, id_from_row, map_db_error};
@@ -21,6 +22,30 @@ pub struct SqliteDownloadRepository {
 impl SqliteDownloadRepository {
     pub fn new(db: Arc<Db>) -> Self {
         Self { db }
+    }
+
+    /// State and cause must commit together. A pause or cancellation that won
+    /// the race must not receive an error event for the abandoned transfer.
+    pub(crate) fn fail_running(
+        &self,
+        id: DownloadTaskId,
+        code: &'static str,
+    ) -> Result<Option<DownloadTask>, AppError> {
+        self.db
+            .lock()
+            .query_row(
+                &format!(
+                    "UPDATE download_tasks
+                      SET state = 'failed', failure_code = ?1, updated_at = ?2,
+                          speed_bps = NULL, eta_seconds = NULL
+                      WHERE id = ?3 AND state IN ('resolving', 'downloading', 'verifying')
+                      RETURNING {SELECT_COLUMNS}"
+                ),
+                rusqlite::params![code, haven_common::UtcMillis::now().0, id.to_string()],
+                row_to_download_task,
+            )
+            .optional()
+            .map_err(map_db_error("保存下载失败原因失败"))
     }
 
     /// Composition Root 在服务可见前执行；避免把上次进程的运行态伪装成仍在传输。
@@ -41,7 +66,7 @@ impl SqliteDownloadRepository {
 const SELECT_COLUMNS: &str = "id, work_id, edition_id, media_item_id, source_resource_id, \
     target_storage_id, offline_resource_id, state, bytes_total, bytes_downloaded, speed_bps, \
     eta_seconds, created_at, updated_at, batch_id, priority, provider_key, host_key, variant_key, \
-    resource_identity, retry_count, not_before, resumable";
+    resource_identity, retry_count, not_before, resumable, failure_code";
 
 fn parse_optional_id<T>(value: Option<String>) -> rusqlite::Result<Option<T>>
 where
@@ -65,6 +90,7 @@ fn row_to_download_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<DownloadTas
         target_storage_id: id_from_row::<StorageLocationId>(row.get("target_storage_id")?)?,
         offline_resource_id: parse_optional_id::<ResourceId>(row.get("offline_resource_id")?)?,
         state: parse_state(&state)?,
+        failure_code: row.get("failure_code")?,
         bytes_total: row
             .get::<_, Option<i64>>("bytes_total")?
             .map(|value| value as u64),
@@ -136,8 +162,8 @@ impl DownloadRepository for SqliteDownloadRepository {
                 (id, work_id, edition_id, media_item_id, source_resource_id,
                  target_storage_id, offline_resource_id, state, bytes_total, bytes_downloaded,
                  speed_bps, eta_seconds, created_at, updated_at, batch_id, priority, provider_key,
-                 host_key, variant_key, resource_identity, retry_count, not_before, resumable)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)
+                 host_key, variant_key, resource_identity, retry_count, not_before, resumable, failure_code)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)
              ON CONFLICT(id) DO UPDATE SET
                  state = excluded.state,
                  offline_resource_id = excluded.offline_resource_id,
@@ -154,7 +180,8 @@ impl DownloadRepository for SqliteDownloadRepository {
                  resource_identity = excluded.resource_identity,
                  retry_count = excluded.retry_count,
                  not_before = excluded.not_before,
-                 resumable = excluded.resumable",
+                 resumable = excluded.resumable,
+                 failure_code = excluded.failure_code",
             rusqlite::params![
                 task.id.to_string(),
                 task.work_id.map(|id| id.to_string()),
@@ -179,12 +206,10 @@ impl DownloadRepository for SqliteDownloadRepository {
                 task.retry_count as i64,
                 task.not_before.map(|v| v.0),
                 task.resumable.map(|v| if v { 1 } else { 0 }),
+                task.failure_code,
             ],
         )
-        .map_err(|e| {
-            eprintln!("save download error: {:?}", e);
-            map_db_error("保存下载任务失败")(e)
-        })?;
+        .map_err(map_db_error("保存下载任务失败"))?;
         Ok(())
     }
 
@@ -328,7 +353,7 @@ impl DownloadRepository for SqliteDownloadRepository {
         let affected = conn
             .execute(
                 "UPDATE download_tasks
-                 SET state = ?1,
+                 SET state = ?1, failure_code = NULL,
                      speed_bps = CASE WHEN ?1 = 'downloading' THEN speed_bps ELSE NULL END,
                      eta_seconds = CASE WHEN ?1 = 'downloading' THEN eta_seconds ELSE NULL END,
                      updated_at = ?2
@@ -588,6 +613,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failure_cause_is_durable_private_and_cleared_on_retry() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("library.db");
+        let task = DownloadTaskId::new();
+        {
+            let db = Arc::new(Db::open(&path).unwrap());
+            let repo = SqliteDownloadRepository::new(db.clone());
+            let ids = seed_dependencies(&db, haven_common::UtcMillis::now());
+            db.lock()
+                .execute(
+                    "INSERT INTO download_tasks
+                    (id,source_resource_id,target_storage_id,state,created_at,updated_at)
+                    VALUES (?1,?2,?3,'downloading',100,100)",
+                    rusqlite::params![task.to_string(), ids.3.to_string(), ids.4.to_string()],
+                )
+                .unwrap();
+            assert!(
+                repo.fail_running(task, "https://example.invalid/private")
+                    .is_err()
+            );
+            assert_eq!(
+                repo.get(task).await.unwrap().unwrap().state,
+                DownloadState::Downloading
+            );
+            let failed = repo
+                .fail_running(task, "DOWNLOAD_PERMISSION_DENIED")
+                .unwrap()
+                .unwrap();
+            assert_eq!(failed.state, DownloadState::Failed);
+            assert_eq!(
+                failed.failure_code.as_deref(),
+                Some("DOWNLOAD_PERMISSION_DENIED")
+            );
+            assert!(
+                repo.fail_running(task, "DOWNLOAD_IO_FAILED")
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let db = Arc::new(Db::open(&path).unwrap());
+        let repo = SqliteDownloadRepository::new(db);
+        let listed = repo.list(10, 0).await.unwrap();
+        assert_eq!(
+            listed[0].failure_code.as_deref(),
+            Some("DOWNLOAD_PERMISSION_DENIED")
+        );
+        assert!(
+            repo.compare_and_set_state(task, DownloadState::Failed, DownloadState::Queued)
+                .await
+                .unwrap()
+        );
+        assert_eq!(repo.get(task).await.unwrap().unwrap().failure_code, None);
+        assert!(
+            repo.compare_and_set_state(task, DownloadState::Queued, DownloadState::Cancelled)
+                .await
+                .unwrap()
+        );
+        assert!(
+            repo.fail_running(task, "DOWNLOAD_DISK_SPACE_LOW")
+                .unwrap()
+                .is_none()
+        );
+        let final_task = repo.get(task).await.unwrap().unwrap();
+        assert_eq!(final_task.state, DownloadState::Cancelled);
+        assert_eq!(final_task.failure_code, None);
+    }
+
+    #[tokio::test]
     async fn state_transition_is_compare_and_set() {
         let db = Arc::new(Db::open_in_memory().unwrap());
         let repo = SqliteDownloadRepository::new(db.clone());
@@ -617,6 +710,7 @@ mod tests {
             retry_count: 0,
             not_before: None,
             resumable: None,
+            failure_code: None,
         };
         repo.save(&task).await.unwrap();
 
@@ -686,6 +780,7 @@ mod tests {
             retry_count: 0,
             not_before: None,
             resumable: None,
+            failure_code: None,
         };
         repo.save(&task).await.unwrap();
 
@@ -732,6 +827,7 @@ mod tests {
             retry_count: 0,
             not_before: None,
             resumable: None,
+            failure_code: None,
         };
         repo.save(&task).await.unwrap();
 
@@ -786,6 +882,7 @@ mod tests {
             retry_count: 0,
             not_before: None,
             resumable: None,
+            failure_code: None,
         };
         repo.save(&task).await.unwrap();
 

@@ -77,6 +77,7 @@ it("reports low disk space as a failed download, allowing a manual retry from th
   await send("failed", "DOWNLOAD_DISK_SPACE_LOW")
   expect(row.getByText("下载失败")).toBeTruthy()
   expect(row.getByTitle("重试")).toBeTruthy()
+  expect(row.getByText("磁盘空间不足。请清理空间后重试。")).toBeTruthy()
   expect(row.queryByTitle("继续")).toBeNull()
 
   const alert = within(screen.getByRole("alert"))
@@ -206,4 +207,47 @@ it("sorts both filtered and expanded batch children and resets show-all on a fil
   fireEvent.click(screen.getByRole("tab", { name: "全部任务" }))
   fireEvent.click(screen.getByRole("tab", { name: "需处理" }))
   expect(order()).toEqual(["Alpha", "Zebra"])
+})
+
+it("shows the persisted cause on a new page without replaying an old notification", async () => {
+  ipc.downloadList.mockResolvedValue([{ ...task, state: "failed", failureCode: "DOWNLOAD_PERMISSION_DENIED" }])
+  const row = await visit()
+  expect(row.getByText(/没有权限写入下载目录/)).toBeTruthy()
+  expect(row.getByTitle("重试")).toBeTruthy()
+  expect(screen.queryByRole("alert")).toBeNull()
+  await send("queued", null)
+  expect(row.queryByText(/没有权限写入下载目录/)).toBeNull()
+  expect(row.getByText("等待下载")).toBeTruthy()
+})
+
+it("renders only safe copy even if a failed row contains an unknown code", async () => {
+  ipc.downloadList.mockResolvedValue([{ ...task, state: "failed", failureCode: "https://example.invalid/private" }])
+  const row = await visit()
+  expect(row.getByText("下载任务需要处理，请重试。")).toBeTruthy()
+  expect(screen.queryByText(/example.invalid/)).toBeNull()
+})
+
+it("keeps the live cause on its matching row and clears it for a later attempt", async () => {
+  const row = await visit()
+  await send("failed", "DOWNLOAD_SOURCE_UNSUPPORTED")
+  expect(row.getByText(/来源不支持下载/)).toBeTruthy()
+  await send("resolving", null, 2)
+  expect(row.queryByText(/来源不支持下载/)).toBeNull()
+})
+
+it("reports a status persistence failure without claiming that a retry is ready", async () => {
+  const row = await visit()
+  await send("downloading", "DOWNLOAD_FAILURE_STATE_WRITE_FAILED")
+  const alert = within(screen.getByRole("alert"))
+  expect(alert.getByText(/未能保存失败状态/)).toBeTruthy()
+  expect(row.queryByTitle("重试")).toBeNull()
+  expect(alert.queryByRole("button", { name: "重试" })).toBeNull()
+})
+
+it("ignores an obsolete non-disk failure after a saved completion", async () => {
+  ipc.downloadList.mockResolvedValue([readCompleted])
+  const row = await visit()
+  await send("failed", "DOWNLOAD_PERMISSION_DENIED")
+  expect(row.getByText("下载完成")).toBeTruthy()
+  expect(screen.queryByRole("alert")).toBeNull()
 })

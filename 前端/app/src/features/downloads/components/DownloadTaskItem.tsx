@@ -5,6 +5,7 @@ import { defaultCoverCategoryForMediaType } from "@/lib/default-cover"
 import { cn } from "@/lib/utils"
 import { Ellipsis, RefreshCw } from "lucide-react"
 import { useState } from "react"
+import { downloadErrorMessage } from "../lib/download-error"
 
 interface DownloadTaskItemProps {
   task: DownloadTaskDto
@@ -213,6 +214,9 @@ export function DownloadTaskItem({
               {task.state !== "cancelled" && ` · ${progress}%`}
             </span>
           </div>
+          {task.state === "failed" && task.failureCode && (
+            <p className="mb-2 text-xs text-muted-foreground">{downloadErrorMessage(task.failureCode, "row")}</p>
+          )}
           {missingOffline && <p className="mb-2 text-xs text-muted-foreground">
             可移除旧记录。{(task.editionId || task.workId) ?
               <button type="button" className="font-semibold text-primary underline" onClick={() => onOpen?.(task)}>查看来源并重新下载</button>

@@ -363,10 +363,23 @@ class LibraryBackupTests(unittest.TestCase):
             code = haven.main(["library", *args], root=haven.ROOT)
         return code, json.loads(output.getvalue())
 
+    def test_download_failure_migration_survives_backup_and_restore(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db, backup, restored = [Path(tmp) / name for name in ("数据.db", "副本.db", "还原.db")]
+            self.make_database(db)
+            code, saved = self.call("backup", "--database", str(db), "--output", str(backup), "--json")
+            self.assertEqual((code, saved["migrationVersion"]), (0, "058_download_failure_reason"))
+            code, result = self.call("restore", "--snapshot", str(backup), "--database", str(restored),
+                                     "--sha256", saved["sha256"], "--json")
+            self.assertEqual((code, result["migrationCount"]), (0, 59))
+            with sqlite3.connect(restored) as connection:
+                self.assertIn("failure_code", [column[1] for column in connection.execute("PRAGMA table_info(download_tasks)")])
+            connection.close()
+
     def test_online_backup_verify_and_restore_single_file(self):
         with tempfile.TemporaryDirectory() as tmp:
             source, snapshot, restored = [Path(tmp) / name for name in ("live.sqlite3", "snapshot.sqlite3", "restored.sqlite3")]
-            self.make_database(source)
+            self.make_database(source, count=58)  # Last schema without persistent download reasons.
             conn = sqlite3.connect(source)
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("INSERT INTO payload VALUES (2)")

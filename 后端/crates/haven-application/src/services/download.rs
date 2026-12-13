@@ -324,6 +324,7 @@ impl DownloadService {
                 retry_count: 0,
                 not_before: None,
                 resumable: None,
+                failure_code: None,
             };
             self.ports.as_download().save(&task).await?;
             self.events.emit_task(&task, None);
@@ -352,6 +353,7 @@ impl DownloadService {
             retry_count: 0,
             not_before: None,
             resumable: None,
+            failure_code: None,
             created_at: now,
             updated_at: now,
         };
@@ -880,6 +882,7 @@ impl DownloadService {
             target_storage_id: task.target_storage_id.to_string(),
             offline_resource_id: task.offline_resource_id.map(|id| id.to_string()),
             offline_file_state,
+            failure_code: task.failure_code,
             title,
             media_type: media_type_dto(media_type),
             category: category_dto(ContentCategory::from_media_type(media_type)),
