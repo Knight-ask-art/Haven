@@ -166,32 +166,39 @@ export interface AppearanceAssetsController {
 export function useAppearanceAssets(
   selections: AppearanceAssetDeleteSelections,
   gateway: AppearanceGateway = appearanceGateway,
+  enabled = true,
 ): AppearanceAssetsController {
   const [state, setState] = useState<AppearanceAssetsState>({ status: "loading" })
   const [action, setAction] = useState<AppearanceAssetActionResult | null>(null)
   const [pending, setPending] = useState<"import" | "delete" | null>(null)
   const requestId = useRef(0)
+  const loadSettled = useRef(false)
   // 删除守卫要读最新的选择，但不必让 callbacks 随之重建（否则每次切换字体都会
   // 重新挂载导入/删除入口）。
   const selectionsRef = useRef(selections)
   selectionsRef.current = selections
 
   const load = useCallback(async (): Promise<void> => {
+    if (!enabled) return
     const id = ++requestId.current
     setState({ status: "loading" })
     try {
       const assets = await gateway.appearanceAssetsList({ kind: null })
       if (id !== requestId.current) return
+      loadSettled.current = true
       setState({ status: "ready", lists: groupAppearanceAssets(assets) })
     } catch (error) {
       if (id !== requestId.current) return
+      loadSettled.current = true
       setState({ status: "error", message: toHavenError(error).message })
     }
-  }, [gateway])
+  }, [enabled, gateway])
 
   useEffect(() => {
+    if (!enabled || loadSettled.current) return
     void load()
-  }, [load])
+    return () => { requestId.current += 1 }
+  }, [enabled, load])
 
   const importAsset = useCallback((kind: AppearanceAssetKindWire) => {
     setPending("import")

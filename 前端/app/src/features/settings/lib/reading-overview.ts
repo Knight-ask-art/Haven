@@ -131,7 +131,7 @@ export function formatUtcOffset(minutes: number): string {
 export function contentCategoryLabel(category: ContentCategory | null): string {
   switch (category) {
     case "book":
-      return "小说"
+      return "图书"
     case "comic":
       return "漫画"
     case "video":

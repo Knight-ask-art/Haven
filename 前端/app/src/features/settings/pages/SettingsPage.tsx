@@ -492,6 +492,7 @@ function SettingsContent({ protectRouteLeave }: { protectRouteLeave: boolean }) 
   const appearanceAssets = useAppearanceAssets(
     appearanceAssetSelection(appearanceForm),
     appearanceGateway,
+    activeNavId === "appearance",
   )
   const runtimeStatus = useSettingsRuntimeStatus()
 
@@ -980,7 +981,7 @@ function ReadingTypeShareChart({ state }: { state: ReadingOverviewState }) {
           ) : isError ? (
             <p className="text-[11px] leading-5 text-[var(--haven-settings-muted-subtle)]">{OVERVIEW_ERROR_TITLE}：{OVERVIEW_ERROR_HINT}</p>
           ) : (
-            <p className="text-[11px] leading-5 text-[var(--haven-settings-muted-subtle)]">开始阅读后，这里会显示小说、漫画、影视与报刊的占比。</p>
+            <p className="text-[11px] leading-5 text-[var(--haven-settings-muted-subtle)]">开始阅读后，这里会显示图书、漫画、影视与报刊的占比。</p>
           )}
         </div>
       </div>

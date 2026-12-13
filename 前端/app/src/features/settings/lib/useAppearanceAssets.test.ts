@@ -183,6 +183,25 @@ describe("appearance asset import and delete results", () => {
 })
 
 describe("useAppearanceAssets", () => {
+  it("waits until the appearance section is active before reading asset metadata", async () => {
+    const client = new MockHavenClient(false, { appearanceAssets: [asset(FONT_ID, "font")] })
+    const gateway = mockGateway(client)
+    const list = vi.spyOn(gateway, "appearanceAssetsList")
+    const selection = {
+      draft: { fontAssetId: null, wallpaper: { kind: "none" as const } },
+      saved: { fontAssetId: null, wallpaper: { kind: "none" as const } },
+    }
+    const { result, rerender } = renderHook(
+      ({ enabled }: { enabled: boolean }) => useAppearanceAssets(selection, gateway, enabled),
+      { initialProps: { enabled: false } },
+    )
+
+    expect(list).not.toHaveBeenCalled()
+    rerender({ enabled: true })
+    await waitFor(() => expect(result.current.state.status).toBe("ready"))
+    expect(list).toHaveBeenCalledTimes(1)
+  })
+
   it("loads the injected projection and keeps the demo runtime honest about import", async () => {
     const client = new MockHavenClient(false, {
       appearanceAssets: [asset(FONT_ID, "font"), asset(STATIC_ID, "static_wallpaper")],

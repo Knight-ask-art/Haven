@@ -263,6 +263,8 @@ describe("FootprintsPage opening races", () => {
     render(<MemoryRouter initialEntries={["/footprints"]}><FootprintsPage /></MemoryRouter>)
     fireEvent.click(await screen.findByRole("button", { name: "删除离线内容" }))
     await screen.findByText("操作失败，请重试")
+    fireEvent.click(screen.getByRole("button", { name: "关闭操作提示" }))
+    expect(screen.queryByText("操作失败，请重试")).toBeNull()
     await waitFor(() => expect(onEvent).toBeDefined())
 
     onEvent?.({ data: { taskId: "task-hero" } })
@@ -292,6 +294,9 @@ describe("FootprintsPage opening races", () => {
 
     await waitFor(() => expect(getMediaItemDownloadInfo).toHaveBeenCalledTimes(4))
     expect(screen.getByTestId("hero-offline").textContent).toBe("false")
+    expect(screen.getByRole("button", { name: "关闭操作提示" })).toBeTruthy()
+    fireEvent.click(screen.getByRole("button", { name: "关闭操作提示" }))
+    expect(screen.queryByText("离线内容状态已更新")).toBeNull()
   })
 
   it("reconciles a completion event that arrives before the create-download response", async () => {
@@ -354,6 +359,37 @@ describe("FootprintsPage opening races", () => {
     onEvent?.({ data: { taskId: "task-hero" } })
 
     await waitFor(() => expect(screen.getByTestId("hero-offline").textContent).toBe("true"))
+  })
+})
+
+describe("FootprintsPage continue and recent activity failures", () => {
+  it("separates a failed continue read from an empty result and retries it", async () => {
+    const recovered = card("recovered", "恢复的项目", "2026-09-07T00:00:03.000Z")
+    getContinueFootprintItems
+      .mockRejectedValueOnce({ code: "DATABASE_ERROR", userMessage: "继续记录读取失败", retryable: true })
+      .mockResolvedValueOnce([recovered])
+    getMediaItemDownloadInfo.mockResolvedValue({ canOnlineRead: true, hasOfflineResource: false, canDownload: false, taskId: null })
+
+    render(<MemoryRouter initialEntries={["/footprints"]}><FootprintsPage /></MemoryRouter>)
+
+    expect(await screen.findByText("继续记录读取失败")).toBeTruthy()
+    expect(screen.queryByText("暂无可继续的内容。")).toBeNull()
+    fireEvent.click(screen.getByRole("button", { name: "重试加载继续内容" }))
+    expect(await screen.findByRole("button", { name: "打开 恢复的项目" })).toBeTruthy()
+  })
+
+  it("separates a failed recent activity read from an empty result and retries it", async () => {
+    getContinueFootprintItems.mockResolvedValue([])
+    getRecentActivityFootprintItems
+      .mockRejectedValueOnce({ code: "DATABASE_ERROR", userMessage: "最近活动读取失败", retryable: true })
+      .mockResolvedValueOnce([])
+
+    render(<MemoryRouter initialEntries={["/footprints"]}><FootprintsPage /></MemoryRouter>)
+
+    expect(await screen.findByText("最近活动读取失败")).toBeTruthy()
+    expect(screen.queryByText("暂无最近活动。")).toBeNull()
+    fireEvent.click(screen.getByRole("button", { name: "重试加载最近活动" }))
+    expect(await screen.findByText("暂无最近活动。")).toBeTruthy()
   })
 })
 

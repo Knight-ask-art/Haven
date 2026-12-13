@@ -436,11 +436,13 @@ function applyAppearance(
 export async function loadSettingsRuntimeSnapshot(
   gateway: Pick<SettingsGateway, "settingsGet"> = settingsGateway,
   fonts: Pick<InterfaceFontGateway, "assetList"> = interfaceFontGateway,
-): Promise<{ snapshot: SettingsRuntimeSnapshot; degraded: boolean }> {
-  const [generalResult, appearanceResult, assetResult] = await Promise.allSettled([
+): Promise<{ snapshot: SettingsRuntimeSnapshot; degraded: boolean; fontAssets: Promise<InterfaceFontAsset[] | null> }> {
+  // A font directory read may involve unrelated asset metadata or a slow disk. Start it in
+  // parallel, but do not make settings projection, shell readiness, or startup routing wait for it.
+  const fontAssets = Promise.resolve().then(() => fonts.assetList()).catch(() => null)
+  const [generalResult, appearanceResult] = await Promise.allSettled([
     gateway.settingsGet("general"),
     gateway.settingsGet("appearance"),
-    fonts.assetList(),
   ])
   const general = generalResult.status === "fulfilled" && generalResult.value.value.section === "general"
     ? generalResult.value.value
@@ -448,12 +450,12 @@ export async function loadSettingsRuntimeSnapshot(
   const appearance = appearanceResult.status === "fulfilled" && appearanceResult.value.value.section === "appearance"
     ? appearanceResult.value.value
     : DEFAULT_RUNTIME_SNAPSHOT.appearance
-  // 资产列表读失败不把整个 Shell 判成 degraded：界面按 system 字体渲染仍然完全可用，
-  // 只是「导入字体」暂时无法解析（resolveInterfaceFont 会拒绝应用未知 id）。
-  const interfaceFontAssets = assetResult.status === "fulfilled" ? assetResult.value : []
+  // Keep the last confirmed metadata while the independent font read is pending; a failure
+  // leaves the safe system font projection in place without degrading core settings.
   return {
-    snapshot: { general, appearance, interfaceFontAssets },
+    snapshot: { general, appearance, interfaceFontAssets: runtimeSnapshot.interfaceFontAssets },
     degraded: generalResult.status === "rejected" || appearanceResult.status === "rejected",
+    fontAssets,
   }
 }
 
@@ -496,10 +498,17 @@ export function useSettingsRuntime(): {
     setSettingsRuntimeStatus("loading")
     // 在请求发出之前记下代数：这段时间里用户改过的分区不能被这次加载结果顶回去。
     const epochsAtRequestStart = captureSettingsRuntimeEpochs()
-    void loadSettingsRuntimeSnapshot().then(({ snapshot: loaded, degraded }) => {
+    void loadSettingsRuntimeSnapshot().then(({ snapshot: loaded, degraded, fontAssets }) => {
       if (!active) return
       publishLoadedSettingsRuntime(loaded, epochsAtRequestStart)
       setSettingsRuntimeStatus(degraded ? "degraded" : "ready")
+      void fontAssets.then((assets) => {
+        if (!active) return
+        if (captureSettingsRuntimeEpochs().interfaceFontAssets !== epochsAtRequestStart.interfaceFontAssets) return
+        // A failed refresh clears unverified imported-font metadata so a stale id
+        // falls back to the system font. It still does not degrade shell readiness.
+        publishInterfaceFontAssets(assets ?? [])
+      })
     })
     return () => {
       active = false

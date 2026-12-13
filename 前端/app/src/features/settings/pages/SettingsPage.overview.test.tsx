@@ -176,7 +176,7 @@ describe("reading overview states", () => {
   it("keeps the ready state free of both the empty copy and the unavailable copy", () => {
     const html = renderOverview({ status: "ready", stats: READY_STATS })
 
-    expect(html).toContain("小说")
+    expect(html).toContain("图书")
     expect(html).toContain("3 天")
     expect(html).not.toContain(NO_RECORD_COPY)
     expect(html).not.toContain(NO_DATA_COPY)

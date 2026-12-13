@@ -24,7 +24,7 @@ describe("reading overview presentation model", () => {
   })
 
   it("maps the canonical content categories to the overview labels", () => {
-    expect(contentCategoryLabel("book")).toBe("小说")
+    expect(contentCategoryLabel("book")).toBe("图书")
     expect(contentCategoryLabel("comic")).toBe("漫画")
     expect(contentCategoryLabel("video")).toBe("影视")
     expect(contentCategoryLabel("periodical")).toBe("报刊")
