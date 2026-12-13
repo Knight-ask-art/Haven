@@ -152,12 +152,24 @@ function Assert-Inputs {
   $probeFile = Join-Path $RunTemp 'probe.py'
   [IO.File]::WriteAllText($probeFile, $probeCode, [Text.Encoding]::ASCII)
   $probeError = Join-Path $RunTemp 'probe-error.txt'
-  $probeOutput = & $python $probeFile 2> $probeError
-  if ($LASTEXITCODE -ne 0) {
-    $reason = Get-Content -LiteralPath $probeError -Tail 2 | Out-String
-    throw "OEM Python 依赖检查失败。$reason"
+  # Windows PowerShell 5.1 wraps redirected native stderr as ErrorRecord.
+  # Keep dependency warnings as evidence and fail on exit status or bad JSON.
+  $probeOutput = Join-Path $RunTemp 'probe-output.txt'
+  $probe = Start-Process -FilePath $python -ArgumentList @((Quote-ProcessArgument $probeFile)) `
+    -NoNewWindow -PassThru -RedirectStandardOutput $probeOutput -RedirectStandardError $probeError
+  if (-not $probe.WaitForExit(120000)) {
+    $probe.Kill()
+    throw 'OEM Python runtime probe timed out'
   }
-  $pythonJson = ($probeOutput | Select-Object -Last 1 | Out-String).Trim() | ConvertFrom-Json
+  $probe.WaitForExit()
+  $probe.Refresh()
+  $reason = [IO.File]::ReadAllText($probeError).Trim()
+  if ($reason.Length -gt 520) { $reason = $reason.Substring($reason.Length - 520) }
+  $script:PythonFacts['diagnostics'] = $reason
+  if ($probe.ExitCode -ne 0) {
+    throw "OEM Python 依赖检查失败（exit=$($probe.ExitCode)）。$reason"
+  }
+  $pythonJson = [IO.File]::ReadAllText($probeOutput).Trim() | ConvertFrom-Json
   if ([string]$pythonJson.version -notlike '3.12.*' -or [int]$pythonJson.pointerBits -ne 64) {
     throw 'OEM Python 必须是 64 位 Python 3.12。'
   }
