@@ -22,13 +22,14 @@ pub(super) fn save(conn: &Connection, version: &str) -> Result<(), AppError> {
     }
     let source = Path::new(source);
     let directory = source.parent().ok_or_else(backup_error)?.join("backups");
-    let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
-    {
+    let created = {
         use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    match builder.create(&directory) {
+        fs::DirBuilder::new().mode(0o700).create(&directory)
+    };
+    #[cfg(not(unix))]
+    let created = fs::create_dir(&directory);
+    match created {
         Ok(()) => {}
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(err) => return Err(backup_error().with_source(err)),
