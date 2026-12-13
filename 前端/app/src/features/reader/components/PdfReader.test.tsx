@@ -139,6 +139,30 @@ describe("PdfReader canvas rendering", () => {
     expect(view.queryByText(/损坏/)).toBeNull()
   })
 
+  it("reloads the PDF after a retryable range failure", async () => {
+    const renderCalls: RenderParams[] = []
+    const page = createFakePage(renderCalls)
+    pdfDocument.loadPdfDocument
+      .mockRejectedValueOnce(new pdfDocument.PdfReaderError("PDF_RANGE_FAILED", "range failed"))
+      .mockResolvedValueOnce({ numPages: 1, getPage: async () => page })
+    const view = render(<PdfReader bytes={new ArrayBuffer(8)} />)
+    fireEvent.click(await view.findByRole("button", { name: "重新加载 PDF" }))
+    await waitFor(() => expect(pdfDocument.loadPdfDocument).toHaveBeenCalledTimes(2))
+    await waitFor(() => expect(renderCalls).toHaveLength(1))
+  })
+
+  it("offers reload when a later page text range fails after the page rendered", async () => {
+    const renderCalls: RenderParams[] = []
+    const page = createFakePage(renderCalls)
+    page.getTextContent = vi.fn(async () => {
+      throw new pdfDocument.PdfReaderError("PDF_RANGE_FAILED", "range failed")
+    })
+    pdfDocument.loadPdfDocument.mockResolvedValue({ numPages: 1, getPage: async () => page })
+    const view = render(<PdfReader bytes={new ArrayBuffer(8)} />)
+    expect(await view.findByRole("button", { name: "重新加载 PDF" })).toBeTruthy()
+    expect(renderCalls).toHaveLength(1)
+  })
+
   it("renders through the canvas 2D context rather than the canvas element", async () => {
     const renderCalls: RenderParams[] = []
     const onLocatorChange = vi.fn()

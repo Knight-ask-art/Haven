@@ -203,7 +203,7 @@ function readablePdfError(error: unknown, fallback: string): HavenErrorType {
   return new HavenError({
     code: "FORMAT_UNSUPPORTED",
     userMessage,
-    retryable: false,
+    retryable: error.code === "PDF_RANGE_FAILED" || error.code === "PDF_LOAD_FAILED",
   })
 }
 
@@ -240,6 +240,7 @@ export function PdfReader({ bytes, source, mediaItemId, restoreLocator, onLocato
   const searchAbortRef = useRef<AbortController | null>(null)
   const [zoom, setZoom] = useState(1)
   const [state, setState] = useState<PdfState>({ status: "loading" })
+  const [loadAttempt, setLoadAttempt] = useState(0)
   const [pageDraft, setPageDraft] = useState("1")
   const [searchOpen, setSearchOpen] = useState(false)
   const [searchQuery, setSearchQuery] = useState("")
@@ -347,7 +348,7 @@ export function PdfReader({ bytes, source, mediaItemId, restoreLocator, onLocato
       abortController.abort()
       void destroyPdfDocument(document)
     }
-  }, [bytes, source, mediaItemId])
+  }, [bytes, source, mediaItemId, loadAttempt])
 
   useEffect(() => {
     if (state.status !== "ready") return
@@ -456,8 +457,13 @@ export function PdfReader({ bytes, source, mediaItemId, restoreLocator, onLocato
           const textContent = await page.getTextContent()
           if (cancelled || requestRef.current !== requestId) return
           pageText = await buildTextLayer(viewport, textContent)
-        } catch {
-          // Keep the canvas and report a locator without a text anchor.
+        } catch (error: unknown) {
+          if (!cancelled && requestRef.current === requestId
+            && error instanceof PdfReaderError && error.code === "PDF_RANGE_FAILED") {
+            setState({ status: "error", error: readablePdfError(error, "PDF 分段读取失败，请重试。") })
+            return
+          }
+          // Keep the canvas and report a locator without a text anchor for optional text failures.
         }
         let textAnchor: TextAnchorDto | null = null
         if (pageText && pageText.length >= 12) {
@@ -551,7 +557,16 @@ export function PdfReader({ bytes, source, mediaItemId, restoreLocator, onLocato
     return <div className={cn("flex min-h-[240px] items-center justify-center text-sm opacity-60", className)}>正在解析 PDF…</div>
   }
   if (state.status === "error") {
-    return <div className={cn("flex min-h-[240px] items-center justify-center px-6 text-center text-sm", className)}>{state.error.message}</div>
+    return (
+      <div className={cn("flex min-h-[240px] flex-col items-center justify-center gap-3 px-6 text-center text-sm", className)}>
+        <p role="alert">{state.error.message}</p>
+        {state.error.retryable && (
+          <button type="button" className="rounded border px-3 py-1.5" onClick={() => setLoadAttempt((attempt) => attempt + 1)}>
+            重新加载 PDF
+          </button>
+        )}
+      </div>
+    )
   }
 
   const requestLocatorView = (page: number, zoom: number) => {
@@ -656,9 +671,13 @@ export function PdfReader({ bytes, source, mediaItemId, restoreLocator, onLocato
       const flat = flattenPdfSearchHits(hits)
       setSearchState({ status: "done", query: normalizePdfQuery(query), hits, flat, totalMatches: flat.length, activeIndex: 0, outlineIntent })
       if (flat[0] && outlineIntentRef.current === outlineIntent) setPage(flat[0].pageNumber)
-    } catch {
+    } catch (error: unknown) {
       if (isCurrentSearch()) {
-        setSearchState({ status: "error", message: "页面文本读取失败，请重新搜索。" })
+        if (error instanceof PdfReaderError && error.code === "PDF_RANGE_FAILED") {
+          setState({ status: "error", error: readablePdfError(error, "PDF 分段读取失败，请重试。") })
+        } else {
+          setSearchState({ status: "error", message: "页面文本读取失败，请重新搜索。" })
+        }
       }
     }
   }
