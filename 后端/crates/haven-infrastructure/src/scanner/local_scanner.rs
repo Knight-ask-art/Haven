@@ -72,6 +72,14 @@ pub struct ScanReport {
     pub errors: u64,
 }
 
+#[derive(Default)]
+struct ScanObservations {
+    // Include pruned directories, skipped files, links and all image pages.
+    paths: std::collections::HashSet<String>,
+    // A registered directory can still exist after losing its last page.
+    empty_image_sequences: std::collections::HashSet<String>,
+}
+
 /// 本地媒体库扫描器。
 pub struct LocalLibraryScanner {
     db: Arc<Db>,
@@ -332,14 +340,9 @@ impl LocalLibraryScanner {
             .collect();
         // D1：是否完整观察（无取消、无令观察不确定的枚举或读取失败）。
         let mut scan_complete = true;
-        // D1：所有实际访问到的条目身份（含剪枝目录、临时文件、未知扩展名、符号链接、
-        // 图片页文件）——这些路径绝不能被标记 Missing。
-        let mut observed: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut observations = ScanObservations::default();
         // D1：推迟写入的新条目（Existing Match 未命中且暂不能断定是否改名/复制）。
         let mut deferred: Vec<(PathBuf, PreparedEntry)> = Vec::new();
-        // A registered image-sequence directory remains on disk after its
-        // last page is removed, so NotFound alone cannot establish loss.
-        let mut empty_image_sequences = std::collections::HashSet::new();
         for entry in WalkDir::new(&root)
             .follow_links(false)
             // 忽略的目录必须在**枚举阶段**剪枝：只 `continue` 会跳过目录条目本身，
@@ -377,7 +380,7 @@ impl LocalLibraryScanner {
                 }
             };
             // D1：条目已被访问（含被剪枝的目录本身）→ 其路径不是缺失证据。
-            observed.insert(observation_key(entry.path()));
+            observations.paths.insert(observation_key(entry.path()));
             // 符号链接显式上报（follow_links(false) 下不遍历）：链接组织的目录
             // 此前会被静默扫成"0 条目 Completed"，无从排查（审查 P2-1）。
             // C-06：仅上报条目名，不携带本地路径。
@@ -424,12 +427,12 @@ impl LocalLibraryScanner {
                     Ok(Some(detected)) => {
                         report.files_seen += 1;
                         // D1：图片页文件本身绝不作为独立资源或缺失候选。
-                        observe_image_sequence_pages(path, &mut observed);
+                        observe_image_sequence_pages(path, &mut observations.paths);
                         detected
                     }
                     Ok(None) => {
                         if known_sequence {
-                            empty_image_sequences.insert(key);
+                            observations.empty_image_sequences.insert(key);
                         }
                         continue;
                     }
@@ -544,7 +547,8 @@ impl LocalLibraryScanner {
         // Only a complete scan can establish a unique rename. Incomplete scans
         // may still import unrelated paths, but must not turn a credible rename
         // into a permanent second identity before the next complete scan.
-        let rename_plan = plan_rename_reuse(&root, &root_candidates, &deferred, &observed);
+        let rename_plan =
+            plan_rename_reuse(&root, &root_candidates, &deferred, &observations.paths);
         // Ordinary writes can reveal a late file error. Finish them before
         // changing any old identity, even if the filesystem enumerated a
         // planned rename first. Within each group retain enumeration order.
@@ -716,8 +720,7 @@ impl LocalLibraryScanner {
                 storage_id,
                 &root,
                 &root_candidates,
-                &observed,
-                &empty_image_sequences,
+                &observations,
                 observer,
             )
             .await?;
@@ -1355,10 +1358,13 @@ impl LocalLibraryScanner {
         storage_id: StorageLocationId,
         root: &Path,
         candidates: &[Resource],
-        observed: &std::collections::HashSet<String>,
-        empty_image_sequences: &std::collections::HashSet<String>,
+        observations: &ScanObservations,
         observer: Option<&dyn ScanObserver>,
     ) -> Result<(), AppError> {
+        let ScanObservations {
+            paths: observed,
+            empty_image_sequences,
+        } = observations;
         let mut absent: Vec<Resource> = Vec::new();
         for candidate in candidates {
             let ResourceLocator::LocalPath { path } = &candidate.locator else {
