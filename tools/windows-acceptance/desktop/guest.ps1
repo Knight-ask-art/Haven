@@ -151,25 +151,29 @@ function Assert-Inputs {
   $probeCode = 'import json,platform,sqlite3,sys,pywinauto,comtypes,win32api,reportlab,PIL; print(json.dumps({"version":platform.python_version(),"architecture":platform.architecture()[0],"sqliteVersion":sqlite3.sqlite_version,"pointerBits":8*__import__("struct").calcsize("P")}))'
   $probeFile = Join-Path $RunTemp 'probe.py'
   [IO.File]::WriteAllText($probeFile, $probeCode, [Text.Encoding]::ASCII)
-  $probeError = Join-Path $RunTemp 'probe-error.txt'
   # Windows PowerShell 5.1 wraps redirected native stderr as ErrorRecord.
   # Keep dependency warnings as evidence and fail on exit status or bad JSON.
-  $probeOutput = Join-Path $RunTemp 'probe-output.txt'
-  $probe = Start-Process -FilePath $python -ArgumentList @((Quote-ProcessArgument $probeFile)) `
-    -NoNewWindow -PassThru -RedirectStandardOutput $probeOutput -RedirectStandardError $probeError
+  $probe = [Diagnostics.Process]::new()
+  $probe.StartInfo.FileName = $python
+  $probe.StartInfo.Arguments = Quote-ProcessArgument $probeFile
+  $probe.StartInfo.UseShellExecute = $false
+  $probe.StartInfo.CreateNoWindow = $true
+  $probe.StartInfo.RedirectStandardOutput = $true
+  $probe.StartInfo.RedirectStandardError = $true
+  if (-not $probe.Start()) { throw 'Could not start Python runtime probe' }
+  $probeOutput = $probe.StandardOutput.ReadToEndAsync()
+  $probeError = $probe.StandardError.ReadToEndAsync()
   if (-not $probe.WaitForExit(120000)) {
     $probe.Kill()
     throw 'OEM Python runtime probe timed out'
   }
-  $probe.WaitForExit()
-  $probe.Refresh()
-  $reason = [IO.File]::ReadAllText($probeError).Trim()
+  $reason = ([string]$probeError.Result).Trim()
   if ($reason.Length -gt 520) { $reason = $reason.Substring($reason.Length - 520) }
   $script:PythonFacts['diagnostics'] = $reason
   if ($probe.ExitCode -ne 0) {
     throw "OEM Python 依赖检查失败（exit=$($probe.ExitCode)）。$reason"
   }
-  $pythonJson = [IO.File]::ReadAllText($probeOutput).Trim() | ConvertFrom-Json
+  $pythonJson = ([string]$probeOutput.Result).Trim() | ConvertFrom-Json
   if ([string]$pythonJson.version -notlike '3.12.*' -or [int]$pythonJson.pointerBits -ne 64) {
     throw 'OEM Python 必须是 64 位 Python 3.12。'
   }
