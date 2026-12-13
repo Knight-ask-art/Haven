@@ -88,7 +88,9 @@ impl LocalAppInfoProvider {
     fn latest_database_version(&self) -> Result<String, AppError> {
         let conn = self.db.lock();
         conn.query_row(
-            "SELECT version FROM schema_migrations ORDER BY applied_at DESC, rowid DESC LIMIT 1",
+            // The migration runner validates the registry in insertion order.
+            // A user's wall clock may have moved backwards between upgrades.
+            "SELECT version FROM schema_migrations ORDER BY rowid DESC LIMIT 1",
             [],
             |row| row.get::<_, String>(0),
         )
@@ -322,7 +324,26 @@ mod tests {
             std::env::temp_dir().join("haven-app-info-cache"),
         );
         let facts = provider.get().unwrap();
-        assert_eq!(facts.database_version, "057_local_series_directories");
+        assert_eq!(facts.database_version, "058_download_failure_reason");
+        let failure_column: bool = provider.db.lock().query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('download_tasks') WHERE name='failure_code')",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        assert!(
+            failure_column,
+            "the reported migration must have created its column"
+        );
+
+        // The previous release could have been installed with a future date.
+        assert_eq!(provider.db.lock().execute(
+            "UPDATE schema_migrations SET applied_at=?1 WHERE version='057_local_series_directories'",
+            [i64::MAX],
+        ).unwrap(), 1);
+        assert_eq!(
+            provider.get().unwrap().database_version,
+            facts.database_version
+        );
         assert_eq!(facts.source_pack_version.as_deref(), Some("builtin-1"));
         assert!(facts.third_party_notices.is_empty());
         assert_eq!(facts.app_license.as_deref(), Some("MIT"));
