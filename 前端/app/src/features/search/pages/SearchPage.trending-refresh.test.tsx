@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
+import { act, cleanup, fireEvent, render, renderHook, screen } from "@testing-library/react"
 import { MemoryRouter } from "react-router"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { HavenError } from "@/lib/ipc/errors"
+import { useTrendingBoards } from "../hooks/use-trending-boards"
 import { SearchPage } from "./SearchPage"
 
 const mocks = vi.hoisted(() => ({ snapshot: vi.fn(), refresh: vi.fn() }))
@@ -103,4 +104,41 @@ it("keeps the locally read cache through failed online refreshes without rereadi
   expect(mocks.refresh).toHaveBeenCalledTimes(2)
   expect(screen.getByRole("heading", { name: "已确认榜" })).toBeTruthy()
   expect(screen.getByText(failureText)).toBeTruthy()
+})
+
+it("shows the backend's stale-cache state and safe refresh reason", async () => {
+  mocks.refresh.mockResolvedValue({
+    ...boards("后端回退榜"), staleCache: true, lastRefreshedAt: 1_700_000_000_000,
+    refreshWarning: "热榜来源暂时没有可用数据",
+  })
+  await renderSearch()
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "联网更新热榜" })) })
+  expect(screen.getByText("热榜来源暂时没有可用数据")).toBeTruthy()
+  expect(screen.getByText(/上次更新：/)).toBeTruthy()
+  expect(screen.getByRole("button", { name: "稍后重试" })).toBeTruthy()
+})
+
+it("surfaces a failed refresh of missing categories even if the available cache is fresh", async () => {
+  mocks.refresh.mockResolvedValue({
+    ...boards("仍可查看"), staleCache: false, lastRefreshedAt: 1_700_000_000_000,
+    refreshWarning: "部分榜单无法更新",
+  })
+  await renderSearch()
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "联网更新热榜" })) })
+  expect(screen.getByRole("heading", { name: "仍可查看" })).toBeTruthy()
+  expect(screen.getByText("部分榜单无法更新")).toBeTruthy()
+  expect((screen.getByRole("button", { name: "稍后重试" }) as HTMLButtonElement).disabled).toBe(true)
+})
+
+it("does not reuse a previous request for online refresh when reactivated", async () => {
+  mocks.refresh.mockResolvedValue(boards("联网请求"))
+  const view = renderHook((active) => useTrendingBoards(active), { initialProps: true })
+  await act(async () => {})
+  await act(async () => { view.result.current.retry() })
+  expect(mocks.refresh).toHaveBeenCalledTimes(1)
+  await act(async () => { view.rerender(false) })
+  await act(async () => { view.rerender(true) })
+  expect(mocks.refresh).toHaveBeenCalledTimes(1)
+  expect(mocks.snapshot).toHaveBeenCalledTimes(2)
+  expect(view.result.current.boards?.boards[0].title).toBe("缓存测试榜")
 })

@@ -524,7 +524,7 @@ function TrendingBoardsFromBackend({ category, onOpenItem }: { category: SearchC
     return (
       <section className="w-full flex flex-col gap-6 max-w-[1600px] mx-auto">
         <h2 className="text-xl font-bold tracking-tight">热门排行</h2>
-        <p className="text-xs text-muted-foreground">{error?.dto.userMessage ?? "暂无已保存的热榜"}</p>
+        <p className="text-xs text-muted-foreground">{error ? "暂无可用热榜，网络恢复后可重试" : "暂无已保存的热榜"}</p>
         <button
           type="button"
           onClick={retry}
@@ -542,6 +542,7 @@ function TrendingBoardsFromBackend({ category, onOpenItem }: { category: SearchC
       <div className="flex flex-wrap items-center gap-2">
         <h2 className="text-xl font-bold tracking-tight">热门排行</h2>
         {refreshing && <span className="text-xs font-normal text-muted-foreground">正在更新</span>}
+        {boards?.lastRefreshedAt != null && <span className="text-xs text-muted-foreground">上次更新：{new Date(boards.lastRefreshedAt).toLocaleString()}</span>}
         {status !== "refreshing" && <button
           type="button"
           onClick={retry}
@@ -553,9 +554,10 @@ function TrendingBoardsFromBackend({ category, onOpenItem }: { category: SearchC
       </div>
       {status === "error" && (
         <div className="flex flex-wrap items-center gap-2">
-          <p role="status" className="text-xs text-muted-foreground">未能更新热榜，仍显示上次保存的榜单。</p>
+          <p role="status" className="text-xs text-muted-foreground">{boards?.refreshWarning ?? "未能更新热榜，仍显示上次保存的榜单。"}</p>
         </div>
       )}
+      {boards?.staleCache && status !== "error" && <p role="status" className="text-xs text-muted-foreground">当前显示已保存的旧榜单。</p>}
       <div className={`search-trending-grid${visibleBoards.length === 1 ? " search-trending-grid--single" : ""}`}>
         {visibleBoards.map((board) => (
           <TrendingBoard

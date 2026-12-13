@@ -15,81 +15,66 @@ export interface TrendingState {
 
 const REFRESH_COOLDOWN_MS = 60_000
 
-/**
- * 搜索空态的本地快照优先加载器：
- * Query 先返回可用快照，随后 Refresh 替换它；旧请求不能覆盖新搜索状态。
- */
+const emptyState: TrendingState = {
+  boards: null, status: "loading", error: null, retryAvailableAt: null,
+}
+
+/** 页面激活只读本地快照。每次联网都必须由当次点击触发。 */
 export function useTrendingBoards(active: boolean): TrendingState & { retry: () => void } {
-  const [state, setState] = useState<TrendingState>({
-    boards: null,
-    status: "loading",
-    error: null,
-    retryAvailableAt: null,
-  })
-  const [retryRevision, setRetryRevision] = useState(0)
+  const [state, setState] = useState<TrendingState>(emptyState)
   const generation = useRef(0)
+  const refreshing = useRef(false)
 
   useEffect(() => {
-    const currentGeneration = ++generation.current
-    if (!active) {
-      setState({ boards: null, status: "loading", error: null, retryAvailableAt: null })
-      return
-    }
-
-    let cancelled = false
-    setState((current) => ({
-      ...current,
-      status: current.boards?.boards.length ? "refreshing" : "loading",
-      error: null,
-      retryAvailableAt: null,
-    }))
-
-    const stillCurrent = () => !cancelled && generation.current === currentGeneration
-    const load = async () => {
-      if (retryRevision === 0) {
-        try {
-          const snapshot = await getTrendingBoards()
-          if (!stillCurrent()) return
-          setState({
-            boards: snapshot,
-            status: "ready",
-            error: null,
-            retryAvailableAt: null,
-          })
-        } catch (error) {
-          if (!stillCurrent()) return
-          setState((current) => ({
-            ...current,
-            status: "ready",
-            error: toHavenErrorOrNull(error),
-            retryAvailableAt: null,
-          }))
+    const current = ++generation.current
+    refreshing.current = false
+    setState(emptyState)
+    if (!active) return
+    void getTrendingBoards().then(
+      (boards) => {
+        if (generation.current === current) setState({ ...emptyState, boards, status: "ready" })
+      },
+      (error) => {
+        if (generation.current === current) {
+          setState({ ...emptyState, status: "ready", error: toHavenErrorOrNull(error) })
         }
-        // Reading the saved snapshot is local. Only the button's retry action
-        // advances retryRevision and reaches the online refresh below.
-        return
-      }
-      try {
-        const refreshed = await refreshTrendingBoards()
-        if (!stillCurrent()) return
-        setState({ boards: refreshed, status: "ready", error: null, retryAvailableAt: null })
-      } catch (error) {
-        if (!stillCurrent()) return
-        const refreshError = toHavenErrorOrNull(error)
-        setState((current) => ({
-          boards: current.boards?.boards.length ? current.boards : null,
-          status: "error",
-          error: refreshError,
+      },
+    )
+    return () => { generation.current++ }
+  }, [active])
+
+  const retry = useCallback(() => {
+    if (!active || refreshing.current || state.status === "loading"
+      || (state.retryAvailableAt && state.retryAvailableAt > Date.now())) return
+    const current = ++generation.current
+    refreshing.current = true
+    setState((previous) => ({
+      ...previous, status: previous.boards?.boards.length ? "refreshing" : "loading",
+      error: null, retryAvailableAt: null,
+    }))
+    void refreshTrendingBoards().then(
+      (boards) => {
+        if (generation.current !== current) return
+        refreshing.current = false
+        // A refresh of missing categories can fail while another cached
+        // category is still within its TTL.
+        const failed = Boolean(boards.refreshWarning || boards.staleCache)
+        setState({
+          boards, status: failed ? "error" : "ready", error: null,
+          retryAvailableAt: failed ? Date.now() + REFRESH_COOLDOWN_MS : null,
+        })
+      },
+      (error) => {
+        if (generation.current !== current) return
+        refreshing.current = false
+        setState((previous) => ({
+          boards: previous.boards?.boards.length ? previous.boards : null,
+          status: "error", error: toHavenErrorOrNull(error),
           retryAvailableAt: Date.now() + REFRESH_COOLDOWN_MS,
         }))
-      }
-    }
-    void load()
-
-    return () => {
-      cancelled = true
-    }
-  }, [active, retryRevision])
+      },
+    )
+  }, [active, state.retryAvailableAt, state.status])
 
   useEffect(() => {
     if (!state.retryAvailableAt) return
@@ -97,11 +82,6 @@ export function useTrendingBoards(active: boolean): TrendingState & { retry: () 
       setState((current) => ({ ...current, retryAvailableAt: null }))
     }, Math.max(0, state.retryAvailableAt - Date.now()))
     return () => window.clearTimeout(timeout)
-  }, [state.retryAvailableAt])
-
-  const retry = useCallback(() => {
-    if (state.retryAvailableAt && state.retryAvailableAt > Date.now()) return
-    setRetryRevision((current) => current + 1)
   }, [state.retryAvailableAt])
 
   return { ...state, retry }

@@ -2746,11 +2746,11 @@ export class MockHavenClient implements HavenClient {
   }
 
   async trendingBoardsGet(): Promise<import("./generated/wire").TrendingBoardsDto> {
-    return { schemaVersion: 1, boards: [] };
+    return { schemaVersion: 1, boards: [], staleCache: false, lastRefreshedAt: null, refreshWarning: null };
   }
 
   async trendingBoardsRefresh(): Promise<import("./generated/wire").TrendingBoardsDto> {
-    return { schemaVersion: 1, boards: [] };
+    return { schemaVersion: 1, boards: [], staleCache: false, lastRefreshedAt: null, refreshWarning: null };
   }
 
   async appInfoGet(): Promise<AppInfoDto> {

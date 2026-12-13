@@ -3,4 +3,8 @@ import type { ContentCategory } from "./ContentCategory";
 import type { DownloadStateDto } from "./DownloadStateDto";
 import type { MediaTypeDto } from "./MediaTypeDto";
 
-export type DownloadTaskDto = { schemaVersion: 1, taskId: string, workId: string | null, editionId: string | null, mediaItemId: string | null, sourceResourceId: string, targetStorageId: string, offlineResourceId: string | null, offlineFileState?: "available" | "missing" | "unavailable", title: string, mediaType: MediaTypeDto, category: ContentCategory, posterUri: string | null, state: DownloadStateDto, bytesTotal: number | null, bytesDownloaded: number, speedBps: number | null, etaSeconds: number | null, progressRatio: number | null, batchId?: string | null, createdAt: string, updatedAt: string, };
+export type DownloadTaskDto = { schemaVersion: 1, taskId: string, 
+/**
+ * Opaque continuation of a full page. Never derive this from the displayed time.
+ */
+pageCursor?: string, workId: string | null, editionId: string | null, mediaItemId: string | null, sourceResourceId: string, targetStorageId: string, offlineResourceId: string | null, offlineFileState?: "available" | "missing" | "unavailable", failureCode?: string, title: string, mediaType: MediaTypeDto, category: ContentCategory, posterUri: string | null, state: DownloadStateDto, bytesTotal: number | null, bytesDownloaded: number, speedBps: number | null, etaSeconds: number | null, progressRatio: number | null, batchId?: string | null, createdAt: string, updatedAt: string, };

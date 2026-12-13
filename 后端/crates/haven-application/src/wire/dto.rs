@@ -3586,6 +3586,16 @@ pub struct TrendingBoardsDto {
     #[ts(type = "1")]
     pub schema_version: u32,
     pub boards: Vec<TrendingBoardDto>,
+    /// Backend-confirmed cache state; clients must not infer it from age.
+    #[serde(default)]
+    pub stale_cache: bool,
+    /// Unix milliseconds from the newest board included in this snapshot.
+    #[serde(default)]
+    #[ts(type = "number | null")]
+    pub last_refreshed_at: Option<i64>,
+    /// Safe, user-readable reason when refresh returned a stale snapshot.
+    #[serde(default)]
+    pub refresh_warning: Option<String>,
 }
 
 // ---------- v0.2 About / Diagnostics（V02-SETTINGS-ABOUT-DIAGNOSTICS-008） ----------

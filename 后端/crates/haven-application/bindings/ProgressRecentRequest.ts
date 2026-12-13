@@ -3,4 +3,8 @@
 /**
  * `progress_recent` 请求（契约 §23.1）：最近活跃进度（首页 Continue 数据源）。
  */
-export type ProgressRecentRequest = { limit: number | null, };
+export type ProgressRecentRequest = { limit: number | null, 
+/**
+ * 候选读取偏移量；省略时保持原来的第一页语义。
+ */
+offset?: number, };
