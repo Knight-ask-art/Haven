@@ -24,13 +24,25 @@ if ($Child) {
         $env:USERPROFILE = $profilePath
         $env:HOMEDRIVE = $profilePath.Substring(0,2)
         $env:HOMEPATH = $profilePath.Substring(2)
-        $env:APPDATA = [Environment]::GetFolderPath('ApplicationData', 'Create')
-        $env:LOCALAPPDATA = [Environment]::GetFolderPath('LocalApplicationData', 'Create')
-        foreach ($folder in 'APPDATA','LOCALAPPDATA') {
-            $path = [Environment]::GetEnvironmentVariable($folder)
-            if (-not $path.StartsWith($profilePath + '\', [StringComparison]::OrdinalIgnoreCase)) {
-                throw "The standard user's $folder is not inside its profile."
+        # Windows may cache a launching account's LOCALAPPDATA in the
+        # inherited process environment. Resolve the interactive SID's own
+        # known-folder settings (REG_EXPAND_SZ) against its loaded profile.
+        $known = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders')
+        if ($null -eq $known) { throw 'User shell folders are unavailable.' }
+        try {
+            foreach ($pair in @(@('APPDATA','AppData'), @('LOCALAPPDATA','Local AppData'))) {
+                $folder = $pair[0]
+                $raw = $known.GetValue($pair[1], $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+                if (-not $raw) { throw "The new profile has no $folder setting." }
+                $path = [IO.Path]::GetFullPath([Environment]::ExpandEnvironmentVariables($raw))
+                if (-not $path.StartsWith($profilePath + '\', [StringComparison]::OrdinalIgnoreCase)) {
+                    throw "The standard user's registry points $folder outside its profile."
+                }
+                [Environment]::SetEnvironmentVariable($folder, $path)
+                [IO.Directory]::CreateDirectory($path) | Out-Null
             }
+        } finally {
+            $known.Dispose()
         }
         $env:RUNNER_ENVIRONMENT = $job.environment
         $env:RUNNER_TEMP = Join-Path $env:LOCALAPPDATA 'Temp\Haven #1 & 汉字'
