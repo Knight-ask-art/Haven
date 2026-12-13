@@ -753,13 +753,17 @@ async fn run_dispatch(
         });
     }
 
-    if query.category == Some(crate::wire::QueryCategory::Video)
-        && !jobs.iter().any(|job| {
-            job.descriptor
-                .kinds
-                .contains(&crate::wire::SourceKindDto::OnlineRead)
-        })
-    {
+    let report_missing_video_source = match query.category {
+        Some(crate::wire::QueryCategory::Video) => !jobs.iter().any(|job| {
+            job.descriptor.kinds.contains(&crate::wire::SourceKindDto::OnlineRead)
+        }),
+        None | Some(crate::wire::QueryCategory::All) => !jobs.iter().any(|job| {
+            job.descriptor.categories.contains(&crate::wire::SourceCategoryDto::Video)
+                && job.descriptor.kinds.contains(&crate::wire::SourceKindDto::OnlineRead)
+        }),
+        Some(_) => false,
+    };
+    if report_missing_video_source {
         emitter.emit(
             SearchSourceEventKind::Warning,
             None,
@@ -1577,6 +1581,40 @@ mod tests {
         assert_eq!(terminal, None);
         let events = sink.events.lock().unwrap();
         assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0].data.code.as_deref(),
+            Some("NO_VIDEO_PLAYBACK_SOURCE")
+        );
+        assert!(events[0].data.source_id.is_none());
+    }
+
+    #[tokio::test]
+    async fn all_category_search_reports_when_no_video_playback_source_is_runnable() {
+        let sink = Arc::new(CaptureSink {
+            events: Mutex::new(Vec::new()),
+        });
+        let emitter = Arc::new(TaskEmitter {
+            operation_id: "empty-all".into(),
+            sink: sink.clone(),
+            emit_lock: Mutex::new(0),
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        run_dispatch(
+            Vec::new(),
+            DispatchQuery {
+                text: "fixture".into(),
+                category: None,
+                limit: 2,
+            },
+            Vec::new(),
+            emitter,
+            Arc::new(Mutex::new(vec![])),
+            no_health(),
+        )
+        .await;
+        let events = sink.events.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, SearchSourceEventKind::Warning);
         assert_eq!(
             events[0].data.code.as_deref(),
             Some("NO_VIDEO_PLAYBACK_SOURCE")

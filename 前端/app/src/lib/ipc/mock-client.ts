@@ -2240,8 +2240,8 @@ export class MockHavenClient implements HavenClient {
     const deliverRest = async (): Promise<void> => {
       const eligible = registry.sources.filter(source => source.enabled && source.kinds.includes("search")
         && (!request.category || request.category === "all" || source.categories.includes(request.category)));
-      if (request.category === "video" && !eligible.some(source =>
-        source.kinds.includes("online_read") && source.endpointConfigured)) {
+      if ((!request.category || request.category === "all" || request.category === "video") && !eligible.some(source =>
+        source.categories.includes("video") && source.kinds.includes("online_read") && source.endpointConfigured)) {
         emit("warning", null, "NO_VIDEO_PLAYBACK_SOURCE");
       }
       for (const source of eligible) {

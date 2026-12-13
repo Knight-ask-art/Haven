@@ -49,17 +49,25 @@ function evidenceShort(evidence?: CandidateEvidence): string {
 const SOURCE_SEARCH_BUSY = "SOURCE_SEARCH_BUSY"
 
 type SectionStatus = "idle" | "searching" | "done" | "failed"
+// Submission ids live for the lifetime of this renderer. A restored search page
+// may mount again, but a URL or history return must not replay its authorization.
+const consumedAuthorizations = new Set<string>()
 
 export function SourceCandidates({
   query,
   category,
   retryRevision = 0,
+  enabled = true,
+  authorizationId = 0,
 }: {
   query: string
   /** 页面分段筛选；all 时来源搜索不限定分类。 */
   category: QueryCategory | "all"
   /** 父页面在同关键词显式提交时递增；搜索进行中到达的信号会被忽略。 */
   retryRevision?: number
+  /** Authorization comes only from an explicit submit with online search checked. */
+  enabled?: boolean
+  authorizationId?: number
 }) {
   const navigate = useNavigate()
   const { push } = useNotice()
@@ -118,6 +126,14 @@ export function SourceCandidates({
   }
 
   useEffect(() => {
+    if (!enabled) return undefined
+    // A retry button is a fresh, explicit authorization token. Consume that
+    // token too, so a browser back/forward remount cannot replay it.
+    const authorizationToken = authorizationId > 0
+      ? `${authorizationId}:${retryNonce}`
+      : null
+    if (authorizationToken && consumedAuthorizations.has(authorizationToken)) return undefined
+    if (authorizationToken) consumedAuthorizations.add(authorizationToken)
     searchEpochRef.current += 1
     setImportingIndex(null)
     setImportProgress(null)
@@ -149,6 +165,7 @@ export function SourceCandidates({
     setWarningsOpen(false)
     setImportError(null)
     setImportedWork(null)
+    statusRef.current = "searching"
     setStatus("searching")
 
     void startSourceSearch(query, (event) => {
@@ -162,15 +179,18 @@ export function SourceCandidates({
           break
         }
         case "completed":
+          statusRef.current = "done"
           setStopping(false)
           setStatus("done")
           break
         case "cancelled":
+          statusRef.current = "done"
           setStopping(false)
           setStopped(true)
           setStatus("done")
           break
         case "failed":
+          statusRef.current = "failed"
           setStopping(false)
           setErrorCode(event.data.code ?? "INTERNAL_ERROR")
           setErrorMessage(event.data.message ?? "来源查询未完成，请重试。")
@@ -199,6 +219,7 @@ export function SourceCandidates({
       .catch((error: unknown) => {
         if (cancelled) return
         const failure = toHavenError(error)
+        statusRef.current = "failed"
         setErrorCode(failure.code)
         setErrorMessage(failure.dto.userMessage)
         setStatus("failed")
@@ -216,7 +237,7 @@ export function SourceCandidates({
       void cancelSourceSearch(operationId).catch(() => undefined)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [query, sourceCategory, retryNonce])
+  }, [enabled, query, sourceCategory, retryNonce])
 
   const stopSearch = async () => {
     const operationId = operationIdRef.current
@@ -282,7 +303,7 @@ export function SourceCandidates({
     }
   }
 
-  if (status === "idle") return null
+  if (!enabled || status === "idle") return null
 
   // 相同关键词的来源搜索尚未结束时，本次订阅拿不到完整历史，来源候选与
   // 导入索引都不可信；提示原因并把恢复方式留给显式重试。

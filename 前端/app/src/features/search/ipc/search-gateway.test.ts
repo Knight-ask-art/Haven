@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest"
 import type { HavenClient } from "@/lib/ipc/client"
 import type { PageDto, WorkCardDto } from "@/lib/ipc/generated/wire"
-import { searchLocalLibrary } from "./search-gateway"
+import { searchLocalLibrary, toLocalSearchResult } from "./search-gateway"
 
 const card = (id: string, title: string): WorkCardDto => ({
   workId: id,
@@ -48,6 +48,9 @@ function clientWithPages(
 }
 
 describe("searchLocalLibrary", () => {
+  it("does not expose an unknown release year as year zero", () => {
+    expect(toLocalSearchResult({ ...card("unknown-year", "Unknown"), releaseYear: 0 }).year).toBeUndefined()
+  })
   it("queries the local library and consumes the complete cursor chain", async () => {
     const signal = new AbortController().signal
     const result = await searchLocalLibrary(
@@ -83,5 +86,24 @@ describe("searchLocalLibrary", () => {
         page([], "same", 1),
       ], "all"),
     )).rejects.toThrow("循环 cursor")
+  })
+
+  it("preserves results from completed pages when a later page fails", async () => {
+    let call = 0
+    const client = {
+      libraryList: async () => {
+        call += 1
+        if (call === 1) return page([card("1", "Dune")], "page-2", 2)
+        throw new Error("database busy")
+      },
+    } as unknown as HavenClient
+    let failure: unknown
+    try {
+      await searchLocalLibrary("dune", "book", new AbortController().signal, client)
+    } catch (error) {
+      failure = error
+    }
+    expect(failure).toBeInstanceOf(Error)
+    expect((failure as { partialResults: Array<{ title: string }> }).partialResults.map((item) => item.title)).toEqual(["Dune"])
   })
 })

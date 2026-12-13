@@ -26,6 +26,16 @@ export interface LocalSearchResult {
 
 const SEARCH_PAGE_LIMIT = 100
 
+export class LocalSearchPageError extends Error {
+  readonly partialResults: LocalSearchResult[]
+
+  constructor(partialResults: LocalSearchResult[], options?: ErrorOptions) {
+    super("本地媒体库后续页面读取失败", options)
+    this.name = "LocalSearchPageError"
+    this.partialResults = partialResults
+  }
+}
+
 function searchRequest(
   query: string,
   category: SearchCategory,
@@ -52,7 +62,7 @@ export function toLocalSearchResult(card: WorkCardDto): LocalSearchResult {
     originalTitle: card.originalTitle ?? undefined,
     description: card.description ?? undefined,
     category: primaryCategory(card),
-    year: card.releaseYear ?? undefined,
+    year: card.releaseYear && card.releaseYear > 0 ? card.releaseYear : undefined,
     imageUrl: artworkRequestUri(card.posterUri) || undefined,
     rating: card.ratingValue ?? undefined,
   }
@@ -79,9 +89,13 @@ export async function searchLocalLibrary(
   let cursor: string | null = null
 
   for (;;) {
-    const page: PageDto<WorkCardDto> = await client.libraryList(
-      searchRequest(normalizedQuery, category, cursor),
-    )
+    let page: PageDto<WorkCardDto>
+    try {
+      page = await client.libraryList(searchRequest(normalizedQuery, category, cursor))
+    } catch (error) {
+      if (results.length === 0) throw error
+      throw new LocalSearchPageError(results, { cause: error })
+    }
     if (signal.aborted) return []
     results.push(...page.items.map(toLocalSearchResult))
     cursor = acceptCursor(seen, page.nextCursor)

@@ -13,6 +13,7 @@ export interface SearchBarProps {
   onFocus?: () => void
   onBlur?: () => void
   placeholder?: string
+  ariaLabel?: string
   className?: string
   disabled?: boolean
   leadingControl?: React.ReactNode
@@ -28,6 +29,7 @@ export function SearchBar({
   onFocus,
   onBlur,
   placeholder = "搜搜动漫或影视",
+  ariaLabel,
   className,
   disabled = false,
   leadingControl,
@@ -49,6 +51,7 @@ export function SearchBar({
           onFocus={onFocus}
           onBlur={onBlur}
           placeholder={placeholder}
+          aria-label={ariaLabel}
           disabled={disabled}
           onCompositionStart={(event) => {
             composingRef.current = true

@@ -400,8 +400,7 @@ export function LibraryGrid({
                 </p>
               )}
               <div className="flex items-center gap-[8px] text-xs font-semibold text-muted-foreground/80 mt-0.5">
-                <span>{item.year}</span>
-                <span>•</span>
+                {item.year > 0 && <><span>{item.year}</span><span>•</span></>}
                 <span>{getCategoryLabel(item.type)}</span>
                 {item.rating && (
                   <>

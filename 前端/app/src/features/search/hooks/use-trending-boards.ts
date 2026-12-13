@@ -46,28 +46,29 @@ export function useTrendingBoards(active: boolean): TrendingState & { retry: () 
 
     const stillCurrent = () => !cancelled && generation.current === currentGeneration
     const load = async () => {
-      let hasSnapshot = false
-      try {
-        const snapshot = await getTrendingBoards()
-        if (!stillCurrent()) return
-        hasSnapshot = snapshot.boards.length > 0
-        setState({
-          boards: snapshot,
-          status: hasSnapshot ? "refreshing" : "loading",
-          error: null,
-          retryAvailableAt: null,
-        })
-      } catch (error) {
-        if (!stillCurrent()) return
-        setState((current) => ({
-          ...current,
-          // A failed reread is not confirmation that a previously shown snapshot is empty.
-          status: current.boards?.boards.length ? "refreshing" : "loading",
-          error: toHavenErrorOrNull(error),
-          retryAvailableAt: null,
-        }))
+      if (retryRevision === 0) {
+        try {
+          const snapshot = await getTrendingBoards()
+          if (!stillCurrent()) return
+          setState({
+            boards: snapshot,
+            status: "ready",
+            error: null,
+            retryAvailableAt: null,
+          })
+        } catch (error) {
+          if (!stillCurrent()) return
+          setState((current) => ({
+            ...current,
+            status: "ready",
+            error: toHavenErrorOrNull(error),
+            retryAvailableAt: null,
+          }))
+        }
+        // Reading the saved snapshot is local. Only the button's retry action
+        // advances retryRevision and reaches the online refresh below.
+        return
       }
-
       try {
         const refreshed = await refreshTrendingBoards()
         if (!stillCurrent()) return
@@ -76,7 +77,7 @@ export function useTrendingBoards(active: boolean): TrendingState & { retry: () 
         if (!stillCurrent()) return
         const refreshError = toHavenErrorOrNull(error)
         setState((current) => ({
-          boards: hasSnapshot || current.boards?.boards.length ? current.boards : null,
+          boards: current.boards?.boards.length ? current.boards : null,
           status: "error",
           error: refreshError,
           retryAvailableAt: Date.now() + REFRESH_COOLDOWN_MS,

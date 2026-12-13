@@ -103,6 +103,7 @@ function DockNavItem({ item }: { item: NavItemDef }) {
 function DockMoreMenu() {
   const [isOpen, setIsOpen] = useState(false)
   const menuRef = useRef<HTMLDivElement>(null)
+  const triggerRef = useRef<HTMLButtonElement>(null)
   const location = useLocation()
 
   // 如果当前在下载或设置页，高亮更多按钮
@@ -122,9 +123,26 @@ function DockMoreMenu() {
     }
   }, [isOpen])
 
+  useEffect(() => {
+    if (!isOpen) return
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return
+      event.preventDefault()
+      setIsOpen(false)
+      triggerRef.current?.focus()
+    }
+    document.addEventListener("keydown", onKeyDown)
+    return () => document.removeEventListener("keydown", onKeyDown)
+  }, [isOpen])
+
   return (
     <div className="relative flex h-[56px] w-[64px] shrink-0 items-center" ref={menuRef}>
       <button
+        ref={triggerRef}
+        type="button"
+        aria-expanded={isOpen}
+        aria-haspopup="true"
+        aria-label="更多"
         onClick={() => setIsOpen(!isOpen)}
         className={cn(
           "relative h-full w-[64px] px-[8px] rounded-2xl flex flex-col items-center justify-center gap-1 transition-all duration-200",
