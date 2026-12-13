@@ -7,6 +7,7 @@ pub mod agent_broker;
 mod cloud_background;
 pub mod cloud_oauth_browser;
 pub mod commands;
+mod data_dir;
 pub mod download_sink;
 pub mod ipc;
 pub mod reader_search_sink;
@@ -115,8 +116,8 @@ fn initialize_state(app: &tauri::App) -> Result<AppState, String> {
         .path()
         .app_data_dir()
         .map_err(|_| "无法定位应用数据目录。请确认当前用户配置文件可用。".to_owned())?;
-    std::fs::create_dir_all(&data_dir).map_err(|_| {
-        "无法打开应用数据目录。请检查磁盘空间和当前账户的写入权限后重试。".to_owned()
+    data_dir::prepare(&data_dir, &app.config().identifier).map_err(|_| {
+        "无法打开应用数据目录。请检查磁盘空间、目录是否为链接，以及当前账户的读写权限。".to_owned()
     })?;
     let db =
         Db::open(&data_dir.join("haven.db")).map_err(|error| database_startup_message(&error))?;
@@ -129,10 +130,16 @@ fn database_startup_message(error: &haven_common::AppError) -> String {
     let code = error.code().as_str();
     // Never interpolate arbitrary filesystem paths or SQLite error details.
     let explanation = match code {
-        "MIGRATION_BACKUP_FAILED" | "MIGRATION_FAILED" | "MIGRATION_HISTORY_MISSING"
-        | "MIGRATION_HISTORY_INCONSISTENT" | "MIGRATION_CHECKSUM_UNAVAILABLE"
-        | "MIGRATION_CHECKSUM_MISMATCH" | "UNKNOWN_MIGRATION_VERSION" => error.user_message(),
-        _ => "无法打开资料库。请关闭其他栖阅窗口，检查磁盘空间与读写权限后重试。若仍失败，请保留原资料库和备份。",
+        "MIGRATION_BACKUP_FAILED"
+        | "MIGRATION_FAILED"
+        | "MIGRATION_HISTORY_MISSING"
+        | "MIGRATION_HISTORY_INCONSISTENT"
+        | "MIGRATION_CHECKSUM_UNAVAILABLE"
+        | "MIGRATION_CHECKSUM_MISMATCH"
+        | "UNKNOWN_MIGRATION_VERSION" => error.user_message(),
+        _ => {
+            "无法打开资料库。请关闭其他栖阅窗口，检查磁盘空间与读写权限后重试。若仍失败，请保留原资料库和备份。"
+        }
     };
     format!("{explanation}\n\n错误代码：{code}")
 }
