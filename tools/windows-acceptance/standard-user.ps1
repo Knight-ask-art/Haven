@@ -12,11 +12,26 @@ if ($Child) {
         if ($identity.User.Value -ne $job.sid -or $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
             throw 'Expected the newly created non-administrator profile.'
         }
-        $env:USERPROFILE = [Environment]::GetFolderPath('UserProfile')
-        $env:APPDATA = [Environment]::GetFolderPath('ApplicationData')
-        $env:LOCALAPPDATA = [Environment]::GetFolderPath('LocalApplicationData')
-        if (-not $env:USERPROFILE.Contains($job.name) -or -not $env:APPDATA.StartsWith($env:USERPROFILE + '\') -or
-            -not $env:LOCALAPPDATA.StartsWith($env:USERPROFILE + '\')) { throw 'Unexpected test profile directories.' }
+        # Start-Process can inherit the host's USERPROFILE even when a different
+        # user's registry hive is loaded. Resolve the profile of this SID first.
+        $profileKey = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$($identity.User.Value)"
+        $profilePath = Get-ItemPropertyValue -LiteralPath $profileKey -Name ProfileImagePath
+        if (-not (Test-Path -LiteralPath $profilePath -PathType Container)) { throw 'Standard profile not loaded.' }
+        if (-not (Split-Path -Leaf $profilePath).StartsWith($job.name, [StringComparison]::OrdinalIgnoreCase)) {
+            throw 'The standard account has no corresponding Unicode profile.'
+        }
+        $env:USERNAME = $job.name
+        $env:USERPROFILE = $profilePath
+        $env:HOMEDRIVE = $profilePath.Substring(0,2)
+        $env:HOMEPATH = $profilePath.Substring(2)
+        $env:APPDATA = [Environment]::GetFolderPath('ApplicationData', 'Create')
+        $env:LOCALAPPDATA = [Environment]::GetFolderPath('LocalApplicationData', 'Create')
+        foreach ($folder in 'APPDATA','LOCALAPPDATA') {
+            $path = [Environment]::GetEnvironmentVariable($folder)
+            if (-not $path.StartsWith($profilePath + '\', [StringComparison]::OrdinalIgnoreCase)) {
+                throw "The standard user's $folder is not inside its profile."
+            }
+        }
         $env:RUNNER_ENVIRONMENT = $job.environment
         $env:RUNNER_TEMP = Join-Path $env:LOCALAPPDATA 'Temp\Haven #1 & 汉字'
         New-Item -ItemType Directory -Path $env:RUNNER_TEMP | Out-Null
