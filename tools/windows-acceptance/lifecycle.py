@@ -23,7 +23,7 @@ import traceback
 LEGACY_SHA = "f6e8d2546653188deac1d7ba18ede3a9722a7509"
 LEGACY_INSTALLER = "cd32856d2b0aa4a0d60ce64a5b38ec53dae84524cc6427a64463796a2b6dfbde"
 PROFILE = "com.haven.reader"
-SCENARIOS = ("legacy", "upgrade", "msi", "reinstall", "failure")
+SCENARIOS = ("legacy", "upgrade", "msi", "reinstall", "failure", "crash", "soak")
 
 
 def require(condition, reason):
@@ -179,6 +179,7 @@ class Lifecycle:
                 "version": info["version"], "commit": info["commit"]}
 
     def launch(self, label):
+        start = time.monotonic()
         self.process = subprocess.Popen([self.app], env=self.env)
         self.window = self.desktop.window(process=self.process.pid, title="栖阅 Haven")
         self.window.wait("visible", timeout=45)
@@ -186,8 +187,9 @@ class Lifecycle:
         wait(lambda: len(self.window.descendants(control_type="Hyperlink")) > 0
              or any(e.window_text() == "打开第一份内容" for e in self.window.descendants()),
              "no interactive application content")
+        interactive = round(time.monotonic() - start, 3)
         self.screenshot(label)
-        return state(self.db)
+        return {**state(self.db), "interactiveSeconds": interactive}
 
     def screenshot(self, label):
         self.window.capture_as_image().save(self.args.out / (label + ".png"))
@@ -422,6 +424,68 @@ class Lifecycle:
         obstacle.rename(obstacle.with_name("retained-backup-obstacle"))
         return self.compare_legacy_records(self.db, False)
 
+    def exercise_crash_recovery(self):
+        # Each killed PID belongs to this harness on an isolated hosted VM.
+        # Recheck all personal records on disk and after the next real startup.
+        timings = []
+        for cycle in range(1, 9):
+            require(self.process.poll() is None, "application exited before the injected failure")
+            require(self.window.process_id() == self.process.pid, "window does not belong to the test app")
+            self.process.kill()
+            require(self.process.wait(timeout=30) != 0, "abnormal exit was not observed")
+            self.process = self.window = None
+            self.compare_legacy_records(self.db, True)
+            restarted = self.launch(f"crash-restart-{cycle}")
+            self.compare_legacy_records(self.db, True)
+            timings.append(restarted["interactiveSeconds"])
+            (self.args.out / "crash-restarts.json").write_text(json.dumps(timings), "utf-8")
+        return {"recovered": len(timings), "interactiveSeconds": timings,
+                "recordDigest": identity(self.db), "sourceFileSha256": digest(self.fixture)}
+
+    def measure_idle(self):
+        import psutil
+        root = psutil.Process(self.process.pid)
+        started = time.monotonic()
+        samples = []
+        for tick in range(121):
+            delay = started + 30 * tick - time.monotonic()
+            if delay > 0:
+                time.sleep(delay)
+            require(self.process.poll() is None, "application exited during soak")
+            self.control("app", "Document")
+            children = []
+            for child in root.children(recursive=True):
+                try:
+                    if child.name().lower() == "msedgewebview2.exe":
+                        children.append(child)
+                except psutil.NoSuchProcess:
+                    continue
+            memory = handles = views = 0
+            for proc in [root, *children]:
+                try:
+                    private = proc.memory_info().private
+                    opened = proc.num_handles()
+                except psutil.NoSuchProcess:
+                    if proc == root:
+                        raise
+                    continue
+                memory += private
+                handles += opened
+                views += int(proc != root)
+            require(views > 0, "no live WebView2 process to measure")
+            if tick % 20 == 0:
+                self.compare_legacy_records(self.db, True)
+                self.screenshot(f"soak-{tick:03}")
+            cpu = root.cpu_times()
+            samples.append({"seconds": round(time.monotonic() - started, 3),
+                            "webviewProcesses": views, "treePrivateBytes": memory,
+                            "treeHandles": handles, "appCpuSeconds": round(cpu.user + cpu.system, 3)})
+            (self.args.out / "idle-samples.json").write_text(json.dumps(samples), "utf-8")
+        require(len(samples) == 121 and samples[-1]["seconds"] >= 3600, "short idle measurement")
+        return {"count": len(samples), "first": samples[0], "last": samples[-1],
+                "peakTreePrivateBytes": max(p["treePrivateBytes"] for p in samples),
+                "peakTreeHandles": max(p["treeHandles"] for p in samples)}
+
     def upgrade(self):
         self.legacy()
         self.step("upgrade-v010-to-v011", lambda: self.install(self.installer, self.args.source))
@@ -431,6 +495,10 @@ class Lifecycle:
         self.step("preserve-all-records", lambda: self.compare_legacy_records(self.db, True))
         self.step("verify-automatic-v010-snapshot", self.verify_snapshot)
         self.step("cli-backup-running-v011-profile", self.live_snapshot)
+        if self.args.mode == "crash":
+            self.step("eight-abnormal-exits-and-restarts", self.exercise_crash_recovery)
+        if self.args.mode == "soak":
+            self.step("one-hour-ui-and-data-idle-observation", self.measure_idle)
         self.step("resume-imported-pdf-after-upgrade", self.open_resumed_page)
         self.step("normal-upgraded-close", self.close)
         current = identity(self.db)
@@ -523,7 +591,7 @@ class Lifecycle:
             require(identity(self.db) == self.data["oldRecordDigest"], "legacy uninstaller changed the records")
         else:
             self.step("verify-optimized-packages", self.packages)
-            if self.args.mode in ("upgrade", "failure"):
+            if self.args.mode in ("upgrade", "failure", "crash", "soak"):
                 self.upgrade()
             elif self.args.mode in ("msi", "reinstall"):
                 self.reinstall()
