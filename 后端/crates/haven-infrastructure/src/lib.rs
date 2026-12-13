@@ -25,6 +25,7 @@ pub mod html_rules;
 mod http_security;
 mod kuaikan;
 mod kuaikan_nuxt;
+pub mod local_file;
 mod mangadex_titles;
 pub mod mcp_client_config;
 pub mod metadata_sources;

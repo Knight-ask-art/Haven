@@ -408,7 +408,7 @@ impl ReaderTocProvider for LocalEpubTocProvider {
         }
         let source =
             crate::comic::revalidate_source_with_message(session, false, "阅读资源路径校验失败")?;
-        extract_epub_toc(&source)
+        extract_epub_toc_from_file(crate::comic::open_revalidated_file(session, &source)?)
     }
 }
 
@@ -422,6 +422,10 @@ struct ManifestItem {
 /// 因为文件可能在扫描后发生变化；任何不安全引用都按策略拒绝。
 pub fn extract_epub_toc(path: &Path) -> Result<RawEpubToc, AppError> {
     let file = File::open(path).map_err(|_| resource_unavailable())?;
+    extract_epub_toc_from_file(file)
+}
+
+fn extract_epub_toc_from_file(file: File) -> Result<RawEpubToc, AppError> {
     let mut archive = ZipArchive::new(file).map_err(|_| format_unsupported())?;
     if archive.is_empty() || archive.len() > MAX_EPUB_ENTRIES {
         return Err(policy_denied("EPUB 归档条目数超过安全限制"));

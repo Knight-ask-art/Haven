@@ -10,6 +10,25 @@ use haven_domain::enums::{MediaType, ResourceType};
 use super::session::PreparedSession;
 use crate::wire::SessionEngineDto;
 
+/// One bounded index shared by every page in a local archive session.
+/// Only the provider interprets its private block layout and revision token.
+/// Neither the digests nor the OS identity belong in IPC, logs or persistence.
+#[derive(PartialEq, Eq)]
+pub struct ComicArchiveSnapshot {
+    pub size: u64,
+    pub revision: Option<[u8; 32]>,
+    pub blocks: Box<[[u8; 32]]>,
+}
+
+impl std::fmt::Debug for ComicArchiveSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ComicArchiveSnapshot")
+            .field("size", &self.size)
+            .field("block_count", &self.blocks.len())
+            .finish_non_exhaustive()
+    }
+}
+
 /// Provider-private page locator. Never serialize this type into IPC.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PreparedComicPageSource {
@@ -19,8 +38,7 @@ pub enum PreparedComicPageSource {
         crc32: u32,
         compressed_size: u64,
         uncompressed_size: u64,
-        source_size: u64,
-        source_sha256: [u8; 32],
+        snapshot: Arc<ComicArchiveSnapshot>,
     },
     DirectoryFile {
         relative_name: String,

@@ -638,7 +638,8 @@ impl SessionRegistry {
         {
             return Err(policy_denied("资源路径校验失败"));
         }
-        let handle = File::open(&file).map_err(|_| resource_unavailable())?;
+        let handle = haven_infrastructure::local_file::open_session_file(&root, &file)
+            .map_err(|_| resource_unavailable())?;
         Ok(VerifiedSession::Local(VerifiedSessionFile {
             prepared: prepared.clone(),
             file: handle,
@@ -685,7 +686,8 @@ impl SessionRegistry {
         {
             return Err(policy_denied("字幕资源路径校验失败"));
         }
-        let handle = File::open(&file).map_err(|_| resource_unavailable())?;
+        let handle = haven_infrastructure::local_file::open_session_file(&root, &file)
+            .map_err(|_| resource_unavailable())?;
         Ok(VerifiedSubtitleFile {
             track,
             file: handle,
@@ -915,6 +917,12 @@ mod tests {
         prepared.engine = SessionEngineDto::Comic;
         prepared.media_type = MediaType::Comic;
         prepared.resource_type = ResourceType::ComicArchive;
+        let snapshot =
+            std::sync::Arc::new(haven_application::services::comic::ComicArchiveSnapshot {
+                size: 3,
+                revision: None,
+                blocks: Box::new([[1; 32]]),
+            });
         prepared.comic_pages = Some(vec![
             PreparedComicPage {
                 availability: PreparedComicPageAvailability::Ready,
@@ -925,8 +933,7 @@ mod tests {
                     crc32: 1,
                     compressed_size: 3,
                     uncompressed_size: 3,
-                    source_size: 3,
-                    source_sha256: [1; 32],
+                    snapshot: snapshot.clone(),
                 },
             },
             PreparedComicPage {
@@ -938,8 +945,7 @@ mod tests {
                     crc32: 2,
                     compressed_size: 0,
                     uncompressed_size: 0,
-                    source_size: 3,
-                    source_sha256: [1; 32],
+                    snapshot: snapshot.clone(),
                 },
             },
             PreparedComicPage {
@@ -951,8 +957,7 @@ mod tests {
                     crc32: 3,
                     compressed_size: 3,
                     uncompressed_size: 3,
-                    source_size: 3,
-                    source_sha256: [1; 32],
+                    snapshot: snapshot.clone(),
                 },
             },
             PreparedComicPage {
@@ -964,8 +969,7 @@ mod tests {
                     crc32: 4,
                     compressed_size: 3,
                     uncompressed_size: 3,
-                    source_size: 3,
-                    source_sha256: [1; 32],
+                    snapshot: snapshot.clone(),
                 },
             },
         ]);
