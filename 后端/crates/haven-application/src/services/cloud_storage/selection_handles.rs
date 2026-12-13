@@ -149,6 +149,33 @@ impl BrowseHandleRegistry {
         }
     }
 
+    /// Refresh provider-controlled naming after stat confirms the same folder ID and parent.
+    /// Keep the opaque handle and its original expiry so a rename does not change identity.
+    pub(crate) fn refresh_folder_name(
+        &self,
+        handle: &str,
+        display_name: &str,
+        now: UtcMillis,
+    ) -> Result<(), AppError> {
+        if !is_opaque_handle(handle) {
+            return Err(cloud_browse_handle_invalid());
+        }
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(stored) = map.get_mut(handle) else {
+            return Err(cloud_browse_handle_invalid());
+        };
+        if stored.expires_at_ms <= now.0 {
+            return Err(cloud_browse_handle_expired());
+        }
+        match &mut stored.entry {
+            Entry::Folder(lease) => {
+                lease.display_name = display_name.to_owned();
+                Ok(())
+            }
+            _ => Err(cloud_browse_handle_invalid()),
+        }
+    }
+
     pub(crate) fn file(&self, handle: &str, now: UtcMillis) -> Result<FileLease, AppError> {
         match self.lookup(handle, now)? {
             Entry::File(lease) => Ok(lease),

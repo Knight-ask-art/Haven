@@ -445,7 +445,8 @@ pub(super) fn import_pdf(
 }
 
 /// 显式重导入的元数据刷新，仍处于 import_pdf 的目录 / 账户 CAS 事务内。
-/// 不改内部身份、locator、用户标题或 availability；原样命中不改时间戳。
+/// 不改内部身份、locator 或 availability；仍等于旧 Provider 标题且仅属于这个云盘对象的
+/// 内容标题会随远端改名刷新，用户自定义标题或已与其他来源共享的标题则保留。
 fn refresh_object_metadata_on_conn(
     conn: &Connection,
     existing: CloudObjectBinding,
@@ -455,6 +456,9 @@ fn refresh_object_metadata_on_conn(
     let size_changed = existing.size_bytes != file.size_bytes;
     if !name_changed && !size_changed {
         return Ok(existing);
+    }
+    if name_changed {
+        refresh_provider_title_on_conn(conn, &existing, &file.display_name)?;
     }
     conn.execute(
         "UPDATE cloud_object_bindings SET display_name = ?1, size_bytes = ?2 WHERE id = ?3",
@@ -478,6 +482,69 @@ fn refresh_object_metadata_on_conn(
         size_bytes: file.size_bytes,
         ..existing
     })
+}
+
+/// 只同步仍等于旧 Drive 文件名的标题，并限定为单一来源链。
+/// 更新位于同一 cloud import 事务内；`works` 的 FTS 触发器同时刷新搜索词。
+fn refresh_provider_title_on_conn(
+    conn: &Connection,
+    existing: &CloudObjectBinding,
+    new_name: &str,
+) -> Result<(), AppError> {
+    let old_name = &existing.display_name;
+    let now = UtcMillis::now().0;
+    let media_item_id = existing.media_item_id.to_string();
+    let new_search_title = haven_common::tokenizer::tokenize(new_name).join(" ");
+
+    // Only move the complete title chain when every title still belongs to the provider and the
+    // media item, edition, work, and resource each have exactly one owner in that chain.
+    let safe_to_refresh: bool = conn
+        .query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM media_items m
+                JOIN editions e ON e.id = m.edition_id
+                JOIN works w ON w.id = e.work_id
+                WHERE m.id = ?1 AND m.title = ?2 AND e.title = ?2 AND w.canonical_title = ?2
+                  AND (SELECT COUNT(*) FROM resources WHERE media_item_id = m.id) = 1
+                  AND (SELECT COUNT(*) FROM media_items WHERE edition_id = e.id) = 1
+                  AND (SELECT COUNT(*) FROM editions WHERE work_id = w.id) = 1
+            )",
+            rusqlite::params![media_item_id, old_name],
+            |row| row.get(0),
+        )
+        .map_err(map_db_error("检查云盘标题归属失败"))?;
+    if !safe_to_refresh {
+        return Ok(());
+    }
+
+    conn.execute(
+        "UPDATE media_items SET title = ?1, updated_at = ?2 WHERE id = ?3",
+        rusqlite::params![new_name, now, media_item_id],
+    )
+    .map_err(map_db_error("刷新云盘媒体标题失败"))?;
+    conn.execute(
+        "UPDATE editions
+            SET title = ?1, updated_at = ?2
+          WHERE id = (SELECT edition_id FROM media_items WHERE id = ?3)",
+        rusqlite::params![new_name, now, media_item_id],
+    )
+    .map_err(map_db_error("刷新云盘版本标题失败"))?;
+    conn.execute(
+        "UPDATE works
+            SET canonical_title = ?1,
+                sort_title = CASE WHEN sort_title = ?4 THEN ?1 ELSE sort_title END,
+                search_title = ?5,
+                updated_at = ?2
+          WHERE id = (
+                SELECT editions.work_id FROM editions
+                JOIN media_items ON media_items.edition_id = editions.id
+                WHERE media_items.id = ?3
+            )
+            AND canonical_title = ?4",
+        rusqlite::params![new_name, now, media_item_id, old_name, new_search_title],
+    )
+    .map_err(map_db_error("刷新云盘作品标题失败"))?;
+    Ok(())
 }
 
 fn invalid_binding() -> AppError {

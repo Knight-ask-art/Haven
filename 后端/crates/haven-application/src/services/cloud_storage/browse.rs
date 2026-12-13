@@ -144,6 +144,10 @@ impl CloudBrowseService {
             return Err(cloud_binding_stale());
         }
         self.core.credentials.recheck_current(&credential).await?;
+        self.assert_account_unchanged(&account.id, account.generation)
+            .await?;
+        self.handles
+            .refresh_folder_name(folder_handle, &meta.name, UtcMillis::now())?;
         let anchor = ListingAnchor {
             account_id: lease.account_id.clone(),
             generation: lease.generation,

@@ -109,9 +109,33 @@ describe("useCloudStorageRegistry 的只读投影时序", () => {
     expect(result.current.snapshot).toEqual(LIST_BOTH)
     expect(result.current.folders).toEqual([BINDING_B])
     expect(result.current.failedBindingCount).toBe(1)
+    expect(result.current.failedBindingLocationIds).toEqual([LOCATION_A.locationId])
     gateway.folderBinding.mockImplementation(async (id: string) => id === LOCATION_A.locationId ? BINDING_A : BINDING_B)
     await act(async () => { await result.current.reload() })
     expect(result.current.folders).toEqual([BINDING_A, BINDING_B])
+    expect(result.current.failedBindingCount).toBe(0)
+    expect(result.current.failedBindingLocationIds).toEqual([])
+  })
+
+  it("单目录重试只读取所选绑定，不刷新账户列表或其他目录", async () => {
+    gateway.list.mockResolvedValue(LIST_BOTH)
+    gateway.folderBinding.mockImplementation(async (id: string) => {
+      if (id === LOCATION_A.locationId) throw new Error("binding read failed")
+      return BINDING_B
+    })
+    const { result } = renderHook(() => useCloudStorageRegistry([LOCATION_A, LOCATION_B]))
+    await waitFor(() => expect(result.current.failedBindingCount).toBe(1))
+    gateway.list.mockClear()
+    gateway.folderBinding.mockClear()
+    gateway.folderBinding.mockResolvedValue(BINDING_A)
+
+    await act(async () => { await result.current.reloadBinding(LOCATION_A.locationId) })
+
+    expect(gateway.list).not.toHaveBeenCalled()
+    expect(gateway.folderBinding).toHaveBeenCalledTimes(1)
+    expect(gateway.folderBinding).toHaveBeenCalledWith(LOCATION_A.locationId)
+    expect(result.current.folders).toEqual([BINDING_B, BINDING_A])
+    expect(result.current.failedBindingLocationIds).toEqual([])
     expect(result.current.failedBindingCount).toBe(0)
   })
 

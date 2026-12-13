@@ -5,7 +5,7 @@
 // 1. 云盘列表读取失败时必须如实报错，绝不能把"读不到"说成"没有配置授权"；
 // 2. 同一目录的「确认移除」重复点击只发出一次请求，成功后才提示并刷新。
 
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type {
   CloudAccountDto,
@@ -35,6 +35,8 @@ const local = vi.hoisted(() => ({
     reload: vi.fn(async () => {}),
     addDirectory: vi.fn(),
     rebindDirectory: vi.fn(),
+    verifyDirectory: vi.fn(async () => false),
+    renameDirectory: vi.fn(async () => false),
     removeDirectory: vi.fn(),
     scanDirectory: vi.fn(),
     cancelDirectoryScan: vi.fn(),
@@ -116,6 +118,27 @@ describe("StorageSettings 的云盘列表消费者", () => {
     expect(screen.queryByText("未配置")).toBeNull()
     expect((screen.getByRole("button", { name: "连接 Google Drive" }) as HTMLButtonElement).disabled, "没有快照时不得进入连接流程").toBe(true)
     expect(screen.getByRole("button", { name: "重新读取" })).toBeTruthy()
+  })
+
+  it("部分目录绑定读取失败时展示已知目录名，并提供单目录移除恢复", async () => {
+    gateway.list.mockResolvedValue(LIST)
+    gateway.folderBinding.mockRejectedValueOnce({ code: "INTERNAL_ERROR", userMessage: "PRIVATE_PROVIDER_ERROR", retryable: true })
+      .mockResolvedValue(null)
+    gateway.removeFolder.mockResolvedValue(true)
+    local.value.locations = [LOCATION]
+    const showNotice = vi.fn()
+    render(<StorageSettings showNotice={showNotice} />)
+
+    const row = await screen.findByRole("row", { name: /漫画目录.*账户未确认/ })
+    expect(within(row).getByText("绑定读取失败")).toBeTruthy()
+    expect(screen.getByText(/有 1 个目录绑定未能读取/)).toBeTruthy()
+    expect(screen.queryByText("PRIVATE_PROVIDER_ERROR"), "Provider error details stay hidden").toBeNull()
+    expect(within(row).getByRole("button", { name: "重试目录读取" })).toBeTruthy()
+
+    fireEvent.click(within(row).getByRole("button", { name: "移除" }))
+    fireEvent.click(within(row).getByRole("button", { name: "确认移除" }))
+    await waitFor(() => expect(gateway.removeFolder).toHaveBeenCalledWith(LOCATION.locationId))
+    await waitFor(() => expect(showNotice).toHaveBeenCalledWith("已移除云盘目录绑定；远端原文件与账户授权保留"))
   })
 
   it("同一目录的「确认移除」重复点击只发一次请求，成功后才提示并刷新", async () => {

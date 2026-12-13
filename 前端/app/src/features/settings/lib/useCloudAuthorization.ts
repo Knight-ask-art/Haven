@@ -3,6 +3,9 @@ import type { CloudAccountDto, CloudConnectStatusDto } from "@/lib/ipc/generated
 import { toHavenError, type HavenError } from "@/lib/ipc/errors"
 import { cloudStorageGateway } from "../ipc/cloud-storage-gateway"
 
+const MAX_POLL_RETRIES = 3
+const POLL_RETRY_DELAY_MS = 1200
+
 /** 单次授权会话；销毁或取消后，迟到 begin/poll/complete 不更新新页面。 */
 export function useCloudAuthorization(accountId: string | undefined, onAuthorized: (account: CloudAccountDto) => void) {
   const [status, setStatus] = useState<CloudConnectStatusDto | "idle" | "starting">("idle")
@@ -39,13 +42,17 @@ export function useCloudAuthorization(accountId: string | undefined, onAuthorize
       }
       attempt.current = result.attemptId
       setStatus("pending")
+      let retryCount = 0
       const poll = async () => {
         if (!active.current || current !== epoch.current) return
+        let polling = true
         try {
           const next = await cloudStorageGateway.poll(result.attemptId)
           if (!active.current || current !== epoch.current) return
+          retryCount = 0
           setStatus(next.status)
           if (next.status === "authorized") {
+            polling = false
             setStatus("completing")
             const account = await cloudStorageGateway.complete(result.attemptId)
             if (!active.current || current !== epoch.current) return
@@ -59,8 +66,14 @@ export function useCloudAuthorization(accountId: string | undefined, onAuthorize
           }
         } catch (failure) {
           if (!active.current || current !== epoch.current) return
+          const pollError = toHavenError(failure)
+          if (polling && attempt.current === result.attemptId && pollError.retryable && retryCount < MAX_POLL_RETRIES) {
+            retryCount++
+            timer.current = setTimeout(() => void poll(), POLL_RETRY_DELAY_MS * retryCount)
+            return
+          }
           const id = attempt.current; attempt.current = null
-          setError(toHavenError(failure)); setStatus("failed")
+          setError(pollError); setStatus("failed")
           if (id) void cloudStorageGateway.cancel(id).catch(() => {})
         }
       }

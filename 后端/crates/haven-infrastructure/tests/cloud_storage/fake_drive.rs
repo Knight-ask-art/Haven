@@ -24,6 +24,7 @@ pub struct FakeDrive {
     fail_read: Mutex<HashSet<String>>,
     list_calls: AtomicUsize,
     read_calls: AtomicUsize,
+    account_display_name: Mutex<String>,
 }
 
 impl FakeDrive {
@@ -91,7 +92,18 @@ impl FakeDrive {
             fail_read: Mutex::new(HashSet::new()),
             list_calls: AtomicUsize::new(0),
             read_calls: AtomicUsize::new(0),
+            account_display_name: Mutex::new("云盘用户".to_owned()),
         })
+    }
+
+    pub fn rename_account(&self, display_name: &str) {
+        *self.account_display_name.lock().unwrap() = display_name.to_owned();
+    }
+
+    pub fn rename_folder(&self, folder_id: &str, display_name: &str) {
+        if let Some(folder) = self.files.lock().unwrap().get_mut(folder_id) {
+            folder.name = display_name.to_owned();
+        }
     }
 
     pub fn fail_stat(&self, file_id: &str) {
@@ -212,7 +224,7 @@ impl CloudDrivePort for FakeDrive {
     ) -> Result<CloudDriveAccount, AppError> {
         Ok(CloudDriveAccount {
             provider_account_id: PROFILE_ACCOUNT_ID.to_owned(),
-            display_name: "云盘用户".to_owned(),
+            display_name: self.account_display_name.lock().unwrap().clone(),
         })
     }
 }

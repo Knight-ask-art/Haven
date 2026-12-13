@@ -7,6 +7,7 @@ import { cloudStorageGateway } from "../ipc/cloud-storage-gateway"
 export function useCloudStorageRegistry(locations: StorageLocationDto[]) {
   const [snapshot, setSnapshot] = useState<CloudStorageListDto | null>(null)
   const [failedBindingCount, setFailedBindingCount] = useState(0)
+  const [failedBindingLocationIds, setFailedBindingLocationIds] = useState<string[]>([])
   const [folders, setFolders] = useState<CloudFolderDto[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<HavenError | null>(null)
@@ -22,18 +23,23 @@ export function useCloudStorageRegistry(locations: StorageLocationDto[]) {
     try {
       const next = await cloudStorageGateway.list()
       const bindings: CloudFolderDto[] = []
-      let failed = 0
+      const failedIds: string[] = []
       // 绑定是本地投影；限制 IPC 批量并发，不探测远端目录。
       const locationIds = key ? key.split(",") : []
       for (let offset = 0; offset < locationIds.length; offset += 4) {
         if (!alive.current || current !== epoch.current) return
         const group = await Promise.allSettled(locationIds.slice(offset, offset + 4).map(id => cloudStorageGateway.folderBinding(id)))
-        for (const item of group) {
-          if (item.status === "rejected") failed++
+        for (const [index, item] of group.entries()) {
+          if (item.status === "rejected") failedIds.push(locationIds[offset + index])
           else if (item.value !== null) bindings.push(item.value)
         }
       }
-      if (alive.current && current === epoch.current) { setSnapshot(next); setFolders(bindings); setFailedBindingCount(failed) }
+      if (alive.current && current === epoch.current) {
+        setSnapshot(next)
+        setFolders(bindings)
+        setFailedBindingLocationIds(failedIds)
+        setFailedBindingCount(failedIds.length)
+      }
     } catch (failure) {
       if (alive.current && current === epoch.current) setError(toHavenError(failure))
     } finally {
@@ -58,5 +64,28 @@ export function useCloudStorageRegistry(locations: StorageLocationDto[]) {
       return false
     } finally { lock.current = false; if (alive.current) setBusy(false) }
   }
-  return { snapshot, folders, failedBindingCount, loading, error, busy, reload, disconnect }
+  const reloadBinding = async (locationId: string): Promise<void> => {
+    if (lock.current || !ids.includes(locationId)) return
+    lock.current = true; setBusy(true)
+    const current = ++epoch.current
+    try {
+      const binding = await cloudStorageGateway.folderBinding(locationId)
+      if (!alive.current || current !== epoch.current) return
+      setFolders(previous => [...previous.filter(item => item.locationId !== locationId), ...(binding ? [binding] : [])])
+      setFailedBindingLocationIds(previous => previous.filter(id => id !== locationId))
+      setFailedBindingCount(count => Math.max(0, count - (failedBindingLocationIds.includes(locationId) ? 1 : 0)))
+    } catch {
+      if (alive.current && current === epoch.current && !failedBindingLocationIds.includes(locationId)) {
+        setFailedBindingLocationIds(previous => [...previous, locationId])
+        setFailedBindingCount(count => count + 1)
+      }
+    } finally {
+      lock.current = false
+      if (alive.current) {
+        setBusy(false)
+        if (current === epoch.current) setLoading(false)
+      }
+    }
+  }
+  return { snapshot, folders, failedBindingCount, failedBindingLocationIds, loading, error, busy, reload, reloadBinding, disconnect }
 }

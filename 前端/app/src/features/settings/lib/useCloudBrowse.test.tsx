@@ -45,6 +45,8 @@ const LATEST_PAGE: CloudBrowsePageDto = { folderHandle: ROOT_HANDLE, entries: [F
 const STALE_PAGE: CloudBrowsePageDto = { folderHandle: FOLDER_HANDLE, entries: [PDF], nextCursor: CURSOR }
 const REFRESHED_PAGE: CloudBrowsePageDto = { folderHandle: ROOT_HANDLE, entries: [PDF], nextCursor: null }
 const NEXT_PAGE: CloudBrowsePageDto = { folderHandle: ROOT_HANDLE, entries: [PDF], nextCursor: null }
+const NEXT_CURSOR = "6e7f8091-a2b3-4c5d-8e9f-0a1b2c3d4e5f"
+const PAGED_NEXT: CloudBrowsePageDto = { folderHandle: ROOT_HANDLE, entries: [PDF], nextCursor: NEXT_CURSOR }
 const ROTATED_ROOT_PAGE: CloudBrowsePageDto = { folderHandle: ROTATED_ROOT_HANDLE, entries: [FOLDER], nextCursor: null }
 const IMPORTED: CloudObjectDto = {
   objectId: "6a7b8c9d-0e1f-4a2b-8c3d-4e5f6a7b8c9d",
@@ -191,6 +193,25 @@ describe("useCloudBrowse 的时序与句柄", () => {
     expect(gateway.root).toHaveBeenCalledTimes(2)
     expect(result.current.page).toEqual(REFRESHED_PAGE)
     expect(result.current.error).toBeNull()
+  })
+
+  it("翻页后可以返回上一页并从已缓存页面继续前进，不重放一次性光标", async () => {
+    gateway.root.mockResolvedValue(ROOT_PAGE)
+    gateway.next.mockResolvedValue(PAGED_NEXT)
+    const { result } = renderHook(() => useCloudBrowse(ACCOUNT_ID, undefined, vi.fn(), vi.fn()))
+    await waitFor(() => expect(result.current.page).toEqual(ROOT_PAGE))
+    await act(async () => { await result.current.next() })
+    expect(result.current.page).toEqual(PAGED_NEXT)
+    expect(result.current.hasPreviousPage).toBe(true)
+
+    act(() => result.current.previous())
+    expect(result.current.page?.entries).toEqual(ROOT_PAGE.entries)
+    expect(result.current.page?.nextCursor).toBeNull()
+    expect(result.current.hasNextPage).toBe(true)
+
+    await act(async () => { result.current.next() })
+    expect(result.current.page).toEqual(PAGED_NEXT)
+    expect(gateway.next, "回到缓存的下一页不应重放后端的一次性游标").toHaveBeenCalledTimes(1)
   })
 
   it("导入 PDF：只有登记目录里带句柄且标记支持的条目会导入，重复点击只发一次", async () => {
