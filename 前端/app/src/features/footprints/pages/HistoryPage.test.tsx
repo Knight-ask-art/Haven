@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import { MemoryRouter, useLocation } from "react-router"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
@@ -61,14 +61,21 @@ it("reaches a 201st entry with missing metadata and deletes only that ID", async
   let exists = true
   getRecentActivityFootprintItems.mockImplementation(async offset => offset ? (exists ? [oldest] : []) : cards)
   deleteFootprintHistoryEntry.mockImplementation(async id => { if (id === oldest.id) exists = false })
+  async function nextPage() {
+    const pagination = await screen.findByRole("navigation", { name: "浏览记录分页" })
+    const next = within(pagination).getByRole("button", { name: "下一页" })
+    expect((next as HTMLButtonElement).disabled).toBe(false)
+    fireEvent.click(next)
+    await screen.findByText("第 2 页")
+    expect(getRecentActivityFootprintItems).toHaveBeenLastCalledWith(200)
+  }
   const ui = render(<MemoryRouter initialEntries={["/footprints/history"]}><HistoryPage /></MemoryRouter>)
-  fireEvent.click(await screen.findByRole("button", { name:"下一页" }))
+  await nextPage()
   fireEvent.click(await screen.findByRole("button", { name:"删除历史记录 未知标题的条目" }))
   await waitFor(() => expect(deleteFootprintHistoryEntry).toHaveBeenCalledExactlyOnceWith("oldest"))
   await screen.findByText("记录 0")
   ui.unmount()
   render(<MemoryRouter initialEntries={["/footprints/history"]}><HistoryPage /></MemoryRouter>)
-  fireEvent.click(await screen.findByRole("button", { name:"下一页" }))
-  await screen.findByText("第 2 页")
+  await nextPage()
   expect(screen.queryByText("未知标题的条目")).toBeNull()
 })
