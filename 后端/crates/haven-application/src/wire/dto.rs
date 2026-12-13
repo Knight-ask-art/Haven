@@ -1466,10 +1466,8 @@ mod tests {
         assert_eq!(legacy.limit, Some(200));
         assert_eq!(legacy.offset, None);
 
-        let paged: ProgressRecentRequest = serde_json::from_str(
-            r#"{"limit":200,"offset":400}"#,
-        )
-        .expect("分页请求应可读取");
+        let paged: ProgressRecentRequest =
+            serde_json::from_str(r#"{"limit":200,"offset":400}"#).expect("分页请求应可读取");
         assert_eq!(paged.offset, Some(400));
     }
 

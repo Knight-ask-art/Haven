@@ -755,11 +755,18 @@ async fn run_dispatch(
 
     let report_missing_video_source = match query.category {
         Some(crate::wire::QueryCategory::Video) => !jobs.iter().any(|job| {
-            job.descriptor.kinds.contains(&crate::wire::SourceKindDto::OnlineRead)
+            job.descriptor
+                .kinds
+                .contains(&crate::wire::SourceKindDto::OnlineRead)
         }),
         None | Some(crate::wire::QueryCategory::All) => !jobs.iter().any(|job| {
-            job.descriptor.categories.contains(&crate::wire::SourceCategoryDto::Video)
-                && job.descriptor.kinds.contains(&crate::wire::SourceKindDto::OnlineRead)
+            job.descriptor
+                .categories
+                .contains(&crate::wire::SourceCategoryDto::Video)
+                && job
+                    .descriptor
+                    .kinds
+                    .contains(&crate::wire::SourceKindDto::OnlineRead)
         }),
         Some(_) => false,
     };
