@@ -23,7 +23,7 @@ import traceback
 LEGACY_SHA = "f6e8d2546653188deac1d7ba18ede3a9722a7509"
 LEGACY_INSTALLER = "cd32856d2b0aa4a0d60ce64a5b38ec53dae84524cc6427a64463796a2b6dfbde"
 PROFILE = "com.haven.reader"
-SCENARIOS = ("legacy", "upgrade", "msi", "reinstall", "failure", "crash", "soak")
+SCENARIOS = ("legacy", "upgrade", "msi", "reinstall", "failure", "crash", "soak", "standard")
 
 
 def require(condition, reason):
@@ -593,7 +593,11 @@ class Lifecycle:
             self.step("verify-optimized-packages", self.packages)
             if self.args.mode in ("upgrade", "failure", "crash", "soak"):
                 self.upgrade()
-            elif self.args.mode in ("msi", "reinstall"):
+            elif self.args.mode in ("msi", "reinstall", "standard"):
+                if self.args.mode == "standard":
+                    require(not self.data["isAdmin"], "unexpected elevated token")
+                    require("栖阅 测试" in os.environ["USERPROFILE"], "missing Unicode profile")
+                    self.data["unicodeUserProfile"] = True
                 self.reinstall()
             else:
                 raise ValueError("unsupported scenario")

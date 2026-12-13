@@ -28,7 +28,7 @@ on:
       lifecycle_mode:
         description: 'Installer lifecycle on an isolated Windows profile'
         type: choice
-        options: [none, legacy, upgrade, failure, msi, reinstall, crash, soak]
+        options: [none, legacy, upgrade, failure, msi, reinstall, crash, soak, standard]
         default: none
       windows_runner:
         description: 'Windows native acceptance OS/architecture'
@@ -176,7 +176,12 @@ jobs:
           if ($env:PACKAGE_RUN -notmatch '^[0-9]+$') { throw 'A numeric package run is required' }
           gh run download $env:PACKAGE_RUN -R $env:GITHUB_REPOSITORY --name "haven-release-candidate-X64-$env:PACKAGE_RUN" --dir "$env:RUNNER_TEMP/haven-packages"
           if ($LASTEXITCODE) { throw 'Unable to retrieve optimized packages' }
+      - name: Install and exercise the release under a local standard user
+        if: inputs.lifecycle_mode == 'standard'
+        shell: pwsh
+        run: ./harness/tools/windows-acceptance/standard-user.ps1
       - name: Install, exercise the native application and verify persistence
+        if: inputs.lifecycle_mode != 'standard'
         shell: pwsh
         run: |
           python harness/tools/windows-acceptance/lifecycle.py --mode $env:MODE --source $env:HAVEN_APPLICATION_COMMIT --out $env:EVIDENCE --legacy "$env:RUNNER_TEMP/Haven_0.1.0_x64-setup.exe" --checkout app --packages "$env:RUNNER_TEMP/haven-packages"
