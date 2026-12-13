@@ -47,6 +47,20 @@ external players, removable-disk/reparse-point behavior, actual provider faults,
 installation on the supported Windows 10/11 OS versions and unpublished patches
 need their own evidence. The runtime/release film-TV matrix is also separate.
 
+The optional `soak-active` lifecycle mode preserves the original one-hour `soak`
+idle check and adds a separate two-hour real-UI run. It repeatedly changes the
+imported synthetic PDF between pages through its exposed page control, verifies
+the rendered page and saved SQLite resume position, and samples private bytes,
+handles, process count, and CPU for the complete Haven process tree every 30
+seconds. The first ten minutes are treated as warmup for leak trends. After
+warmup, the first and last ten-minute median windows are compared; sustained
+memory or handle growth beyond the recorded allowance, or at least eight of
+the last ten samples using 0.85 CPU cores or more, fails the active mode. Bounded raw aggregate
+samples go to `active-samples.json`; at most five periodic UI screenshots are
+kept. Paths and document contents are not written to these samples. Run it by
+selecting `soak-active` in the existing manually dispatched Windows lifecycle
+workflow; the legacy `soak` thresholds and behavior are unchanged.
+
 When hosted WebView2 does not expose its debugger, a bounded Windows UI
 Automation fallback checks actual rendered controls, first-dialog containment
 and real Tab/Shift+Tab, folder cancellation against the actual read-only SQLite

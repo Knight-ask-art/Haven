@@ -28,7 +28,7 @@ on:
       lifecycle_mode:
         description: 'Installer lifecycle on an isolated Windows profile'
         type: choice
-        options: [none, legacy, upgrade, failure, msi, reinstall, crash, soak, standard, vm-prerequisites, desktop10, desktop11, desktop10-ui, desktop11-ui]
+        options: [none, legacy, upgrade, failure, msi, reinstall, crash, soak, soak-active, standard, vm-prerequisites, desktop10, desktop11, desktop10-ui, desktop11-ui]
         default: none
       windows_runner:
         description: 'Windows native acceptance OS/architecture'
@@ -223,7 +223,7 @@ jobs:
     name: Windows package validation (${{ inputs.lifecycle_mode }})
     if: github.event_name == 'workflow_dispatch' && inputs.windows_acceptance_only && inputs.diagnose_run_id == '' && inputs.lifecycle_mode != 'none' && inputs.lifecycle_mode != 'vm-prerequisites' && !startsWith(inputs.lifecycle_mode, 'desktop')
     runs-on: ${{ inputs.windows_runner || 'windows-latest' }}
-    timeout-minutes: ${{ inputs.lifecycle_mode == 'soak' && 90 || 30 }}
+    timeout-minutes: ${{ inputs.lifecycle_mode == 'soak-active' && 180 || inputs.lifecycle_mode == 'soak' && 90 || 30 }}
     permissions:
       contents: read
       actions: read
@@ -253,14 +253,14 @@ jobs:
         run: |
           if ($env:HAVEN_APPLICATION_COMMIT -cnotmatch '^[a-f0-9]{40}$') { throw 'Full commit required' }
           "EVIDENCE=$env:RUNNER_TEMP/haven-lifecycle" >> $env:GITHUB_ENV
-          if ($env:MODE -eq 'soak') {
+          if ($env:MODE -in @('soak', 'soak-active')) {
             python -m pip install psutil==7.0.0
             if ($LASTEXITCODE) { throw 'Process metrics dependency failed' }
           }
           python -m pip install pywinauto==0.6.9 reportlab==4.2.5
           if ($LASTEXITCODE) { throw 'Automation dependencies failed' }
       - name: Download official release for the old library
-        if: contains(fromJSON('["legacy","upgrade","failure","crash","soak"]'), inputs.lifecycle_mode)
+        if: contains(fromJSON('["legacy","upgrade","failure","crash","soak","soak-active"]'), inputs.lifecycle_mode)
         env:
           GH_TOKEN: ${{ github.token }}
         shell: pwsh

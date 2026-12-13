@@ -23,7 +23,42 @@ import traceback
 LEGACY_SHA = "f6e8d2546653188deac1d7ba18ede3a9722a7509"
 LEGACY_INSTALLER = "cd32856d2b0aa4a0d60ce64a5b38ec53dae84524cc6427a64463796a2b6dfbde"
 PROFILE = "com.haven.reader"
-SCENARIOS = ("legacy", "upgrade", "msi", "reinstall", "failure", "crash", "soak", "standard", "native")
+SCENARIOS = ("legacy", "upgrade", "msi", "reinstall", "failure", "crash", "soak", "soak-active",
+             "standard", "native")
+
+ACTIVE_SOAK_SECONDS = 2 * 60 * 60
+ACTIVE_SOAK_INTERVAL_SECONDS = 30
+ACTIVE_SOAK_WARMUP_SECONDS = 10 * 60
+ACTIVE_SOAK_SNAPSHOT_INTERVAL = 60
+ACTIVE_SOAK_MEMORY_ABSOLUTE_GROWTH = 128 * 1024 * 1024
+ACTIVE_SOAK_HANDLE_ABSOLUTE_GROWTH = 256
+
+
+def active_soak_trend(samples):
+    """Compare stable-period endpoint windows; warmup is intentionally excluded."""
+    stable = [sample for sample in samples if sample["seconds"] >= ACTIVE_SOAK_WARMUP_SECONDS]
+    require(len(stable) >= 200, "active soak lacks at least 100 minutes of post-warmup samples")
+    window = min(20, len(stable) // 4)
+    early, late = stable[:window], stable[-window:]
+    early_memory = sorted(x["treePrivateBytes"] for x in early)[window // 2]
+    late_memory = sorted(x["treePrivateBytes"] for x in late)[window // 2]
+    early_handles = sorted(x["treeHandles"] for x in early)[window // 2]
+    late_handles = sorted(x["treeHandles"] for x in late)[window // 2]
+    memory_limit = max(ACTIVE_SOAK_MEMORY_ABSOLUTE_GROWTH, int(early_memory * 0.35))
+    handle_limit = max(ACTIVE_SOAK_HANDLE_ABSOLUTE_GROWTH, int(early_handles * 0.50))
+    cpu_tail = [x["treeCpuCores"] for x in stable[-10:]]
+    failures = []
+    if late_memory - early_memory > memory_limit:
+        failures.append("private memory grew beyond the post-warmup allowance")
+    if late_handles - early_handles > handle_limit:
+        failures.append("process-tree handles grew beyond the post-warmup allowance")
+    if len(cpu_tail) == 10 and sum(value >= 0.85 for value in cpu_tail) >= 8:
+        failures.append("process-tree CPU stayed above 0.85 cores in at least eight of ten samples")
+    return {"stableSamples": len(stable), "comparisonWindowSamples": window,
+            "earlyMedianPrivateBytes": early_memory, "lateMedianPrivateBytes": late_memory,
+            "privateGrowthLimitBytes": memory_limit, "earlyMedianHandles": early_handles,
+            "lateMedianHandles": late_handles, "handleGrowthLimit": handle_limit,
+            "lastFiveMinutesCpuCores": cpu_tail, "failures": failures}
 
 
 def require(condition, reason):
@@ -194,6 +229,26 @@ class Lifecycle:
     def screenshot(self, label):
         self.window.capture_as_image().save(self.args.out / (label + ".png"))
 
+    def pdf_page_image(self, page, timeout=15):
+        from PIL import ImageGrab, ImageStat
+
+        def raster():
+            element = next((item for item in self.window.descendants()
+                            if item.window_text() == f"PDF 第 {page} 页" and item.is_visible()), None)
+            if not element or ctypes.windll.user32.GetForegroundWindow() != self.window.handle:
+                return None
+            bounds = element.rectangle()
+            document = self.control("app", "Document").rectangle()
+            box = (max(0, bounds.left, document.left), max(0, bounds.top, document.top),
+                   min(bounds.right, document.right, ctypes.windll.user32.GetSystemMetrics(0)),
+                   min(bounds.bottom, document.bottom, ctypes.windll.user32.GetSystemMetrics(1)))
+            if box[2] - box[0] < 20 or box[3] - box[1] < 20:
+                return None
+            image = ImageGrab.grab(bbox=box).convert("RGB")
+            return image if max(ImageStat.Stat(image).stddev) > 2 else None
+
+        return wait(raster, f"PDF 第 {page} 页未以非空像素渲染", timeout)
+
     def control(self, name, kind, prefix=False):
         def match():
             return next((e for e in self.window.descendants(control_type=kind)
@@ -358,7 +413,6 @@ class Lifecycle:
         return self.compare_legacy_records(path, True)
 
     def open_resumed_page(self):
-        from PIL import ImageGrab, ImageStat
         self.activate("媒体库", "Hyperlink")
         entry = wait(lambda: next((e for e in self.window.descendants(control_type="Button")
                                    if "Haven Upgrade" in e.window_text()), None),
@@ -371,24 +425,120 @@ class Lifecycle:
         primary.set_focus()
         primary.invoke()
 
-        def raster():
-            page = next((e for e in self.window.descendants()
-                         if e.window_text() == "PDF 第 2 页" and e.is_visible()), None)
-            if not page or ctypes.windll.user32.GetForegroundWindow() != self.window.handle:
-                return None
-            bounds = page.rectangle()
-            document = self.control("app", "Document").rectangle()
-            box = (max(0, bounds.left, document.left), max(0, bounds.top, document.top),
-                   min(bounds.right, document.right, ctypes.windll.user32.GetSystemMetrics(0)),
-                   min(bounds.bottom, document.bottom, ctypes.windll.user32.GetSystemMetrics(1)))
-            if box[2] - box[0] < 20 or box[3] - box[1] < 20:
-                return None
-            image = ImageGrab.grab(bbox=box).convert("RGB")
-            return image if max(ImageStat.Stat(image).stddev) > 2 else None
-
-        result = wait(raster, "upgraded PDF did not render the saved page 2", 50)
+        result = self.pdf_page_image(2, 50)
         self.screenshot("upgraded-reader-page2")
         return {"page": 2, "rasterSha256": hashlib.sha256(result.tobytes()).hexdigest()}
+
+    def active_soak_database(self, stable_hashes, baseline_progress, expected_page):
+        current = state(self.db)
+        hashes = identity_parts(self.db)
+        changed = [table for table, expected in stable_hashes.items() if hashes[table] != expected]
+        require(not changed, f"active PDF reading changed unrelated user data: {changed}")
+        rows = rowset(self.db, "SELECT id,media_item_id,locator_json,revision FROM progress ORDER BY id")
+        require(len(rows) == len(baseline_progress) == 1, "unexpected progress rows during active reading")
+        original = baseline_progress[0]
+        row = rows[0]
+        require(row[0] == original[0] and row[1] == original[1], "active reader changed progress identity")
+        before, after = json.loads(original[2]), json.loads(row[2])
+        expected = dict(before)
+        expected["data"] = dict(before.get("data", {}))
+        expected["data"]["page_index"] = expected_page - 1
+        require(before.get("kind") == after.get("kind") == "pdf" and after == expected and
+                row[3] != "", "database resume position did not match the rendered PDF page")
+        require(digest(self.fixture) == self.data["sourceFileDigest"], "active reader modified the synthetic PDF")
+        return {"schemaLatest": current["latest"], "counts": current["counts"],
+                "recordDigest": hashlib.sha256(json.dumps(hashes, sort_keys=True).encode()).hexdigest(),
+                "page": expected_page}
+
+    def measure_active(self):
+        import psutil
+
+        require(self.process and self.process.poll() is None, "active soak application is not running")
+        require(ctypes.windll.user32.GetForegroundWindow() == self.window.handle,
+                "active soak requires the real Haven foreground window")
+        self.pdf_page_image(2, 30)
+        self.assert_candidate_schema(self.db)
+        stable_hashes = {name: value for name, value in identity_parts(self.db).items() if name != "progress"}
+        baseline_progress = rowset(self.db, "SELECT id,media_item_id,locator_json,revision FROM progress ORDER BY id")
+        require(len(baseline_progress) == 1, "active soak expects one synthetic PDF progress row")
+        root = psutil.Process(self.process.pid)
+        started = time.monotonic()
+        samples = []
+        previous_cpu = None
+        previous_time = None
+        target_ticks = int(ACTIVE_SOAK_SECONDS / ACTIVE_SOAK_INTERVAL_SECONDS)
+
+        for tick in range(target_ticks + 1):
+            target = started + tick * ACTIVE_SOAK_INTERVAL_SECONDS
+            delay = target - time.monotonic()
+            if delay > 0:
+                time.sleep(delay)
+            require(self.process.poll() is None, "application exited during active soak")
+            require(ctypes.windll.user32.GetForegroundWindow() == self.window.handle,
+                    "Haven lost foreground during active soak")
+            self.control("app", "Document")
+
+            page = 1 if tick % 2 == 0 else 2
+            spinner = wait(lambda: next((item for item in self.window.descendants(control_type="Spinner")
+                                         if item.is_visible() and item.is_enabled()), None),
+                           "reader page number control is unavailable", 10)
+            spinner.set_focus()
+            spinner.type_keys(f"^a{page}{{ENTER}}", pause=0.02, set_foreground=False)
+            image = self.pdf_page_image(page, 20)
+            raster_sha = hashlib.sha256(image.tobytes()).hexdigest()
+            if tick % 20 == 0:
+                self.assert_candidate_schema(self.db)
+
+            def matching_database_page():
+                try:
+                    return self.active_soak_database(stable_hashes, baseline_progress, page)
+                except AssertionError:
+                    return None
+
+            database = wait(matching_database_page,
+                            "SQLite progress did not converge to the rendered page", 20)
+
+            processes = [root, *root.children(recursive=True)]
+            memory = handles = tree_cpu = views = count_processes = 0
+            for process in processes:
+                try:
+                    name = process.name().lower()
+                    usage = process.memory_info().private
+                    opened = process.num_handles()
+                    cpu = process.cpu_times()
+                except psutil.NoSuchProcess:
+                    if process.pid == root.pid:
+                        raise
+                    continue
+                memory += usage
+                handles += opened
+                tree_cpu += cpu.user + cpu.system
+                views += int(name == "msedgewebview2.exe")
+                count_processes += 1
+            require(views > 0, "no live WebView2 process during active soak")
+            now = time.monotonic()
+            cpu_delta = 0.0 if previous_cpu is None else max(0.0, tree_cpu - previous_cpu)
+            elapsed_delta = 0.0 if previous_time is None else max(0.001, now - previous_time)
+            cpu_cores = cpu_delta / elapsed_delta
+            previous_cpu, previous_time = tree_cpu, now
+            sample = {"tick": tick, "seconds": round(now - started, 3), "page": page,
+                      "pageRasterSha256": raster_sha, "database": database,
+                      "processTreeCount": count_processes, "webviewProcesses": views,
+                      "treePrivateBytes": memory, "treeHandles": handles,
+                      "treeCpuSeconds": round(tree_cpu, 3), "treeCpuCores": round(cpu_cores, 5)}
+            samples.append(sample)
+            (self.args.out / "active-samples.json").write_text(json.dumps(samples, ensure_ascii=False), "utf-8")
+            if tick % ACTIVE_SOAK_SNAPSHOT_INTERVAL == 0 or tick == target_ticks:
+                self.screenshot(f"active-soak-{tick:03}")
+
+        require(samples[-1]["seconds"] >= ACTIVE_SOAK_SECONDS, "active observation was shorter than two hours")
+        trend = active_soak_trend(samples)
+        require(not trend["failures"], "; ".join(trend["failures"]))
+        return {"durationSeconds": samples[-1]["seconds"], "sampleCount": len(samples),
+                "warmupSeconds": ACTIVE_SOAK_WARMUP_SECONDS, "trend": trend,
+                "first": samples[0], "last": samples[-1],
+                "peakTreePrivateBytes": max(sample["treePrivateBytes"] for sample in samples),
+                "peakTreeHandles": max(sample["treeHandles"] for sample in samples)}
 
     def restore_old(self):
         # Both profiles were created by this run. Keep the complete upgraded
@@ -499,7 +649,11 @@ class Lifecycle:
             self.step("eight-abnormal-exits-and-restarts", self.exercise_crash_recovery)
         if self.args.mode == "soak":
             self.step("one-hour-ui-and-data-idle-observation", self.measure_idle)
-        self.step("resume-imported-pdf-after-upgrade", self.open_resumed_page)
+        if self.args.mode == "soak-active":
+            self.step("open-imported-pdf-before-active-soak", self.open_resumed_page)
+            self.step("two-hour-active-ui-data-and-process-observation", self.measure_active)
+        else:
+            self.step("resume-imported-pdf-after-upgrade", self.open_resumed_page)
         self.step("normal-upgraded-close", self.close)
         current = identity(self.db)
         self.step("uninstall-upgrade-retain-profile", self.uninstall)
@@ -623,7 +777,7 @@ class Lifecycle:
             require(identity(self.db) == self.data["oldRecordDigest"], "legacy uninstaller changed the records")
         else:
             self.step("verify-optimized-packages", self.packages)
-            if self.args.mode in ("upgrade", "failure", "crash", "soak"):
+            if self.args.mode in ("upgrade", "failure", "crash", "soak", "soak-active"):
                 self.upgrade()
             elif self.args.mode == "native":
                 self.native()
