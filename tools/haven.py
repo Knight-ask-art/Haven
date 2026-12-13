@@ -99,28 +99,64 @@ def _canonical_database(conn: sqlite3.Connection, root: Path) -> dict:
     expected = names[:len(applied)]
     if [(version, checksum) for version, checksum in applied] != expected:
         raise ValueError("migration version/checksum history is not canonical")
-    required = {
-        "works": {"id", "canonical_title", "work_type", "status", "created_at", "updated_at"},
-        "editions": {"id", "work_id", "title", "edition_type", "created_at", "updated_at"},
-        "media_items": {"id", "edition_id", "media_type", "title", "status", "created_at", "updated_at"},
-        "resources": {"id", "media_item_id", "resource_type", "locator_kind", "locator_json", "availability", "created_at", "updated_at"},
-        "progress": {"id", "work_id", "edition_id", "media_item_id", "locator_json", "completion", "last_active_at", "updated_at"},
-        "markers": {"id", "work_id", "edition_id", "media_item_id", "locator_json", "marker_type", "created_at", "updated_at"},
-        "history_entries": {"id", "media_item_id", "work_id", "edition_id", "started_at", "last_active_at"},
-        "favorites": {"work_id", "edition_id", "media_item_id", "created_at"},
-        "storage_locations": {"id", "provider_type", "display_name", "root_ref", "status", "created_at", "updated_at"},
-    }
-    if len(expected) >= next(i + 1 for i, (name, _) in enumerate(names) if name == "007_settings"):
-        required["settings"] = {"section", "schema_version", "revision", "data_json", "updated_at"}
-    tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
-    missing_tables = sorted(set(required) - tables)
-    if missing_tables:
-        raise ValueError("required Haven tables missing: " + ", ".join(missing_tables))
-    for table, columns_required in required.items():
-        columns_present = {row[1] for row in conn.execute(f'PRAGMA table_info("{table}")')}
-        missing_columns = sorted(columns_required - columns_present)
-        if missing_columns:
-            raise ValueError(f"required Haven columns missing: {table}." + ", ".join(missing_columns))
+    # Rebuild the trusted migration prefix in memory; never execute SQL from the
+    # snapshot.  This catches missing/replaced migration-owned objects while
+    # allowing application tables and columns added by local extensions.
+    reference = sqlite3.connect(":memory:")
+    try:
+        for version, _ in expected:
+            sql = (root / "后端/migrations" / f"{version}.sql").read_text("utf-8")
+            reference.executescript(sql)
+
+        def tables(database):
+            return {row[0]: row[1] for row in database.execute(
+                "SELECT name, sql FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'")}
+
+        actual_tables, expected_tables = tables(conn), tables(reference)
+        for table, create_sql in expected_tables.items():
+            if table not in actual_tables:
+                raise ValueError("required Haven table missing: " + table)
+            # Every migration-owned column (including its declared type,
+            # nullability, default and PK ordinal) must match. Extra columns
+            # are harmless extensions and therefore permitted.
+            actual_info = {r[1]: (r[2].upper(), r[3], r[4], r[5]) for r in conn.execute(f'PRAGMA table_info("{table}")')}
+            expected_info = {r[1]: (r[2].upper(), r[3], r[4], r[5]) for r in reference.execute(f'PRAGMA table_info("{table}")')}
+            missing = sorted(set(expected_info) - set(actual_info))
+            if missing:
+                raise ValueError(f"required Haven columns missing: {table}." + ", ".join(missing))
+            changed = sorted(name for name, spec in expected_info.items() if actual_info[name] != spec)
+            if changed:
+                raise ValueError(f"Haven table definition mismatch: {table}." + ", ".join(changed))
+            expected_fks = sorted(tuple(r) for r in reference.execute(f'PRAGMA foreign_key_list("{table}")'))
+            actual_fks = sorted(tuple(r) for r in conn.execute(f'PRAGMA foreign_key_list("{table}")'))
+            if actual_fks != expected_fks:
+                raise ValueError("Haven foreign-key definition mismatch: " + table)
+            if create_sql.lstrip().upper().startswith("CREATE VIRTUAL TABLE"):
+                actual_sql = next((r[0] for r in conn.execute(
+                    "SELECT sql FROM sqlite_schema WHERE type='table' AND name=?", (table,))), None)
+                if " ".join((actual_sql or "").split()) != " ".join(create_sql.split()):
+                    raise ValueError("Haven virtual table definition mismatch: " + table)
+        # Explicit migration indexes/triggers and virtual table definitions
+        # are part of the trusted schema. Autoindexes are covered by table
+        # primary keys and are intentionally not named here.
+        def named_objects(database):
+            return {(r[0], r[1]): " ".join((r[2] or "").split()) for r in database.execute(
+                "SELECT type, name, sql FROM sqlite_schema WHERE type IN ('index','trigger','view') AND sql IS NOT NULL")}
+        expected_objects, actual_objects = named_objects(reference), named_objects(conn)
+        for key, definition in expected_objects.items():
+            if actual_objects.get(key) != definition:
+                raise ValueError("required Haven schema object missing or changed: " + key[1])
+        # Ensure unique/ordinary index column order and uniqueness agree,
+        # including automatically named indexes created by UNIQUE clauses.
+        for table in expected_tables:
+            expected_indexes = {r[1]: (r[2], tuple(x[2] for x in reference.execute(f'PRAGMA index_info("{r[1]}")')))
+                                for r in reference.execute(f'PRAGMA index_list("{table}")')}
+            actual_indexes = {r[1]: (r[2], tuple(x[2] for x in conn.execute(f'PRAGMA index_info("{r[1]}")')))
+                              for r in conn.execute(f'PRAGMA index_list("{table}")')}
+            if any(actual_indexes.get(name) != spec for name, spec in expected_indexes.items()):
+                raise ValueError("required Haven index missing or changed: " + table)
+    finally:
+        reference.close()
     return {"integrity": "ok", "foreignKeys": "ok", "migrationVersion": expected[-1][0],
             "migrationCount": len(expected), "migrationSha256": expected[-1][1]}
 

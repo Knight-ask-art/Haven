@@ -428,6 +428,46 @@ class LibraryBackupTests(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertIn("settings.data_json", result["error"])
 
+    def test_rebuilds_migration_schema_and_rejects_missing_table_or_index(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing_table = Path(tmp) / "missing-trending-cache.sqlite3"
+            self.make_database(missing_table)
+            conn = sqlite3.connect(missing_table)
+            conn.execute("DROP TABLE trending_board_cache")
+            conn.commit()
+            conn.close()
+            code, result = self.call("verify", "--snapshot", str(missing_table), "--json")
+            self.assertEqual(code, 1)
+            self.assertIn("trending_board_cache", result["error"])
+            digest = haven._sha256_file(missing_table)
+            restored = Path(tmp) / "must-not-restore.sqlite3"
+            code, result = self.call("restore", "--snapshot", str(missing_table), "--database", str(restored),
+                                     "--sha256", digest, "--json")
+            self.assertEqual(code, 1)
+            self.assertFalse(restored.exists())
+
+            missing_index = Path(tmp) / "missing-index.sqlite3"
+            self.make_database(missing_index)
+            conn = sqlite3.connect(missing_index)
+            conn.execute("DROP INDEX idx_trending_board_cache_expires")
+            conn.commit()
+            conn.close()
+            code, result = self.call("verify", "--snapshot", str(missing_index), "--json")
+            self.assertEqual(code, 1)
+            self.assertIn("idx_trending_board_cache_expires", result["error"])
+
+    def test_allows_non_conflicting_schema_extensions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            snapshot = Path(tmp) / "extended.sqlite3"
+            self.make_database(snapshot)
+            conn = sqlite3.connect(snapshot)
+            conn.execute("ALTER TABLE works ADD COLUMN local_extension TEXT")
+            conn.execute("CREATE TABLE local_extension_table(id INTEGER PRIMARY KEY, note TEXT)")
+            conn.commit()
+            conn.close()
+            code, result = self.call("verify", "--snapshot", str(snapshot), "--json")
+            self.assertEqual((code, result["status"]), (0, "passed"), result)
+
     def test_rejects_hash_migration_foreign_key_and_sidecar_failures(self):
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / "source.sqlite3"
