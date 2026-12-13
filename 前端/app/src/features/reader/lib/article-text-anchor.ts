@@ -39,6 +39,12 @@ export function buildArticleTextAnchor(paragraphText: string, selectedText: stri
   if (offset === -1) {
     return sanitizeArticleTextAnchor({ exact, prefix: null, suffix: null })
   }
+  // This helper is used only when an older marker has no selection offset.
+  // Never synthesize context around the first of several matches: doing so
+  // would make that guessed occurrence look like a trusted modern anchor.
+  if (paragraphText.indexOf(exact, offset + 1) !== -1) {
+    return sanitizeArticleTextAnchor({ exact, prefix: null, suffix: null })
+  }
   const prefix = paragraphText.slice(Math.max(0, offset - 30), offset) || null
   const suffix = paragraphText.slice(offset + exact.length, offset + exact.length + 30) || null
   return sanitizeArticleTextAnchor({ exact, prefix, suffix })

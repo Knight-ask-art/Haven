@@ -18,6 +18,7 @@ import { destroyPdfDocument, loadPdfDocument, PdfReaderError, type PdfDocumentSo
 import {
   clampPdfPage,
   clampPdfZoom,
+  pdfPageProgressPercent,
   MAX_PDF_ZOOM,
   MIN_PDF_ZOOM,
   PDF_ZOOM_STEP,
@@ -705,6 +706,9 @@ export function PdfReader({ bytes, source, mediaItemId, restoreLocator, onLocato
           className="w-[54px] rounded-md border border-current/15 bg-transparent px-1 py-0.5 text-center tabular-nums outline-none focus:border-primary/50"
         />
         <span className="opacity-60">/ {state.numPages} 页</span>
+        <span aria-label="PDF 阅读进度" className="ml-1 rounded-full bg-primary/10 px-2 py-1 font-medium tabular-nums text-primary">
+          {pdfPageProgressPercent(state.page - 1, state.numPages)}%
+        </span>
         <button type="button" onClick={() => setPage(Math.min(state.numPages, state.page + 1))} disabled={state.page >= state.numPages} aria-label="下一页" className="rounded-full p-1.5 transition-colors hover:bg-current/10 disabled:opacity-30"><ChevronRight className="h-4 w-4" /></button>
         <span className="mx-1 h-4 w-px bg-current/15" aria-hidden="true" />
         <button type="button" onClick={() => adjustZoom(-PDF_ZOOM_STEP)} disabled={zoom <= MIN_PDF_ZOOM} aria-label="缩小 PDF" className="rounded-full p-1.5 transition-colors hover:bg-current/10 disabled:opacity-30"><Minus className="h-4 w-4" /></button>

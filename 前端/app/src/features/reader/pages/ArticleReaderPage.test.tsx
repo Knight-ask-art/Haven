@@ -7,6 +7,8 @@ import { getHavenClient } from "@/lib/ipc/runtime"
 import { ArticleReaderPage } from "./ArticleReaderPage"
 
 const ipc = vi.hoisted(() => ({ list: vi.fn(), create: vi.fn(), remove: vi.fn() }))
+const progress = vi.hoisted(() => ({ save: vi.fn() }))
+vi.mock("@/features/progress/ipc/progress-gateway", () => ({ saveProgress: progress.save }))
 vi.mock("@/lib/ipc/runtime", async (original) => ({
   ...await original<typeof import("@/lib/ipc/runtime")>(),
   getHavenClientMode: () => "tauri",
@@ -154,5 +156,22 @@ describe("article highlight interactions", () => {
     expect(ipc.remove).toHaveBeenCalledExactlyOnceWith("mark-id", getHavenClient())
     await waitFor(() => expect(view.container.querySelector(selector)).toBeNull())
     expect(screen.getByText("这行包括需要保存的关键字。")).toBeTruthy()
+  })
+
+  it("shows a neutral full-visibility hint for a short article without saving progress", async () => {
+    const view = showArticle()
+    await screen.findByText("这行包括需要保存的关键字。")
+    Object.defineProperty(window, "innerHeight", { configurable: true, value: 1000 })
+    Object.defineProperty(document.documentElement, "scrollHeight", { configurable: true, value: 800 })
+    const header = view.container.querySelector<HTMLElement>("[data-reader-header]")!
+    const article = view.container.querySelector<HTMLElement>("article")!
+    const hint = view.container.querySelector<HTMLElement>("[role='status']")!
+    Object.defineProperty(header, "getBoundingClientRect", { value: () => ({ top: 0, bottom: 68, left: 0, right: 1000, width: 1000, height: 68, x: 0, y: 0, toJSON: () => ({}) }) })
+    Object.defineProperty(article, "getBoundingClientRect", { value: () => ({ top: 112, bottom: 520, left: 0, right: 820, width: 820, height: 408, x: 0, y: 112, toJSON: () => ({}) }) })
+    Object.defineProperty(hint, "getBoundingClientRect", { value: () => ({ top: 520, bottom: 552, left: 0, right: 820, width: 820, height: 32, x: 0, y: 520, toJSON: () => ({}) }) })
+    fireEvent(window, new Event("resize"))
+    expect((await screen.findByRole("status")).textContent).toContain("全文已显示在当前窗口")
+    expect(view.container.querySelector("[aria-label^='阅读进度']")?.getAttribute("aria-label")).toBe("阅读进度 0%")
+    expect(progress.save).not.toHaveBeenCalled()
   })
 })

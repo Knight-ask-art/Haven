@@ -7,6 +7,7 @@ import {
   clampPdfZoom,
   isPdfMimeType,
   normalizePdfMimeType,
+  pdfPageProgressPercent,
   resolvePdfInitialView,
 } from "./pdf-reader-state"
 
@@ -39,6 +40,14 @@ describe("pdf reader state helpers", () => {
 
   it("resolves a zero-based locator to the one-based PDF render page", () => {
     expect(resolvePdfInitialView(5, { pageIndex: 2, zoom: 1.25 })).toEqual({ page: 3, zoom: 1.25 })
+  })
+
+  it("reports page-count progress, including the current page", () => {
+    expect(pdfPageProgressPercent(0, 10)).toBe(10)
+    expect(pdfPageProgressPercent(4, 10)).toBe(50)
+    expect(pdfPageProgressPercent(9, 10)).toBe(100)
+    expect(pdfPageProgressPercent(0, 1)).toBe(100)
+    expect(pdfPageProgressPercent(0, 0)).toBe(0)
   })
 
   it("rejects empty page counts and clamps restored page boundaries", () => {

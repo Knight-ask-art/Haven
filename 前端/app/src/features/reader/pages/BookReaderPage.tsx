@@ -24,7 +24,7 @@ import { bookResumeProgression, createBookProgressController, restoreBookProgres
 import { decodeBookText, parseBookText, type BookChapter, type BookContentFormat } from "../lib/book-content"
 import { parseEpubBook } from "../lib/epub-content"
 import { findBookBookmark } from "../lib/book-marker-match"
-import { isPdfMimeType } from "../lib/pdf-reader-state"
+import { isPdfMimeType, pdfPageProgressPercent } from "../lib/pdf-reader-state"
 import { PDF_RANGE_CHUNK_SIZE } from "../lib/pdf-document"
 import {
   createPdfProgressController,
@@ -1464,7 +1464,7 @@ function BookReaderExperience({ clientMode }: { clientMode: ActiveBookReaderMode
           restorePdfProgress(pageCount, state.session, restoredPdfProgressRef, initialPosition)
         )} onLocatorChange={(locator) => {
           if (tauriRuntime) reportFirstContentRendered(state.session.mediaItemId)
-          const percentage = locator.pageCount <= 1 ? 0 : Math.round((locator.pageIndex / (locator.pageCount - 1)) * 100)
+          const percentage = pdfPageProgressPercent(locator.pageIndex, locator.pageCount)
           setReadingProgress(percentage)
           pdfProgressControllerRef.current?.locatorChange(locator)
         }} onLocatorInvalidated={() => pdfProgressControllerRef.current?.invalidateRetryView()} className="h-full overflow-y-auto" />}

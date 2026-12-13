@@ -46,7 +46,8 @@ import {
 } from "../lib/article-content"
 import { findArticleBookmark } from "../lib/article-marker-match"
 import { activeHeadingAtTop } from "../lib/article-active-heading"
-import { isPdfMimeType } from "../lib/pdf-reader-state"
+import { fitsUnobscuredViewport } from "../lib/article-visibility"
+import { isPdfMimeType, pdfPageProgressPercent } from "../lib/pdf-reader-state"
 import {
   createPdfProgressController,
   restorePdfProgress,
@@ -336,6 +337,7 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
   const [aiOpen, setAiOpen] = useState(false)
   const [activeHeading, setActiveHeading] = useState(() => demoRuntime ? DEMO_OUTLINE[0].id : "")
   const [progress, setProgress] = useState(0)
+  const [wholeArticleVisible, setWholeArticleVisible] = useState(false)
   const [chromeDimmed, setChromeDimmed] = useState(false)
   const [selectedText, setSelectedText] = useState("")
   const [highlightSelection, setHighlightSelection] = useState<HighlightSelection | null>(null)
@@ -362,6 +364,8 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
       : []
   ))
   const articleRef = useRef<HTMLElement>(null)
+  const readerHeaderRef = useRef<HTMLElement>(null)
+  const wholeArticleHintRef = useRef<HTMLDivElement>(null)
   const highlightDeleteTriggerRef = useRef<HTMLButtonElement | null>(null)
   const keepHighlightButtonRef = useRef<HTMLButtonElement>(null)
   const aiScrollRef = useRef<HTMLDivElement>(null)
@@ -864,10 +868,20 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
   }, [articleMarkerKey, demoRuntime, highlights, isBookmarked, notes, storageId, storageScope])
 
   useEffect(() => {
-    const onScroll = () => {
+    const hasKnownOverlay = outlineOpen || highlightListOpen || settingsOpen || aiOpen
+      || selectionPosition !== null || confirmHighlightId !== null
+      || Boolean(selectionError || markerError || anchorError)
+    const onViewportChange = () => {
       const maxScroll = document.documentElement.scrollHeight - window.innerHeight
       const ratio = maxScroll <= 0 ? 0 : Math.min(1, Math.max(0, window.scrollY / maxScroll))
       setChromeDimmed(window.scrollY > 48)
+      const articleBounds = articleRef.current?.getBoundingClientRect()
+      const hintBounds = wholeArticleHintRef.current?.getBoundingClientRect()
+      const headerBottom = Math.max(0, readerHeaderRef.current?.getBoundingClientRect().bottom ?? 0)
+      const wholeVisible = !pdfSource && Boolean(articleDocument) && maxScroll <= 0 && !hasKnownOverlay
+        && fitsUnobscuredViewport(articleBounds, window.innerHeight, headerBottom, 2)
+        && fitsUnobscuredViewport(hintBounds, window.innerHeight, headerBottom, 2)
+      setWholeArticleVisible(wholeVisible)
       if (pdfSource) return
       setProgress(ratio * 100)
       // Tauri 环境向进度控制器报告 progression（0..1）+ 当前小节 blockId。
@@ -875,10 +889,14 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
         progressControllerRef.current?.scroll(ratio, activeHeadingRef.current)
       }
     }
-    window.addEventListener("scroll", onScroll, { passive: true })
-    onScroll()
-    return () => window.removeEventListener("scroll", onScroll)
-  }, [articleDocument, pdfSource, tauriRuntime])
+    window.addEventListener("scroll", onViewportChange, { passive: true })
+    window.addEventListener("resize", onViewportChange)
+    onViewportChange()
+    return () => {
+      window.removeEventListener("scroll", onViewportChange)
+      window.removeEventListener("resize", onViewportChange)
+    }
+  }, [articleDocument, anchorError, aiOpen, confirmHighlightId, highlightListOpen, markerError, outlineOpen, pdfSource, selectionError, selectionPosition, settingsOpen, tauriRuntime])
 
   useEffect(() => {
     const observer = new IntersectionObserver(
@@ -1450,7 +1468,7 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
       className={cn("min-h-[100dvh] overflow-x-hidden transition-colors duration-500", themeClass)}
       style={readingCustom.colors ? { backgroundColor: readingCustom.colors.backgroundColor, color: readingCustom.colors.color } : undefined}
     >
-      <header className={cn(
+      <header ref={readerHeaderRef} data-reader-header className={cn(
         "fixed inset-x-0 top-0 z-50 flex h-[68px] items-center justify-between border-b px-5 backdrop-blur-2xl transition-opacity duration-500 sm:px-[32px]",
         isDark ? "border-white/10 bg-[#0e0f12]/80" : "border-black/[0.07] bg-white/75",
         chromeDimmed ? "opacity-55 hover:opacity-100" : "opacity-100",
@@ -1542,8 +1560,7 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
           restorePdfProgress(pageCount, state.session, restoredPdfProgressRef, initialPosition)
         )} onLocatorChange={(locator) => {
           if (tauriRuntime) reportFirstContentRendered(state.session.mediaItemId)
-          const progression = locator.pageCount <= 1 ? 0 : locator.pageIndex / (locator.pageCount - 1)
-          setProgress(progression * 100)
+          setProgress(pdfPageProgressPercent(locator.pageIndex, locator.pageCount))
           pdfProgressControllerRef.current?.locatorChange(locator)
         }} onLocatorInvalidated={() => pdfProgressControllerRef.current?.invalidateRetryView()} />}
         {contentReady && articleDocument && (
@@ -1606,6 +1623,9 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
             </div>
           </article>
         )}
+        <div ref={wholeArticleHintRef} className="flex min-h-[32px] items-center justify-center text-xs opacity-65" role="status" aria-live="polite">
+          {wholeArticleVisible ? "全文已显示在当前窗口" : null}
+        </div>
       </main>
 
       {outlineOpen && contentReady && !pdfSource && (

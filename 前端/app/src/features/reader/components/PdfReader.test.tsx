@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react"
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { PdfReader } from "./PdfReader"
 import { HavenError } from "@/lib/ipc/errors"
@@ -130,6 +130,7 @@ describe("PdfReader canvas rendering", () => {
 
     await waitFor(() => expect(onLocatorChange).toHaveBeenCalled())
     expect(onLocatorChange.mock.calls[0][0]).toMatchObject({ pageIndex: 0, pageCount: 1, zoom: 1 })
+    expect(screen.getByLabelText("PDF 阅读进度").textContent).toBe("100%")
 
     const canvas = container.querySelector("canvas")
     expect(canvas).not.toBeNull()
