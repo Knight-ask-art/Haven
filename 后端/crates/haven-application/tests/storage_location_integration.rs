@@ -69,6 +69,31 @@ async fn add_local_same_directory_is_idempotent() {
 }
 
 #[tokio::test]
+async fn add_local_rejects_parent_child_bindings_without_creating_second_identity() {
+    let parent = tempfile::TempDir::new().unwrap();
+    let original = parent.path().join("original");
+    std::fs::create_dir(&original).unwrap();
+    let child = original.join("漫画");
+    std::fs::create_dir(&child).unwrap();
+    let db = Arc::new(Db::open_in_memory().unwrap());
+    let svc = service(&db);
+    let parent_id = svc.add_local("父目录".into(), &original).await.unwrap();
+
+    let err = svc.add_local("子目录".into(), &child).await.unwrap_err();
+    assert_eq!(err.code().as_str(), "INVALID_ARGUMENT");
+    assert!(err.user_message().contains("父子目录重叠"));
+    let locations = svc.list().await.unwrap();
+    assert_eq!(locations.len(), 1);
+    assert_eq!(locations[0].id, parent_id);
+
+    // Sibling directories are distinct copies and remain independently bindable.
+    let sibling = parent.path().join("漫画副本");
+    std::fs::create_dir(&sibling).unwrap();
+    assert!(svc.add_local("副本".into(), &sibling).await.is_ok());
+    assert_eq!(svc.list().await.unwrap().len(), 2);
+}
+
+#[tokio::test]
 async fn add_local_rejects_invalid_paths() {
     let db = Arc::new(Db::open_in_memory().unwrap());
     let svc = service(&db);
@@ -682,6 +707,62 @@ async fn rebind_to_path_owned_by_other_location_is_rejected() {
     assert_eq!(svc.list().await.unwrap().len(), 2, "无重复位置");
     let _ = id_a;
     let _ = id_b;
+}
+
+#[tokio::test]
+async fn rebind_rejects_parent_child_overlap_and_keeps_old_binding() {
+    let parent = tempfile::TempDir::new().unwrap();
+    let first = parent.path().join("first");
+    let second = parent.path().join("second");
+    std::fs::create_dir(&first).unwrap();
+    std::fs::create_dir(&second).unwrap();
+    let db = Arc::new(Db::open_in_memory().unwrap());
+    let svc = service(&db);
+    let first_id = svc.add_local("第一份".into(), &first).await.unwrap();
+    let second_id = svc.add_local("第二份".into(), &second).await.unwrap();
+
+    let err = svc.rebind_local(first_id, parent.path()).await.unwrap_err();
+    assert_eq!(err.code().as_str(), "INVALID_ARGUMENT");
+    let locations = svc.list().await.unwrap();
+    assert_eq!(locations.len(), 2);
+    assert_eq!(
+        locations
+            .iter()
+            .find(|item| item.id == first_id)
+            .unwrap()
+            .root_ref,
+        std::fs::canonicalize(&first).unwrap().to_string_lossy()
+    );
+    assert_eq!(
+        locations
+            .iter()
+            .find(|item| item.id == second_id)
+            .unwrap()
+            .root_ref,
+        std::fs::canonicalize(&second).unwrap().to_string_lossy()
+    );
+}
+
+#[tokio::test]
+async fn rebind_preserves_identity_for_a_numbered_comic_at_the_storage_root() {
+    let base = tempfile::TempDir::new().unwrap();
+    let old_root = base.path().join("old comic");
+    let new_root = base.path().join("new comic");
+    std::fs::create_dir(&old_root).unwrap();
+    std::fs::create_dir(&new_root).unwrap();
+    std::fs::write(old_root.join("001.jpg"), b"page one").unwrap();
+    std::fs::write(old_root.join("002.jpg"), b"page two").unwrap();
+    let db = Arc::new(Db::open_in_memory().unwrap());
+    let svc = service(&db);
+    let id = svc.add_local("单本漫画".into(), &old_root).await.unwrap();
+    let scanner = LocalLibraryScanner::new(db.clone());
+    assert_eq!(scan_via_target(&svc, &scanner, id).await.new, 1);
+
+    svc.rebind_local(id, &new_root).await.unwrap();
+    std::fs::write(new_root.join("001.jpg"), b"page one").unwrap();
+    std::fs::write(new_root.join("002.jpg"), b"page two").unwrap();
+    let report = scan_via_target(&svc, &scanner, id).await;
+    assert_eq!((report.updated, report.new, report.errors), (1, 0, 0));
 }
 
 /// 失败注入 UoW：set_resources_availability 必然失败（验证 disconnect 回滚）。

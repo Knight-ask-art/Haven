@@ -384,6 +384,11 @@ impl StorageLocationService {
             if local_paths_equivalent(&existing.root_ref, &normalized_str)? {
                 return existing_id(existing.id);
             }
+            if local_paths_overlap(&existing.root_ref, &normalized_str) {
+                return Err(validation(
+                    "该目录与已有本地位置存在父子目录重叠；请只登记其中一个目录，避免同一文件重复入库",
+                ));
+            }
         }
 
         let now = haven_common::UtcMillis::now();
@@ -413,6 +418,18 @@ impl StorageLocationService {
             updated_at: now,
         };
         match self.uow.run(&|tx| {
+            // Repeat the overlap check inside the write transaction so two
+            // concurrent registrations cannot create a parent/child pair.
+            for existing in tx.load_all()? {
+                if existing.provider_type == StorageProviderType::Local
+                    && !local_paths_equivalent(&existing.root_ref, &normalized_str)?
+                    && local_paths_overlap(&existing.root_ref, &normalized_str)
+                {
+                    return Err(validation(
+                        "该目录与已有本地位置存在父子目录重叠；请只登记其中一个目录，避免同一文件重复入库",
+                    ));
+                }
+            }
             tx.save_location(&location)?;
             if series {
                 tx.mark_series_location(location.id)?;
@@ -461,10 +478,15 @@ impl StorageLocationService {
             if existing.id == id {
                 continue;
             }
-            if existing.provider_type == StorageProviderType::Local
-                && local_paths_equivalent(&existing.root_ref, &normalized_str)?
-            {
-                return Err(validation("目标目录已属于另一个存储位置"));
+            if existing.provider_type == StorageProviderType::Local {
+                if local_paths_equivalent(&existing.root_ref, &normalized_str)? {
+                    return Err(validation("目标目录已属于另一个存储位置"));
+                }
+                if local_paths_overlap(&existing.root_ref, &normalized_str) {
+                    return Err(validation(
+                        "目标目录与另一个本地位置存在父子目录重叠；请先解除重叠绑定",
+                    ));
+                }
             }
         }
 
@@ -474,6 +496,18 @@ impl StorageLocationService {
             };
             if location.provider_type != StorageProviderType::Local {
                 return Err(validation("仅支持重新绑定本地存储位置"));
+            }
+
+            // Recheck under the same transaction as the rebase and root update.
+            for existing in tx.load_all()? {
+                if existing.id != id
+                    && existing.provider_type == StorageProviderType::Local
+                    && local_paths_overlap(&existing.root_ref, &normalized_str)
+                {
+                    return Err(validation(
+                        "目标目录与另一个本地位置存在父子目录重叠；请先解除重叠绑定",
+                    ));
+                }
             }
 
             // 同路径：Connected 才幂等；Missing/Disconnected → 重新连接，资源保持 overlay。
@@ -492,15 +526,24 @@ impl StorageLocationService {
             let new_root = &normalized;
             for mut resource in tx.load_resources(id)? {
                 if let ResourceLocator::LocalPath { path } = &resource.locator {
-                    let relative = rebase_relative(&old_root, Path::new(path)).ok_or_else(|| {
+                    let is_root_image_sequence = resource.resource_type
+                        == haven_domain::enums::ResourceType::ImageSequence
+                        && local_paths_equivalent(path, &location.root_ref)?;
+                    let rebased = if is_root_image_sequence {
+                        normalize_path(new_root)
+                    } else {
+                        let relative = rebase_relative(&old_root, Path::new(path)).ok_or_else(|| {
                         // C-06：错误文案不携带本地绝对路径（VERIFY-SEC-IPC-001 §C/缺陷2）。
                         validation(
                             "资源路径不在旧根内或无法安全 rebase（越界/空/含 ParentDir 等）；已回滚",
                         )
-                    })?;
-                    let rebased = normalize_path(&new_root.join(relative));
+                        })?;
+                        normalize_path(&new_root.join(relative))
+                    };
                     // 组件级 containment 防御校验（不靠字符串 starts_with；失败 → 内部错误回滚）。
-                    assert_rebased_within(new_root, &rebased)?;
+                    if !is_root_image_sequence {
+                        assert_rebased_within(new_root, &rebased)?;
+                    }
                     resource.locator = ResourceLocator::LocalPath { path: rebased };
                     resource.updated_at = haven_common::UtcMillis::now();
                     tx.save_resource(&resource)?;
@@ -779,6 +822,29 @@ fn local_paths_equivalent(a: &str, b: &str) -> Result<bool, AppError> {
     }
 }
 
+/// Bound local roots must not overlap: scanning both a parent and child would
+/// assign every file below the child two different storage identities.
+/// Compare path components (not string prefixes) and fold ASCII case only on
+/// Windows, where filesystem path identity is case insensitive.
+fn local_paths_overlap(a: &str, b: &str) -> bool {
+    fn contains(parent: &Path, child: &Path) -> bool {
+        let parent: Vec<String> = parent
+            .components()
+            .map(|part| part.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        let child: Vec<String> = child
+            .components()
+            .map(|part| part.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        parent.len() <= child.len()
+            && parent
+                .iter()
+                .zip(&child)
+                .all(|(a, b)| path_component_eq(a, b))
+    }
+    contains(Path::new(a), Path::new(b)) || contains(Path::new(b), Path::new(a))
+}
+
 fn normalize_for_compare(path: &str) -> String {
     path.trim_end_matches(['/', '\\']).to_lowercase()
 }
@@ -851,7 +917,7 @@ fn assert_rebased_within(new_root: &Path, rebased: &str) -> Result<(), AppError>
 
 fn path_component_eq(a: &str, b: &str) -> bool {
     if cfg!(windows) {
-        a.eq_ignore_ascii_case(b)
+        a.to_lowercase() == b.to_lowercase()
     } else {
         a == b
     }
@@ -897,6 +963,30 @@ fn validation(msg: impl Into<String>) -> AppError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_overlap_uses_components_instead_of_string_prefixes() {
+        assert!(local_paths_overlap(
+            "/media/library",
+            "/media/library/comic"
+        ));
+        assert!(local_paths_overlap(
+            "/media/library/comic",
+            "/media/library"
+        ));
+        assert!(!local_paths_overlap(
+            "/media/library",
+            "/media/library-copy"
+        ));
+        assert!(!local_paths_overlap("/media/library", "/media/other"));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn windows_local_overlap_folds_path_case_and_separators() {
+        assert!(local_paths_overlap(r"C:\Media", r"c:/media/Comic"));
+        assert!(!local_paths_overlap(r"C:\Media", r"C:\Media-copy"));
+    }
 
     /// R-MAIN-09A1 阻塞 2：UNC 词法分类覆盖反斜杠/正斜杠/混合分隔符/verbatim/大小写变体；
     /// verbatim 本地盘符不误拒。
