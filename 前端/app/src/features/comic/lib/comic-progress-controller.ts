@@ -1,4 +1,4 @@
-import { resolveRestorePosition, type InitialPosition } from "@/features/progress/lib/restore-position"
+import { initialPositionForSession, resolveRestorePosition, type InitialPosition } from "@/features/progress/lib/restore-position"
 import type { ProgressSaveRequest, ProgressSaveResult, SessionOpenResultDto } from "@/lib/ipc/generated/wire"
 import { HavenError } from "@/lib/ipc/errors"
 import { saveProgress } from "@/features/progress/ipc/progress-gateway"
@@ -14,8 +14,8 @@ export interface ComicProgressControllerOptions {
 
 export interface ComicProgressController {
   readonly identity: string
-  /** 翻页时调用（pageIndex 从 1 开始；pageProgression 0..1 可选）。 */
-  pageChange(pageIndex: number, pageProgression?: number): void
+  /** 翻页时调用（pageIndex 从 1 开始；最后一页只有确认实际显示时才算完成）。 */
+  pageChange(pageIndex: number, pageProgression?: number, displayed?: boolean): void
   flush(): Promise<void>
   flushStrict(): Promise<void>
   cleanup(): Promise<void>
@@ -81,10 +81,10 @@ export function createComicProgressController(options: ComicProgressControllerOp
       failed = await drain()
     } while (!stopped && !closed && !failed && latest !== undefined)
   }
-  const update = (pageIndex: number, pageProgression?: number) => {
+  const update = (pageIndex: number, pageProgression?: number, displayed = true) => {
     if (stopped || closed || !Number.isInteger(pageIndex) || pageIndex < 1 || pageIndex > totalPages) return
     const pp = pageProgression != null && Number.isFinite(pageProgression) && pageProgression >= 0 && pageProgression <= 1 ? pageProgression : null
-    if (pageIndex === totalPages) completed = true
+    if (pageIndex === totalPages && displayed) completed = true
     latest = { pageIndex, pageProgression: pp }
     if (!drainPromise && !timer) timer = setTimeout(() => { timer = undefined; void drain() }, throttleMs)
   }
@@ -123,8 +123,23 @@ export function restoreComicProgress(
     markRestored()
     return { pageIndex: 1, pageProgression: null }
   }
-  const data = locator.data
-  if (!Number.isInteger(data.pageIndex) || data.pageIndex < 0 || data.pageIndex >= totalPages) return null
+  let data = locator.data
+  if (data.chapterItemId !== session.mediaItemId) {
+    const explicit = initialPositionForSession(session, initial)
+    const saved = explicit ? session.progress?.locator : null
+    if (session.progress?.completion === "not_started") {
+      if (restored) restored.current = identity
+      markRestored()
+      return { pageIndex: 1, pageProgression: null }
+    }
+    if (saved?.kind !== "comic" || saved.data.chapterItemId !== session.mediaItemId) return null
+    data = saved.data
+  }
+  if (!Number.isInteger(data.pageIndex) || data.pageIndex < 0 || data.pageIndex >= totalPages) {
+    if (restored) restored.current = identity
+    markRestored()
+    return { pageIndex: 1, pageProgression: null }
+  }
   if (restored) restored.current = identity
   markRestored()
   return { pageIndex: data.pageIndex + 1, pageProgression: data.pageProgression ?? null }

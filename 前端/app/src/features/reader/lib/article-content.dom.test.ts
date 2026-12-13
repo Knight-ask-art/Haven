@@ -51,4 +51,15 @@ describe("article-content HTML block projection", () => {
     expect(projected.map((element) => element.textContent?.trim())).toEqual(paragraphs.map((paragraph) => paragraph.text))
     expect(projected).toHaveLength(paragraphs.length)
   })
+
+  it("projects prose-only div blocks without replacing nested semantic blocks", () => {
+    const document = parseArticleContent(
+      "<h1>标题</h1><div>裸正文一</div><div><p>语义正文</p></div><div>裸正文二</div>",
+      "text/html",
+    )
+    expect(document?.sections[0]?.paragraphs.map(({ text }) => text)).toEqual(["裸正文一", "语义正文", "裸正文二"])
+    const root = new DOMParser().parseFromString(document?.sanitizedHtml ?? "", "text/html")
+    expect(Array.from(root.querySelectorAll("[data-article-block-id]")).map((element) => element.textContent))
+      .toEqual(["裸正文一", "语义正文", "裸正文二"])
+  })
 })

@@ -25,6 +25,8 @@ import { getComicPageManifest } from "../ipc/comic-page-manifest-gateway"
 import { selectComicSessionView } from "../lib/comic-session-view"
 import { createComicProgressController, restoreComicProgress, type ComicProgressController } from "../lib/comic-progress-controller"
 import { findComicBookmark } from "../lib/comic-marker-match"
+import { isComicReaderShortcut } from "../lib/comic-keyboard"
+import { clampComicPanOffset, comicPanLimits } from "../lib/comic-zoom-pan"
 import { createDemoComicPageSequence, mapComicPageManifest, pageAt, pageNumbersAround, resolveComicReaderDefaults, type ComicPageModel, type ComicPageSequence } from "../lib/comic-reader-model"
 import { ComicPageResourcePool, type ComicPageResource } from "../lib/comic-page-resource-pool"
 import { resolveComicReaderRuntimeState } from "../lib/comic-reader-runtime-state"
@@ -540,16 +542,21 @@ function ComicReaderExperience({ demoMode }: { demoMode: boolean }) {
   const [comicMarkerId, setComicMarkerId] = useState<string | null>(null)
   const [isBookmarkPending, setIsBookmarkPending] = useState(false)
   const [markersLoaded, setMarkersLoaded] = useState(false)
+  const [markerListRetry, setMarkerListRetry] = useState(0)
+  const [bookmarkError, setBookmarkError] = useState<string | null>(null)
   const [sessionMarkers, setSessionMarkers] = useState<MarkerDto[]>([])
   const [isFullscreen, setIsFullscreen] = useState(false)
   const [zoomScale, setZoomScale] = useState(1)
+  const [panOffset, setPanOffset] = useState({ x: 0, y: 0 })
   const [failedPages, setFailedPages] = useState<Set<number>>(new Set())
   const [, setResourcePoolRevision] = useState(0)
 
   const autoHideTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const stripScrollRef = useRef<HTMLDivElement>(null)
+  const comicCanvasRef = useRef<HTMLDivElement>(null)
   const resourcePoolRef = useRef<ComicPageResourcePool | null>(null)
   const resourcePoolGenerationRef = useRef(0)
+  const renderResourcePoolGeneration = resourcePoolGenerationRef.current
   const suppressClickRef = useRef(false)
   const touchRef = useRef<{
     x: number
@@ -557,6 +564,10 @@ function ComicReaderExperience({ demoMode }: { demoMode: boolean }) {
     startedAt: number
     pinchDistance: number | null
     pinchZoom: number
+    panX: number
+    panY: number
+    panning: boolean
+    panned: boolean
     /** The whole touch sequence has involved more than one finger. */
     multiTouch: boolean
   } | null>(null)
@@ -578,6 +589,7 @@ function ComicReaderExperience({ demoMode }: { demoMode: boolean }) {
 
   // 条漫模式只保留视口附近的页面节点，避免几百张图片同时进入 DOM。
   const [stripWindow, setStripWindow] = useState({ start: 1, end: 8 })
+  const [thumbnailWindowStart, setThumbnailWindowStart] = useState(1)
   const [stripViewportWidth, setStripViewportWidth] = useState(760)
   const [stripHeights, setStripHeights] = useState<Record<number, number>>({})
   const stripModeInitializedRef = useRef(false)
@@ -593,6 +605,7 @@ function ComicReaderExperience({ demoMode }: { demoMode: boolean }) {
 
   // 图片尺寸缓存，用于跨页检测
   const [imageDimensions, setImageDimensions] = useState<Record<number, { width: number, height: number }>>({})
+  const [displayedPages, setDisplayedPages] = useState<Record<number, number>>({})
   const progressControllerRef = useRef<ComicProgressController | null>(null)
   const restoredProgressRef = useRef<string | null>(null)
   const [progressRestoredIdentity, setProgressRestoredIdentity] = useState<string | null>(null)
@@ -613,6 +626,7 @@ function ComicReaderExperience({ demoMode }: { demoMode: boolean }) {
     setComicMarkerId(null)
     setIsBookmarkPending(false)
     setMarkersLoaded(false)
+    setBookmarkError(null)
     restoredProgressRef.current = null
     setProgressRestoredIdentity(demoMode ? "demo" : null)
     setCurrentPage(1)
@@ -622,6 +636,7 @@ function ComicReaderExperience({ demoMode }: { demoMode: boolean }) {
     setPreloadRadius(3)
     setFailedPages(new Set())
     setImageDimensions({})
+    setDisplayedPages({})
     setStripWindow({ start: 1, end: 8 })
     setStripHeights({})
     stripModeInitializedRef.current = false
@@ -741,15 +756,16 @@ function ComicReaderExperience({ demoMode }: { demoMode: boolean }) {
         if (markerListRequestRef.current === requestId) {
           setSessionMarkers(markers)
           setMarkersLoaded(true)
+          setBookmarkError(null)
         }
       })
       .catch(() => {
         if (markerListRequestRef.current === requestId) {
           setSessionMarkers([])
-          setMarkersLoaded(true)
+          setBookmarkError("读取书签失败，请重试")
         }
       })
-  }, [mediaItemId, manifestState.status, sessionId, sessionView.status])
+  }, [mediaItemId, manifestState.status, markerListRetry, sessionId, sessionView.status])
 
   useEffect(() => {
     if (!isTauriRuntime() || !mediaItemId || totalPages <= 0 || sessionView.status !== "ready" || manifestState.status !== "ready" || isBookmarkPending || !markersLoaded) return
@@ -793,9 +809,13 @@ function ComicReaderExperience({ demoMode }: { demoMode: boolean }) {
   useEffect(() => {
     if (isTauriRuntime() && sessionView.status === "ready" && manifestState.status === "ready"
       && readerSessionIdentity !== null && progressRestoredIdentity === readerSessionIdentity) {
-      progressControllerRef.current?.pageChange(currentPage)
+      progressControllerRef.current?.pageChange(
+        currentPage,
+        undefined,
+        displayedPages[currentPage] === renderResourcePoolGeneration,
+      )
     }
-  }, [currentPage, manifestState.status, progressRestoredIdentity, readerSessionIdentity, sessionView.status])
+  }, [currentPage, displayedPages, manifestState.status, progressRestoredIdentity, readerSessionIdentity, renderResourcePoolGeneration, sessionView.status])
 
   useEffect(() => {
     if (totalPages <= 0) return
@@ -809,6 +829,7 @@ function ComicReaderExperience({ demoMode }: { demoMode: boolean }) {
     const next = !isBookmarked
     const removingMarkerId = comicMarkerId
     setIsBookmarked(next)
+    setBookmarkError(null)
     if (!isTauriRuntime() || !mediaItemId) return
     markerListRequestRef.current += 1
     const operation = ++bookmarkOperationRef.current
@@ -831,6 +852,7 @@ function ComicReaderExperience({ demoMode }: { demoMode: boolean }) {
           if (bookmarkOperationRef.current !== operation) return
           setIsBookmarked(false)
           setComicMarkerId(null)
+          setBookmarkError("添加书签失败，请重试")
         })
         .finally(() => {
           if (bookmarkOperationRef.current === operation) setIsBookmarkPending(false)
@@ -846,6 +868,7 @@ function ComicReaderExperience({ demoMode }: { demoMode: boolean }) {
         if (removedMarker) setSessionMarkers((current) => [...current, removedMarker])
         setIsBookmarked(true)
         setComicMarkerId(removingMarkerId)
+        setBookmarkError("删除书签失败，请重试")
       }).finally(() => {
         if (bookmarkOperationRef.current === operation) setIsBookmarkPending(false)
       })
@@ -908,6 +931,7 @@ function ComicReaderExperience({ demoMode }: { demoMode: boolean }) {
     const { naturalWidth, naturalHeight } = event.currentTarget
     if (!demoMode && sessionView.status === "ready"
       && generation === resourcePoolGenerationRef.current && naturalWidth && naturalHeight) {
+      setDisplayedPages((current) => current[pageNumber] === generation ? current : { ...current, [pageNumber]: generation })
       reportFirstContentRendered(mediaItemId)
     }
   }, [demoMode, markPageLoaded, mediaItemId, sessionView.status])
@@ -921,7 +945,12 @@ function ComicReaderExperience({ demoMode }: { demoMode: boolean }) {
     return dim ? (dim.width / dim.height > 1.2) : false
   }, [imageDimensions])
 
-  const thumbnailStart = totalPages > 0 ? Math.max(1, Math.min(totalPages, currentPage - 24)) : 1
+  useEffect(() => {
+    if (!isDrawerOpen || visibleTab !== "pages" || totalPages <= 0) return
+    setThumbnailWindowStart(Math.max(1, Math.min(Math.max(1, totalPages - 48), currentPage - 24)))
+  }, [currentPage, isDrawerOpen, totalPages, visibleTab])
+
+  const thumbnailStart = totalPages > 0 ? Math.max(1, Math.min(Math.max(1, totalPages - 48), thumbnailWindowStart)) : 1
   const thumbnailEnd = totalPages > 0 ? Math.min(totalPages, thumbnailStart + 48) : 0
   const thumbnailPages = useMemo(
     () => Array.from({ length: Math.max(0, thumbnailEnd - thumbnailStart + 1) }, (_, index) => thumbnailStart + index),
@@ -1113,6 +1142,10 @@ function ComicReaderExperience({ demoMode }: { demoMode: boolean }) {
   // 显式跳页入口（目录/滑块/上一页下一页/轻点/滑动）把目标页对齐到 pageOffset 页顶。
   const goToPage = useCallback((requestedPage: number) => {
     const page = Math.max(1, Math.min(totalPages, requestedPage))
+    if (page !== currentPage) {
+      setZoomScale(1)
+      setPanOffset({ x: 0, y: 0 })
+    }
     setCurrentPage(page)
     if (viewMode === "strip" && stripScrollRef.current) {
       setStripWindow(getStripWindowForPage(page))
@@ -1126,7 +1159,7 @@ function ComicReaderExperience({ demoMode }: { demoMode: boolean }) {
       }, 0)
     }
     resetAutoHideTimer()
-  }, [getStripPageOffset, getStripWindowForPage, resetAutoHideTimer, totalPages, viewMode])
+  }, [currentPage, getStripPageOffset, getStripWindowForPage, resetAutoHideTimer, totalPages, viewMode])
 
   const nextPage = useCallback(() => {
     if (viewMode !== "double") return goToPage(currentPage + 1)
@@ -1149,6 +1182,7 @@ function ComicReaderExperience({ demoMode }: { demoMode: boolean }) {
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       const target = e.target instanceof HTMLElement ? e.target : null
+      if (isComicReaderShortcut(e)) return
       if (e.defaultPrevented || target?.closest("input, textarea, select, button, [contenteditable='true'], [role='slider']")) return
       if (e.key === "ArrowLeft" || e.key === "ArrowRight" || e.key === " ") {
         e.preventDefault()
@@ -1188,6 +1222,10 @@ function ComicReaderExperience({ demoMode }: { demoMode: boolean }) {
       startedAt: Date.now(),
       pinchDistance,
       pinchZoom: zoomScale,
+      panX: panOffset.x,
+      panY: panOffset.y,
+      panning: zoomScale > 1,
+      panned: false,
       multiTouch: multiTouchGestureRef.current,
     }
   }
@@ -1202,7 +1240,36 @@ function ComicReaderExperience({ demoMode }: { demoMode: boolean }) {
     }
     if (pinchDistance && gesture.pinchDistance) {
       e.preventDefault()
-      setZoomScale(Math.min(2.5, Math.max(1, gesture.pinchZoom * (pinchDistance / gesture.pinchDistance))))
+      const nextZoom = Math.min(2.5, Math.max(1, gesture.pinchZoom * (pinchDistance / gesture.pinchDistance)))
+      setZoomScale(nextZoom)
+      if (nextZoom <= 1) setPanOffset({ x: 0, y: 0 })
+      else {
+        const canvas = comicCanvasRef.current
+        const rect = canvas?.getBoundingClientRect()
+        const images = [...(canvas?.querySelectorAll<HTMLImageElement>("img") ?? [])]
+        const width = images.reduce((total, image) => total + image.getBoundingClientRect().width / zoomScale, 0)
+        const height = images.reduce((value, image) => Math.max(value, image.getBoundingClientRect().height / zoomScale), 0)
+        const limits = comicPanLimits(width, height, rect?.width ?? 0, rect?.height ?? 0, nextZoom)
+        setPanOffset((current) => ({
+          x: clampComicPanOffset(current.x, limits.x),
+          y: clampComicPanOffset(current.y, limits.y),
+        }))
+      }
+      return
+    }
+    if (gesture.panning && e.touches.length === 1 && zoomScale > 1) {
+      const touch = e.touches[0]
+      const canvas = comicCanvasRef.current
+      const rect = canvas?.getBoundingClientRect()
+      const images = [...(canvas?.querySelectorAll<HTMLImageElement>("img") ?? [])]
+      const baseWidth = images.reduce((total, image) => total + image.getBoundingClientRect().width / zoomScale, 0)
+      const baseHeight = images.reduce((height, image) => Math.max(height, image.getBoundingClientRect().height / zoomScale), 0)
+      const limits = comicPanLimits(baseWidth, baseHeight, rect?.width ?? 0, rect?.height ?? 0, zoomScale)
+      const nextX = clampComicPanOffset(gesture.panX + touch.clientX - gesture.x, limits.x)
+      const nextY = clampComicPanOffset(gesture.panY + touch.clientY - gesture.y, limits.y)
+      if (Math.abs(touch.clientX - gesture.x) + Math.abs(touch.clientY - gesture.y) > 2) gesture.panned = true
+      e.preventDefault()
+      setPanOffset({ x: nextX, y: nextY })
     }
   }
 
@@ -1215,6 +1282,10 @@ function ComicReaderExperience({ demoMode }: { demoMode: boolean }) {
       multiTouchGestureRef.current = false
     }
     if (multiTouch) {
+      suppressCompatibilityClick()
+      return
+    }
+    if (gesture?.panned || gesture?.panning) {
       suppressCompatibilityClick()
       return
     }
@@ -1316,7 +1387,6 @@ function ComicReaderExperience({ demoMode }: { demoMode: boolean }) {
     return <ComicManifestStatus state={{ status: "error", message: "这部漫画没有可阅读页面", retryable: false }} onRetry={() => undefined} onBack={() => backFromContent()} />
   }
 
-  const renderResourcePoolGeneration = resourcePoolGenerationRef.current
   const renderResourcePool = demoMode ? null : resourcePoolRef.current
 
   return (
@@ -1390,6 +1460,10 @@ function ComicReaderExperience({ demoMode }: { demoMode: boolean }) {
           >
             <Bookmark size={16} className={cn("shrink-0", isBookmarked ? "fill-current" : "")} />
           </button>
+          {bookmarkError && <span role="alert" className="flex items-center gap-2 rounded-lg bg-black/70 px-2 py-1 text-[11px] text-white">
+            {bookmarkError}
+            {bookmarkError.startsWith("读取书签失败") && <button type="button" onClick={() => setMarkerListRetry((attempt) => attempt + 1)} className="underline">重试</button>}
+          </span>}
 
           {/* 全屏 */}
           <button
@@ -1448,7 +1522,7 @@ function ComicReaderExperience({ demoMode }: { demoMode: boolean }) {
 
         {/* 视图展现 1: 单页模式 */}
         {viewMode === "single" && (
-          <div className="relative flex h-full w-full items-center justify-center overflow-hidden p-3 sm:p-[16px]">
+          <div ref={comicCanvasRef} className="relative flex h-full w-full items-center justify-center overflow-hidden p-3 sm:p-[16px]">
             <ComicPageView
               page={getPage(currentPage)}
               src={getImageSrc(currentPage)}
@@ -1461,7 +1535,7 @@ function ComicReaderExperience({ demoMode }: { demoMode: boolean }) {
                 fitMode === "width" && "w-full h-auto max-h-full",
                 fitMode === "contain" && "max-h-full max-w-full"
               )}
-              style={{ transform: `scale(${zoomScale})` }}
+              style={{ transform: `translate(${panOffset.x}px, ${panOffset.y}px) scale(${zoomScale})` }}
               resourcePool={renderResourcePool}
               failedByProvider={failedPages.has(currentPage)}
               recoverable={!hasPendingReopen}
@@ -1473,6 +1547,7 @@ function ComicReaderExperience({ demoMode }: { demoMode: boolean }) {
         {/* 视图展现 2: 双页/跨页模式 (跨页看日漫体验极佳) */}
         {viewMode === "double" && (
           <div
+            ref={comicCanvasRef}
             className="relative flex h-full w-full items-center justify-center overflow-hidden p-3 sm:p-[16px]"
             style={{ gap: `${pageGapPx}px` }}
           >
@@ -1489,7 +1564,7 @@ function ComicReaderExperience({ demoMode }: { demoMode: boolean }) {
                       onLoad={(e) => handlePageLoad(spread[1], e, renderResourcePoolGeneration)}
                       alt={`第 ${spread[1]} 页`}
                       className="h-full w-auto max-w-[48%] rounded-r-md object-contain shadow-2xl"
-                      style={{ transform: `scale(${zoomScale})` }}
+                      style={{ transform: `translate(${panOffset.x}px, ${panOffset.y}px) scale(${zoomScale})` }}
                       resourcePool={renderResourcePool}
                       failedByProvider={failedPages.has(spread[1])}
                       recoverable={!hasPendingReopen}
@@ -1502,7 +1577,7 @@ function ComicReaderExperience({ demoMode }: { demoMode: boolean }) {
                       onLoad={(e) => handlePageLoad(spread[0], e, renderResourcePoolGeneration)}
                       alt={`第 ${spread[0]} 页`}
                       className="h-full w-auto max-w-[48%] rounded-l-md object-contain shadow-2xl"
-                      style={{ transform: `scale(${zoomScale})` }}
+                      style={{ transform: `translate(${panOffset.x}px, ${panOffset.y}px) scale(${zoomScale})` }}
                       resourcePool={renderResourcePool}
                       failedByProvider={failedPages.has(spread[0])}
                       recoverable={!hasPendingReopen}
@@ -1518,7 +1593,7 @@ function ComicReaderExperience({ demoMode }: { demoMode: boolean }) {
                       onLoad={(e) => handlePageLoad(spread[0], e, renderResourcePoolGeneration)}
                       alt={`第 ${spread[0]} 页`}
                       className="h-full w-auto max-w-[48%] rounded-l-md object-contain shadow-2xl"
-                      style={{ transform: `scale(${zoomScale})` }}
+                      style={{ transform: `translate(${panOffset.x}px, ${panOffset.y}px) scale(${zoomScale})` }}
                       resourcePool={renderResourcePool}
                       failedByProvider={failedPages.has(spread[0])}
                       recoverable={!hasPendingReopen}
@@ -1531,7 +1606,7 @@ function ComicReaderExperience({ demoMode }: { demoMode: boolean }) {
                       onLoad={(e) => handlePageLoad(spread[1], e, renderResourcePoolGeneration)}
                       alt={`第 ${spread[1]} 页`}
                       className="h-full w-auto max-w-[48%] rounded-r-md object-contain shadow-2xl"
-                      style={{ transform: `scale(${zoomScale})` }}
+                      style={{ transform: `translate(${panOffset.x}px, ${panOffset.y}px) scale(${zoomScale})` }}
                       resourcePool={renderResourcePool}
                       failedByProvider={failedPages.has(spread[1])}
                       recoverable={!hasPendingReopen}
@@ -1548,7 +1623,7 @@ function ComicReaderExperience({ demoMode }: { demoMode: boolean }) {
                     onLoad={(e) => handlePageLoad(spread[0], e, renderResourcePoolGeneration)}
                     alt={`第 ${spread[0]} 页`}
                     className="h-full w-full rounded-md object-contain shadow-2xl"
-                    style={{ transform: `scale(${zoomScale})` }}
+                    style={{ transform: `translate(${panOffset.x}px, ${panOffset.y}px) scale(${zoomScale})` }}
                     resourcePool={renderResourcePool}
                     failedByProvider={failedPages.has(spread[0])}
                     recoverable={!hasPendingReopen}
@@ -1762,10 +1837,17 @@ function ComicReaderExperience({ demoMode }: { demoMode: boolean }) {
           </div>
         </div>
 
+        {visibleTab === "pages" && totalPages > 49 && <div className="flex shrink-0 items-center justify-between border-b border-white/10 px-6 pb-3 text-[11px] text-white/65">
+          <span>第 {thumbnailStart}–{thumbnailEnd} 页 / 共 {totalPages} 页</span>
+          <div className="flex gap-2">
+            <button type="button" disabled={thumbnailStart <= 1} onClick={() => setThumbnailWindowStart((start) => Math.max(1, start - 49))} className="rounded-md px-2 py-1 underline disabled:opacity-35">上一组</button>
+            <button type="button" disabled={thumbnailEnd >= totalPages} onClick={() => setThumbnailWindowStart((start) => Math.min(totalPages - 48, start + 49))} className="rounded-md px-2 py-1 underline disabled:opacity-35">下一组</button>
+          </div>
+        </div>}
+
         {/* Tab 1: 全页缩略图 (3-column grid) */}
         {visibleTab === "pages" && (
           <div className="flex-1 overflow-y-auto px-6 pb-6 grid grid-cols-3 gap-3 custom-scrollbar">
-            {thumbnailStart > 1 && <div aria-hidden="true" className="col-span-3" style={{ height: `${Math.floor((thumbnailStart - 1) / 3) * 132}px` }} />}
             {thumbnailPages.map((pageNum) => {
               const isSelected = currentPage === pageNum
               return (
@@ -1808,7 +1890,6 @@ function ComicReaderExperience({ demoMode }: { demoMode: boolean }) {
                 </button>
               )
             })}
-            {thumbnailEnd < totalPages && <div aria-hidden="true" className="col-span-3" style={{ height: `${Math.floor((totalPages - thumbnailEnd) / 3) * 132}px` }} />}
           </div>
         )}
 

@@ -45,6 +45,7 @@ import {
   type ArticleSection,
 } from "../lib/article-content"
 import { findArticleBookmark } from "../lib/article-marker-match"
+import { activeHeadingAtTop } from "../lib/article-active-heading"
 import { isPdfMimeType } from "../lib/pdf-reader-state"
 import {
   createPdfProgressController,
@@ -405,6 +406,16 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
     setFontSize(presentation.fontSizePx)
     setLineHeight(readingSettings.lineHeight)
   }, [readingSettings, readingSettingsStatus])
+
+  useEffect(() => {
+    if (readingSettings.theme !== "system" || typeof window.matchMedia !== "function") return
+    const media = window.matchMedia("(prefers-color-scheme: dark)")
+    const updateTheme = () => {
+      if (!readingSettingsTouchedRef.current) setTheme(resolveReadingPresentation(readingSettings, media.matches).theme)
+    }
+    media.addEventListener("change", updateTheme)
+    return () => media.removeEventListener("change", updateTheme)
+  }, [readingSettings])
 
   const contentMatchesSession = contentState.status !== "idle"
     && contentState.storageId === storageId
@@ -871,9 +882,13 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
 
   useEffect(() => {
     const observer = new IntersectionObserver(
-      (entries) => {
-        const visible = entries.filter((entry) => entry.isIntersecting)
-        if (visible[0]?.target.id) setActiveHeading(visible[0].target.id)
+      () => {
+        const headings = [...(articleRef.current?.querySelectorAll<HTMLElement>("h1, h2") ?? [])]
+        const activeId = activeHeadingAtTop(headings.map((heading) => ({
+          id: heading.id,
+          top: heading.getBoundingClientRect().top,
+        })))
+        if (activeId) setActiveHeading(activeId)
       },
       { rootMargin: "-96px 0px -70% 0px" },
     )

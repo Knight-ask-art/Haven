@@ -78,12 +78,26 @@ export const ARTICLE_HTML_BLOCK_TAGS = ["h1", "h2", "h3", "h4", "h5", "h6", "p",
 
 function htmlBlockElements(root: ParentNode): Element[] {
   const blockTags = new Set<string>(ARTICLE_HTML_BLOCK_TAGS)
-  return Array.from(root.querySelectorAll(ARTICLE_HTML_BLOCK_TAGS.join(","))).filter((element) => {
+  const semanticBlocks = Array.from(root.querySelectorAll(ARTICLE_HTML_BLOCK_TAGS.join(","))).filter((element) => {
     // A list item or table cell may contain a nested paragraph. Treat the
     // innermost block as the model paragraph so one DOM block maps to one ID.
     return !element.parentElement?.closest(
       ARTICLE_HTML_BLOCK_TAGS.filter((tag) => blockTags.has(tag)).join(","),
     )
+  })
+  const semanticSelector = ARTICLE_HTML_BLOCK_TAGS.join(",")
+  const divBlocks = Array.from(root.querySelectorAll("div")).filter((element) => {
+    const hasSemanticAncestor = Boolean(element.parentElement?.closest(semanticSelector))
+    const hasSemanticDescendant = Boolean(element.querySelector(semanticSelector))
+    // A leaf div that directly carries prose is a real readable block. Keep
+    // layout wrappers and divs containing semantic blocks out of the model so
+    // the same visible text cannot receive multiple marker identities.
+    return !hasSemanticAncestor && !hasSemanticDescendant && !element.querySelector("div")
+      && Boolean(element.textContent?.trim())
+  })
+  return [...semanticBlocks, ...divBlocks].sort((left, right) => {
+    const position = left.compareDocumentPosition(right)
+    return position & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : position & Node.DOCUMENT_POSITION_PRECEDING ? 1 : 0
   })
 }
 
