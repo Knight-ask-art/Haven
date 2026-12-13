@@ -730,13 +730,13 @@ fn candidate_has_longer_video_match(
 ) -> bool {
     let normalized_candidate = candidate_stem.to_ascii_lowercase();
     sibling_video_stems.contains(&normalized_candidate)
-        || candidate_stem
+        || normalized_candidate
             .char_indices()
-            .filter_map(|(index, character)| {
-                (index > 0 && matches!(character, '.' | '_' | '-'))
-                    .then(|| candidate_stem[..index].to_ascii_lowercase())
+            .any(|(index, character)| {
+                index > 0
+                    && matches!(character, '.' | '_' | '-')
+                    && sibling_video_stems.contains(&normalized_candidate[..index])
             })
-            .any(|prefix| sibling_video_stems.contains(&prefix))
 }
 
 fn subtitle_format_for_path(path: &Path) -> Option<SubtitleFormatDto> {
