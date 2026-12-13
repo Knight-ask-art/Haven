@@ -925,26 +925,23 @@ async fn rebind_rejects_parent_child_overlap_and_keeps_old_binding() {
     let first_id = svc.add_local("第一份".into(), &first).await.unwrap();
     let second_id = svc.add_local("第二份".into(), &second).await.unwrap();
 
+    let before = svc.list().await.unwrap();
     let err = svc.rebind_local(first_id, parent.path()).await.unwrap_err();
     assert_eq!(err.code().as_str(), "INVALID_ARGUMENT");
     let locations = svc.list().await.unwrap();
     assert_eq!(locations.len(), 2);
-    assert_eq!(
-        locations
-            .iter()
-            .find(|item| item.id == first_id)
-            .unwrap()
-            .root_ref,
-        std::fs::canonicalize(&first).unwrap().to_string_lossy()
-    );
-    assert_eq!(
-        locations
-            .iter()
-            .find(|item| item.id == second_id)
-            .unwrap()
-            .root_ref,
-        std::fs::canonicalize(&second).unwrap().to_string_lossy()
-    );
+    for (id, expected) in [(first_id, &first), (second_id, &second)] {
+        let prior = before.iter().find(|item| item.id == id).unwrap();
+        let actual = locations.iter().find(|item| item.id == id).unwrap();
+        assert_eq!(
+            actual, prior,
+            "a rejected rebind must not change any stored field"
+        );
+        assert_eq!(
+            std::fs::canonicalize(&actual.root_ref).unwrap(),
+            std::fs::canonicalize(expected).unwrap()
+        );
+    }
 }
 
 #[tokio::test]

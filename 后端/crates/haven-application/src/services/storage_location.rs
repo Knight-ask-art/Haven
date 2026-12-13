@@ -993,8 +993,21 @@ fn local_paths_overlap(a: &str, b: &str) -> bool {
     contains(Path::new(a), Path::new(b)) || contains(Path::new(b), Path::new(a))
 }
 
+// Resource locators store "/" on Windows, while storage roots use the
+// platform spelling. Keep the disk root separator: "C:" is drive-relative.
 fn normalize_for_compare(path: &str) -> String {
-    path.trim_end_matches(['/', '\\']).to_lowercase()
+    let normalized = path.replace('\\', "/");
+    let absolute_drive =
+        |s: &str| matches!(s.as_bytes(), [drive, b':', b'/', ..] if drive.is_ascii_alphabetic());
+    let value = normalized
+        .strip_prefix("//?/")
+        .filter(|s| absolute_drive(s))
+        .unwrap_or(&normalized);
+    let trimmed = value.trim_end_matches('/');
+    if absolute_drive(value) && trimmed.len() == 2 {
+        return value[..3].to_ascii_lowercase();
+    }
+    trimmed.to_lowercase()
 }
 
 /// 统一路径分隔符（与 Scanner 存储格式一致：Windows 用 `\` 输入，存 `/`）。
@@ -1164,6 +1177,25 @@ fn validation(msg: impl Into<String>) -> AppError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_root_matches_scanner_spelling_without_collapsing_drive_relative_paths() {
+        assert_eq!(
+            normalize_for_compare(r"D:\栖阅\My Comics"),
+            normalize_for_compare("d:/栖阅/My Comics/")
+        );
+        assert_eq!(
+            normalize_for_compare(r"\\?\D:\栖阅\My Comics"),
+            normalize_for_compare("d:/栖阅/My Comics")
+        );
+        for other in ["D:", "D:book", "E:/", "//?/UNC/server/share", "//./D:/"] {
+            assert_ne!(normalize_for_compare(r"D:\"), normalize_for_compare(other));
+        }
+        assert_ne!(
+            normalize_for_compare("D:/books"),
+            normalize_for_compare("D:/books/../outside")
+        );
+    }
 
     #[test]
     fn local_overlap_uses_components_instead_of_string_prefixes() {
