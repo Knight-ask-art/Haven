@@ -456,6 +456,22 @@ class LibraryBackupTests(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertIn("idx_trending_board_cache_expires", result["error"])
 
+    def test_rejects_a_database_claiming_058_without_the_failure_column(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            snapshot = Path(tmp) / "missing-reason.db"
+            self.make_database(snapshot)
+            with sqlite3.connect(snapshot) as db:
+                db.execute("ALTER TABLE download_tasks DROP COLUMN failure_code")
+            db.close()
+            code, result = self.call("verify", "--snapshot", str(snapshot), "--json")
+            self.assertEqual(code, 1)
+            self.assertIn("download_tasks.failure_code", result["error"])
+            target = Path(tmp) / "new" / "haven.db"
+            code, _ = self.call("restore", "--snapshot", str(snapshot), "--database", str(target),
+                                "--sha256", haven._sha256_file(snapshot), "--json")
+            self.assertEqual(code, 1)
+            self.assertFalse(target.exists())
+
     def test_allows_non_conflicting_schema_extensions(self):
         with tempfile.TemporaryDirectory() as tmp:
             snapshot = Path(tmp) / "extended.sqlite3"
@@ -463,6 +479,7 @@ class LibraryBackupTests(unittest.TestCase):
             conn = sqlite3.connect(snapshot)
             conn.execute("ALTER TABLE works ADD COLUMN local_extension TEXT")
             conn.execute("CREATE TABLE local_extension_table(id INTEGER PRIMARY KEY, note TEXT)")
+            conn.execute('CREATE INDEX "local""title" ON works(local_extension)')
             conn.commit()
             conn.close()
             code, result = self.call("verify", "--snapshot", str(snapshot), "--json")

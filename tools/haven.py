@@ -148,11 +148,17 @@ def _canonical_database(conn: sqlite3.Connection, root: Path) -> dict:
                 raise ValueError("required Haven schema object missing or changed: " + key[1])
         # Ensure unique/ordinary index column order and uniqueness agree,
         # including automatically named indexes created by UNIQUE clauses.
+        def indexes(database, table):
+            # Index names in imported snapshots are data, not SQL identifiers.
+            # Keep key order, direction and collation (including UNIQUE indexes).
+            return {name: (unique, tuple(database.execute(
+                'SELECT name, "desc", coll FROM pragma_index_xinfo(?) WHERE "key" ORDER BY seqno',
+                (name,)))) for name, unique in database.execute(
+                    'SELECT name, "unique" FROM pragma_index_list(?)', (table,))}
+
         for table in expected_tables:
-            expected_indexes = {r[1]: (r[2], tuple(x[2] for x in reference.execute(f'PRAGMA index_info("{r[1]}")')))
-                                for r in reference.execute(f'PRAGMA index_list("{table}")')}
-            actual_indexes = {r[1]: (r[2], tuple(x[2] for x in conn.execute(f'PRAGMA index_info("{r[1]}")')))
-                              for r in conn.execute(f'PRAGMA index_list("{table}")')}
+            expected_indexes = indexes(reference, table)
+            actual_indexes = indexes(conn, table)
             if any(actual_indexes.get(name) != spec for name, spec in expected_indexes.items()):
                 raise ValueError("required Haven index missing or changed: " + table)
     finally:
