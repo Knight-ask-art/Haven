@@ -92,13 +92,16 @@ function Assert-InteractiveDesktop {
   return @{ sessionId = $session; explorerCount = $explorers.Count }
 }
 
-function Assert-Inputs {
+function Read-GuestRequest {
   $script:SourceSha = [IO.File]::ReadAllText((Join-Path $OemRoot 'source.txt'), [Text.Encoding]::UTF8).Trim()
   $script:ExpectedMajor = [IO.File]::ReadAllText((Join-Path $OemRoot 'expected.txt'), [Text.Encoding]::UTF8).Trim()
   if ($SourceSha -notmatch '^[0-9a-fA-F]{40}$') { throw 'source.txt 必须是完整 40 位十六进制提交 SHA。' }
   $script:SourceSha = $SourceSha.ToLowerInvariant()
   if ($ExpectedMajor -notin @('10', '11')) { throw 'expected.txt 只能写 10 或 11。' }
 
+}
+
+function Assert-Inputs {
   $required = @(
     (Join-Path $OemRoot 'python\python.exe'),
     (Join-Path $OemRoot 'legacy\Haven_0.1.0_x64-setup.exe'),
@@ -135,8 +138,12 @@ function Assert-Inputs {
   $probeCode = 'import json,platform,sqlite3,sys,pywinauto,comtypes,win32api,reportlab,PIL; print(json.dumps({"version":platform.python_version(),"architecture":platform.architecture()[0],"sqliteVersion":sqlite3.sqlite_version,"pointerBits":8*__import__("struct").calcsize("P")}))'
   $probeFile = Join-Path $RunTemp 'probe.py'
   [IO.File]::WriteAllText($probeFile, $probeCode, [Text.Encoding]::ASCII)
-  $probeOutput = & $python $probeFile
-  if ($LASTEXITCODE -ne 0) { throw 'OEM Python 缺少生命周期所需依赖（需要 sqlite3、pywinauto、pywin32、comtypes、reportlab、Pillow）。' }
+  $probeError = Join-Path $RunTemp 'probe-error.txt'
+  $probeOutput = & $python $probeFile 2> $probeError
+  if ($LASTEXITCODE -ne 0) {
+    $reason = Get-Content -LiteralPath $probeError -Tail 2 | Out-String
+    throw "OEM Python 依赖检查失败。$reason"
+  }
   $pythonJson = ($probeOutput | Select-Object -Last 1 | Out-String).Trim() | ConvertFrom-Json
   if ([string]$pythonJson.version -notlike '3.12.*' -or [int]$pythonJson.pointerBits -ne 64) {
     throw 'OEM Python 必须是 64 位 Python 3.12。'
@@ -256,6 +263,7 @@ try {
   $ResultsDir = Join-Path $RunTemp 'results'
   [void][IO.Directory]::CreateDirectory($ResultsDir)
 
+  Read-GuestRequest
   $OsFacts = Get-EnvironmentFacts
   $WebViewBefore = @(Get-WebView2Versions)
   $deadline = (Get-Date).AddMinutes(4)
