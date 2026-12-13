@@ -35,6 +35,14 @@ ACTIVE_SOAK_MEMORY_ABSOLUTE_GROWTH = 128 * 1024 * 1024
 ACTIVE_SOAK_HANDLE_ABSOLUTE_GROWTH = 256
 
 
+def active_pdf_locator(page):
+    # The synthetic v0.1.0 row has no text anchor. After a real page turn,
+    # PDF.js must read the literal text we printed on that particular page.
+    return {"version": 1, "kind": "pdf", "data": {
+        "page_index": page - 1, "zoom": 1.0, "x": None, "y": None,
+        "text_anchor": {"exact": f"Haven Upgrade Page {page}", "prefix": None, "suffix": None}}}
+
+
 def sample_cpu_rate(current, prior, now, prior_time):
     if prior is None or prior_time is None:
         return None
@@ -450,12 +458,10 @@ class Lifecycle:
         original = baseline_progress[0]
         row = rows[0]
         require(row[0] == original[0] and row[1] == original[1], "active reader changed progress identity")
-        before, after = json.loads(original[2]), json.loads(row[2])
-        expected = dict(before)
-        expected["data"] = dict(before.get("data", {}))
-        expected["data"]["page_index"] = expected_page - 1
-        require(before.get("kind") == after.get("kind") == "pdf" and after == expected and
-                row[3] != "", "database resume position did not match the rendered PDF page")
+        expected = active_pdf_locator(expected_page)
+        actual = json.loads(row[2])
+        require(actual == expected, f"unexpected synthetic PDF progress for page {expected_page}: {actual!r}")
+        require(row[3] and row[3] != "upgrade-fixture", "PDF progress revision was not renewed")
         require(digest(self.fixture) == self.data["sourceFileDigest"], "active reader modified the synthetic PDF")
         return {"schemaLatest": current["latest"], "counts": current["counts"],
                 "recordDigest": hashlib.sha256(json.dumps(hashes, sort_keys=True).encode()).hexdigest(),

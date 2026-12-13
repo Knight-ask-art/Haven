@@ -41,6 +41,16 @@ class ActiveSoakTrendTests(unittest.TestCase):
         with self.assertRaises(AssertionError):
             rate({}, {}, 5, 5)
 
+    def test_each_raster_page_requires_its_own_new_text_anchor(self):
+        first, second = map(LIFECYCLE_MODULE.active_pdf_locator, (1, 2))
+        self.assertEqual(first["data"]["text_anchor"]["exact"], "Haven Upgrade Page 1")
+        self.assertEqual(second["data"]["text_anchor"]["exact"], "Haven Upgrade Page 2")
+        self.assertEqual(second["data"]["page_index"], 1)
+        first["data"]["page_index"] = 1
+        self.assertNotEqual(first, second)
+        second["data"]["text_anchor"] = None
+        self.assertNotEqual(LIFECYCLE_MODULE.active_pdf_locator(2), second)
+
     def test_stable_period_with_bounded_jitter_passes(self):
         result = LIFECYCLE_MODULE.active_soak_trend(stable_samples(memory_growth=64_000_000,
                                                                    handle_growth=100))
