@@ -23,7 +23,7 @@ import traceback
 LEGACY_SHA = "f6e8d2546653188deac1d7ba18ede3a9722a7509"
 LEGACY_INSTALLER = "cd32856d2b0aa4a0d60ce64a5b38ec53dae84524cc6427a64463796a2b6dfbde"
 PROFILE = "com.haven.reader"
-SCENARIOS = ("legacy", "upgrade", "msi", "reinstall", "failure", "crash", "soak", "standard")
+SCENARIOS = ("legacy", "upgrade", "msi", "reinstall", "failure", "crash", "soak", "standard", "native")
 
 
 def require(condition, reason):
@@ -545,6 +545,38 @@ class Lifecycle:
         require(not self.app.exists(), "MSI uninstall left the executable")
         return state(self.db)
 
+    def native_smoke(self):
+        report = self.args.out / "native-acceptance.json"
+        command = [sys.executable, str(Path(__file__).with_name("native_smoke.py")), "--uia",
+                   "--expected-sha", self.args.source, "--application", str(self.app),
+                   "--output", str(self.args.out)]
+        process = subprocess.run(command, env=self.env, timeout=940, check=False)
+        require(report.is_file(), "native suite did not produce evidence")
+        facts = json.loads(report.read_text("utf-8-sig"))
+        cases = facts.get("cases", [])
+        self.data["uiCases"] = [{key: case[key] for key in ("id", "result", "seconds", "error")
+                                 if key in case} for case in cases]
+        self.data["screens"] = facts.get("uiaWindowSizes", [])
+        require(facts.get("sourceCommit") == self.args.source and facts.get("applicationSha256") == digest(self.app),
+                "Incorrect installed desktop binary")
+        require(len(cases) == facts.get("plannedCaseCount") and len(cases) >= 11 and
+                len({x["id"] for x in cases}) == len(cases) and all(x.get("result") == "pass" for x in cases),
+                "Not every native interaction completed successfully")
+        require(process.returncode == 0, "Native application did not complete cleanly")
+        self.fixture = self.args.out / "fixtures/Haven Windows Fixture.pdf"
+        require(self.fixture.is_file(), "Native synthetic PDF missing")
+        return {"count": len(cases), "binary": facts["applicationSha256"], "transport": facts["connectionMode"]}
+
+    def native(self):
+        self.step("clean-install", lambda: self.install(self.installer, self.args.source))
+        self.step("native-ui", self.native_smoke)
+        self.step("validate-schema-history", lambda: self.assert_candidate_schema(self.db))
+        expected = identity(self.db)
+        source_hash = digest(self.fixture)
+        self.step("uninstall-after-native-ui", self.uninstall)
+        require(identity(self.db) == expected and digest(self.fixture) == source_hash,
+                "Uninstall changed the library or imported file")
+
     def reinstall(self):
         is_msi = self.args.mode == "msi"
         install = self.msi_install if is_msi else lambda: self.install(self.installer, self.args.source)
@@ -593,6 +625,8 @@ class Lifecycle:
             self.step("verify-optimized-packages", self.packages)
             if self.args.mode in ("upgrade", "failure", "crash", "soak"):
                 self.upgrade()
+            elif self.args.mode == "native":
+                self.native()
             elif self.args.mode in ("msi", "reinstall", "standard"):
                 if self.args.mode == "standard":
                     require(not self.data["isAdmin"], "unexpected elevated token")

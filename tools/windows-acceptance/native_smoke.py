@@ -27,7 +27,10 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--expected-sha", default=EXPECTED_SHA)
     parser.add_argument("--application", type=Path, required=True)
-    parser.add_argument("--edge-driver", type=Path, required=True)
+    transport = parser.add_mutually_exclusive_group(required=True)
+    transport.add_argument("--edge-driver", type=Path)
+    transport.add_argument("--uia", action="store_true",
+                           help="Interact through the native Windows accessibility tree without WebDriver")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     import re
@@ -36,13 +39,14 @@ def main():
     expected_sha = args.expected_sha
     if platform.system() != "Windows":
         parser.error("This suite requires actual Windows; Linux/Wine is not evidence.")
-    from selenium import webdriver
-    from selenium.webdriver.common.by import By
-    from selenium.webdriver.common.keys import Keys
-    from selenium.webdriver.common.action_chains import ActionChains
-    from selenium.webdriver.support.ui import WebDriverWait
-    from selenium.webdriver.remote.client_config import ClientConfig
-    from selenium.webdriver.edge.service import Service as EdgeService
+    if not args.uia:
+        from selenium import webdriver
+        from selenium.webdriver.common.by import By
+        from selenium.webdriver.common.keys import Keys
+        from selenium.webdriver.common.action_chains import ActionChains
+        from selenium.webdriver.support.ui import WebDriverWait
+        from selenium.webdriver.remote.client_config import ClientConfig
+        from selenium.webdriver.edge.service import Service as EdgeService
     from pywinauto import Desktop
     from reportlab.pdfgen import canvas
 
@@ -73,11 +77,15 @@ def main():
     # No GitHub token is inherited by the application/test driver.
     env = {k: v for k, v in os.environ.items()
            if not any(s in k.upper() for s in ("TOKEN", "SECRET", "PASSWORD", "API_KEY"))}
-    env.update(TAURI_WEBVIEW_AUTOMATION="true", TAURI_AUTOMATION="true",
-               WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--remote-debugging-port=9222")
-    server = EdgeService(executable_path=str(args.edge_driver), service_args=["--verbose"],
-                         log_output=server_log, env=env)
-    report["connectionMode"] = "Attach Microsoft Edge WebDriver to actual installed application WebView2 on loopback"
+    server = None
+    if args.uia:
+        report["connectionMode"] = "Windows UI Automation (direct)"
+    else:
+        env.update(TAURI_WEBVIEW_AUTOMATION="true", TAURI_AUTOMATION="true",
+                   WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--remote-debugging-port=9222")
+        server = EdgeService(executable_path=str(args.edge_driver), service_args=["--verbose"],
+                             log_output=server_log, env=env)
+        report["connectionMode"] = "Attach Microsoft Edge WebDriver to actual installed application WebView2 on loopback"
 
     def write_report():
         (args.output / "native-acceptance.json").write_text(
@@ -150,7 +158,15 @@ def main():
         raise RuntimeError("Native WebDriver session failed") from last
 
     def wait(condition, timeout=30):
-        return WebDriverWait(driver, timeout).until(lambda _: condition())
+        if not args.uia:
+            return WebDriverWait(driver, timeout).until(lambda _: condition())
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            result = condition()
+            if result:
+                return result
+            time.sleep(0.25)
+        raise TimeoutError("Expected native control state did not appear")
 
     def button(text):
         return wait(lambda: next((e for e in driver.find_elements(By.TAG_NAME, "button")
@@ -356,7 +372,7 @@ def main():
                 'processSession':session.value,'activeConsoleSession':ctypes.windll.kernel32.WTSGetActiveConsoleSessionId()}
             if current!=native.handle:
                 raise NativeDesktopUnavailable('Actual foreground window unavailable: '+json.dumps(report['nativeForeground']))
-        report['fallbackTransport'] = 'Windows UI Automation and native keyboard/mouse input'
+        report['transport' if args.uia else 'fallbackTransport'] = 'Windows UI Automation and native keyboard/mouse input'
 
         def control(name, kind=None, visible=True):
             return wait(lambda: next((e for e in native.descendants()
@@ -705,15 +721,10 @@ def main():
                 result='blocked',error='A successfully rendered and persisted real PDF page two is required')
         for item in report['cases']:
             if item['result']=='not-run':
-                item.update(result='blocked',error='WebDriver transport unavailable; the UIA path did not establish this scenario prerequisite')
+                item.update(result='blocked',error='The UIA path did not establish this scenario prerequisite')
 
-    write_report()
-    try:
-        embedded = json.loads(subprocess.check_output([str(args.application), "--verify-bundle"],
-                                                       text=True, encoding="utf-8", env=env))
-        assert_true(embedded["commit"] == expected_sha and not embedded["dirty"],
-                    "Candidate does not embed the requested clean source assets")
-        report["embeddedFrontend"] = {k: embedded[k] for k in ["version", "commit", "dirty"]}
+    def exercise_webdriver():
+        nonlocal driver
         server.start()
         driver = connect()
         report["webDriverCapabilities"] = {k: v for k, v in driver.capabilities.items()
@@ -921,6 +932,25 @@ def main():
             dock_library()
             click(button('放弃并离开'))
         case('WIN-D23-NATIVE-CONFIRMED-SUMMARIES', native_saved_summaries)
+
+    write_report()
+    try:
+        embedded = json.loads(subprocess.check_output([str(args.application), "--verify-bundle"],
+                                                       text=True, encoding="utf-8", env=env))
+        assert_true(embedded["commit"] == expected_sha and not embedded["dirty"],
+                    "Candidate does not embed the requested clean source assets")
+        report["embeddedFrontend"] = {k: embedded[k] for k in ["version", "commit", "dirty"]}
+        if args.uia:
+            application_process = subprocess.Popen([str(args.application)], env=env,
+                stdout=application_log, stderr=subprocess.STDOUT)
+            accessibility_fallback()
+            if application_process.poll() is not None:
+                raise RuntimeError("The native application exited during UI acceptance")
+            window = Desktop(backend="uia").window(process=application_process.pid, title="栖阅 Haven")
+            window.close()
+            assert_true(application_process.wait(timeout=30) == 0, "Native window did not close cleanly")
+        else:
+            exercise_webdriver()
     except Exception:
         report["fatal"] = traceback.format_exc()[-6000:]
         try:
@@ -935,7 +965,7 @@ def main():
         except Exception as snapshot_error:
             report["desktopCaptureError"] = str(snapshot_error)[:1000]
         recovered=False
-        if driver is None and application_process is not None and application_process.poll() is None:
+        if not args.uia and driver is None and application_process is not None and application_process.poll() is None:
             try:
                 accessibility_fallback()
                 report['webDriverUnavailable']=report.pop('fatal')
@@ -950,7 +980,8 @@ def main():
                 driver.quit()
             except Exception:
                 pass
-        server.stop()
+        if server is not None:
+            server.stop()
         if application_process is not None and application_process.poll() is None:
             application_process.terminate()
         application_log.close()

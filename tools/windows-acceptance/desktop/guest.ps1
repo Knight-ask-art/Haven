@@ -7,6 +7,7 @@ $RunTemp = $null
 $ResultsDir = $null
 $SourceSha = $null
 $ExpectedMajor = $null
+$Mode = $null
 $LifecycleResult = 'not-run'
 $LifecycleExitCode = $null
 $WebViewBefore = @()
@@ -94,6 +95,8 @@ function Assert-InteractiveDesktop {
 
 function Read-GuestRequest {
   $script:SourceSha = [IO.File]::ReadAllText((Join-Path $OemRoot 'source.txt'), [Text.Encoding]::UTF8).Trim()
+  $script:Mode = [IO.File]::ReadAllText((Join-Path $OemRoot 'mode.txt'), [Text.Encoding]::ASCII).Trim()
+  if ($Mode -notin @('upgrade', 'native')) { throw 'Unsupported desktop scenario' }
   $script:ExpectedMajor = [IO.File]::ReadAllText((Join-Path $OemRoot 'expected.txt'), [Text.Encoding]::UTF8).Trim()
   if ($SourceSha -notmatch '^[0-9a-fA-F]{40}$') { throw 'source.txt 必须是完整 40 位十六进制提交 SHA。' }
   $script:SourceSha = $SourceSha.ToLowerInvariant()
@@ -174,7 +177,7 @@ function Invoke-Lifecycle {
   $candidate = Join-Path $OemRoot 'candidate'
   $checkout = $OemRoot
   $arguments = @(
-    $lifecycle, '--mode', 'upgrade', '--source', $SourceSha,
+    $lifecycle, '--mode', $Mode, '--source', $SourceSha,
     '--out', $ResultsDir, '--legacy', $legacy,
     '--packages', $candidate, '--checkout', $checkout, '--disposable-guest'
   )
@@ -290,7 +293,7 @@ try {
     schemaVersion = 1
     completed = $true
     result = $(if ($ExitCode -eq 0) { 'pass' } else { 'fail' })
-    mode = 'upgrade'
+    mode = $Mode
     runId = $RunId
     source = $SourceSha
     expectedWindowsMajor = $ExpectedMajor

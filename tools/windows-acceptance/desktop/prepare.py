@@ -22,9 +22,11 @@ def verify(path, expected):
             raise ValueError(f"Incorrect SHA-256 for {path.name}")
 
 
-def stage(root: Path, app: Path, sha: str, desktop: str):
+def stage(root: Path, app: Path, sha: str, desktop: str, mode: str):
     if not re.fullmatch("[a-f0-9]{40}", sha) or desktop not in ("10", "11"):
         raise ValueError("Full source SHA and supported desktop version required")
+    if mode not in ("upgrade", "native"):
+        raise ValueError("Unsupported desktop test")
     oem = root / "oem"
     oem.mkdir()
     manifest = json.loads((root / "candidate/packages.json").read_text("utf-8-sig"))
@@ -42,11 +44,13 @@ def stage(root: Path, app: Path, sha: str, desktop: str):
     shutil.copyfile(previous, oem / "legacy" / previous.name)
     (oem / "expected.txt").write_text(desktop, "ascii")
     (oem / "source.txt").write_text(sha, "ascii")
+    (oem / "mode.txt").write_text(mode, "ascii")
     for name in ("install.bat", "guest.ps1"):
         raw = (HERE / name).read_bytes().replace(b"\r\n", b"\n")
         (oem / name).write_bytes(raw.replace(b"\n", b"\r\n"))
     (oem / "tools/windows-acceptance").mkdir(parents=True)
-    shutil.copyfile(HERE.parent / "lifecycle.py", oem / "tools/windows-acceptance/lifecycle.py")
+    for script in ("lifecycle.py", "native_smoke.py"):
+        shutil.copyfile(HERE.parent / script, oem / "tools/windows-acceptance" / script)
     paths = [Path("tools/haven.py"), Path("后端/crates/haven-infrastructure/src/db/migrations.rs")]
     paths.extend(x.relative_to(app) for x in (app / "后端/migrations").glob("*.sql"))
     for relative in paths:
@@ -75,4 +79,4 @@ def stage(root: Path, app: Path, sha: str, desktop: str):
 
 if __name__ == "__main__":
     stage(Path(os.environ["RUNNER_TEMP"]) / "haven-guest", Path("app"),
-          os.environ["HAVEN_APPLICATION_COMMIT"], os.environ["TARGET_WINDOWS"])
+          os.environ["HAVEN_APPLICATION_COMMIT"], os.environ["TARGET_WINDOWS"], os.environ["DESKTOP_MODE"])

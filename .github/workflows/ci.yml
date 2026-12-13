@@ -28,7 +28,7 @@ on:
       lifecycle_mode:
         description: 'Installer lifecycle on an isolated Windows profile'
         type: choice
-        options: [none, legacy, upgrade, failure, msi, reinstall, crash, soak, standard, vm-prerequisites, desktop10, desktop11]
+        options: [none, legacy, upgrade, failure, msi, reinstall, crash, soak, standard, vm-prerequisites, desktop10, desktop11, desktop10-ui, desktop11-ui]
         default: none
       windows_runner:
         description: 'Windows native acceptance OS/architecture'
@@ -153,8 +153,8 @@ jobs:
           PY
 
   windows-desktop-guest:
-    name: Upgrade in disposable Windows desktop (${{ inputs.lifecycle_mode }})
-    if: github.event_name == 'workflow_dispatch' && inputs.windows_acceptance_only && inputs.diagnose_run_id == '' && (inputs.lifecycle_mode == 'desktop10' || inputs.lifecycle_mode == 'desktop11')
+    name: Test disposable Windows desktop (${{ inputs.lifecycle_mode }})
+    if: github.event_name == 'workflow_dispatch' && inputs.windows_acceptance_only && inputs.diagnose_run_id == '' && startsWith(inputs.lifecycle_mode, 'desktop')
     runs-on: ubuntu-latest
     timeout-minutes: 85
     permissions:
@@ -162,7 +162,8 @@ jobs:
       actions: read
       checks: write
     env:
-      TARGET_WINDOWS: ${{ inputs.lifecycle_mode == 'desktop11' && '11' || '10' }}
+      TARGET_WINDOWS: ${{ startsWith(inputs.lifecycle_mode, 'desktop11') && '11' || '10' }}
+      DESKTOP_MODE: ${{ endsWith(inputs.lifecycle_mode, '-ui') && 'native' || 'upgrade' }}
       PACKAGE_RUN: ${{ inputs.reuse_candidate_run_id }}
     steps:
       - name: Checkout test scripts
@@ -202,7 +203,7 @@ jobs:
         run: |
           echo preparing-oem > "$RUNNER_TEMP/haven-desktop/stage.txt"
           python3 harness/tools/windows-acceptance/desktop/prepare.py
-      - name: Install official Enterprise Evaluation and run the packaged native upgrade test
+      - name: Install official Enterprise Evaluation and exercise the packaged application
         run: bash harness/tools/windows-acceptance/desktop/boot.sh
       - name: Validate guest evidence and attach a scoped result
         if: always()
@@ -213,7 +214,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: haven-win${{ env.TARGET_WINDOWS }}-x64-upgrade-${{ github.run_id }}
+          name: haven-win${{ env.TARGET_WINDOWS }}-x64-${{ env.DESKTOP_MODE }}-${{ github.run_id }}
           path: ${{ runner.temp }}/haven-desktop
           if-no-files-found: error
           retention-days: 30

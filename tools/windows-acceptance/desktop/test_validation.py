@@ -3,14 +3,14 @@ import unittest
 from pathlib import Path
 import tempfile
 
-from collect import SCREENS, STEPS, transfer, validate
+from collect import SCREENS, STEPS, UI_SCREENS, UI_STEPS, UI_CASES, transfer, validate
 from prepare import verify
 
 
 class DesktopEvidence(unittest.TestCase):
     def setUp(self):
         self.sha = "a" * 40
-        self.report = {"guest": {"result": "pass", "completed": True, "source": self.sha,
+        self.report = {"guest": {"mode": "upgrade", "result": "pass", "completed": True, "source": self.sha,
                                  "expectedWindowsMajor": "10", "webView2": {"after": ["123.0.0.1"]},
                                  "lifecycle": {"result": "pass", "exitCode": 0},
                                  "desktop": {"sessionId": 1, "explorerCount": 1},
@@ -40,6 +40,18 @@ class DesktopEvidence(unittest.TestCase):
         report["guest"]["result"] = "pass"
         report["screenshots"].pop()
         self.assertFalse(validate(report, self.sha, "10"))
+
+    def test_native_requires_every_live_ui_case_and_screenshot(self):
+        v = self.report
+        v["guest"]["mode"] = v["lifecycle"]["mode"] = "native"
+        v["screenshots"] = list(UI_SCREENS)
+        v["lifecycle"]["steps"] = [{"name": name, "result": "pass"} for name in UI_STEPS]
+        self.assertFalse(validate(v, self.sha, "10", "native"))
+        v["lifecycle"]["uiCases"] = [{"id": key, "result": "pass"} for key in UI_CASES]
+        self.assertTrue(validate(v, self.sha, "10", "native"))
+        self.assertFalse(validate(v, self.sha, "10", "upgrade"))
+        v["lifecycle"]["uiCases"][0]["result"] = "blocked"
+        self.assertFalse(validate(v, self.sha, "10", "native"))
 
     def test_no_external_or_forged_artifacts(self):
         with tempfile.TemporaryDirectory() as tmp:
