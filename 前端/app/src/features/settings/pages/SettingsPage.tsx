@@ -1484,8 +1484,23 @@ function SettingsFormStatusBar({ form, onReset }: { form: SettingsFormController
   )
 }
 
-function SettingsReadUnavailableNotice({ features }: { features: string }) {
-  return <p role="status" data-settings-features={features} tabIndex={-1} className="mx-6 rounded-xl bg-[var(--haven-settings-control)] px-4 py-3 text-[13px] text-[var(--haven-settings-muted-strong)]">无法确认已保存的设置值；重新读取成功后才能查看或修改。</p>
+function UnavailableSettingsForm({ form, section, title, features }: {
+  form: SettingsFormController
+  section: string
+  title: string
+  features: string
+}) {
+  return <>
+    <SettingsIntro
+      section={section}
+      title={title}
+      description={form.state.status === "loading" ? "正在读取已保存的设置。" : "无法确认已保存的设置值。重新读取成功后才能查看或修改。"}
+    />
+    <div data-settings-features={features} tabIndex={-1}>
+      <SettingsFormStatusBar form={form} onReset={() => form.resetToDefaults()} />
+      <SettingsFormError form={form} />
+    </div>
+  </>
 }
 
 function settingsFormUnavailable(form: SettingsFormController): boolean {
@@ -1575,8 +1590,21 @@ function ThemePalettePreview({
   )
 }
 
-function AppearanceSettings({ form, showNotice, overviewLayout, assets }: { form: SettingsFormController; showNotice: (message: string) => void; overviewLayout: OverviewLayoutController; assets: AppearanceAssetsController }) {
-  if (settingsFormUnavailable(form)) return <><SettingsFormStatusBar form={form} onReset={() => form.resetToDefaults()} /><SettingsFormError form={form} /><SettingsReadUnavailableNotice features="appearance.theme appearance.density appearance.sidebar appearance.reduceMotion" /></>
+type AppearanceSettingsProps = { form: SettingsFormController; showNotice: (message: string) => void; overviewLayout: OverviewLayoutController; assets: AppearanceAssetsController }
+
+function AppearanceSettings({ overviewLayout, ...props }: AppearanceSettingsProps) {
+  const { form } = props
+  return <>
+    {settingsFormUnavailable(form)
+      ? <UnavailableSettingsForm form={form} section="Appearance" title="外观" features="appearance.theme appearance.density appearance.sidebar appearance.reduceMotion" />
+      : <LoadedAppearanceSettings {...props} />}
+    {/* Layout has its own gateway, revision and error state. A failed theme
+        read must not discard a usable layout or prevent saving its draft. */}
+    <OverviewLayoutEditor controller={overviewLayout} />
+  </>
+}
+
+function LoadedAppearanceSettings({ form, showNotice, assets }: Omit<AppearanceSettingsProps, "overviewLayout">) {
   const value = appearanceDisplayValue(form)
   const selection = appearanceAssetSelection(form)
   // 预览的减少动效结论与 AppShell 的壁纸投影同源：设置项（appearance.reduceMotion）与
@@ -1783,8 +1811,6 @@ function AppearanceSettings({ form, showNotice, overviewLayout, assets }: { form
         reducedMotion={previewReducedMotion}
         action={assets.action}
       />
-
-      <OverviewLayoutEditor controller={overviewLayout} />
     </>
   )
 }
@@ -3356,11 +3382,13 @@ export function OverviewLayoutEditor({ controller }: { controller: OverviewLayou
  * 导出以便组件测试直接挂载它并验证控件真的写进表单草稿。
  */
 export function PlaybackSettings({ form }: { form: SettingsFormController }) {
-  if (settingsFormUnavailable(form)) return <><SettingsFormStatusBar form={form} onReset={() => form.resetToDefaults()} /><SettingsFormError form={form} /><SettingsReadUnavailableNotice features="playback.defaultPlaybackRate" /></>
+  if (settingsFormUnavailable(form)) {
+    return <UnavailableSettingsForm form={form} section="Playback" title="播放" features="playback.defaultPlaybackRate" />
+  }
   const value = playbackDisplayValue(form)
   return (
     <>
-      <SettingsIntro section="Playback" title="播放" description="让播放行为稳定、可恢复。字幕与音轨选择不属于当前产品范围；截图使用播放器固定快捷键。" />
+      <SettingsIntro section="Playback" title="播放" description="设置默认倍速、自动继续和自动下一集。视频有可用字幕时，可在播放器中选择。" />
       <SettingsFormStatusBar form={form} onReset={() => form.resetToDefaults()} />
       <SettingsFormError form={form} />
       <SettingsGroup title="默认播放偏好" features={["playback.defaultPlaybackRate"]}>
@@ -3649,7 +3677,9 @@ export function ReadingSettings({
   resourceContext: ResourcePreferenceContext | null
   showNotice: (message: string) => void
 }) {
-  if (settingsFormUnavailable(form)) return <><SettingsFormStatusBar form={form} onReset={() => form.resetToDefaults()} /><SettingsFormError form={form} /><SettingsReadUnavailableNotice features="reading.typography" /></>
+  if (settingsFormUnavailable(form)) {
+    return <UnavailableSettingsForm form={form} section="Reading" title="阅读" features="reading.typography" />
+  }
   const value = readingDisplayValue(form)
   const pagination = value.pagination ?? "scroll"
   const paginationMode = readingPaginationMode(pagination)
@@ -3781,7 +3811,9 @@ export function ComicSettings({
   resourceContext: ResourcePreferenceContext | null
   showNotice: (message: string) => void
 }) {
-  if (settingsFormUnavailable(form)) return <><SettingsFormStatusBar form={form} onReset={() => form.resetToDefaults()} /><SettingsFormError form={form} /><SettingsReadUnavailableNotice features="comic.reading comic.display comic.preload" /></>
+  if (settingsFormUnavailable(form)) {
+    return <UnavailableSettingsForm form={form} section="Comic" title="漫画" features="comic.reading comic.display comic.preload" />
+  }
   const value = comicDisplayValue(form)
   const loading = form.isLoading
   const saving = form.isSaving

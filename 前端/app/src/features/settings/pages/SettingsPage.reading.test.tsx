@@ -445,7 +445,7 @@ describe("reading two-card composition", () => {
     renderReading(readingValue())
     const typography = cardOf("排版与预览")
     expect(within(typography).getByTestId("reading-typography-preview-measure")).toBeTruthy()
-    expect(within(typography).getByRole("button", { name: "默认字体" })).toBeTruthy()
+    expect(within(typography).getByRole("combobox", { name: "默认字体" })).toBeTruthy()
     expect(within(typography).getByRole("group", { name: "正文宽度" })).toBeTruthy()
     expect(within(typography).getByRole("group", { name: "字号" })).toBeTruthy()
     expect(within(typography).getByRole("group", { name: "行高" })).toBeTruthy()
@@ -512,7 +512,7 @@ describe("reading controls round-trip through the draft", () => {
   it("re-renders the preview from the draft after font, size, line height and width change", () => {
     const harness = renderStatefulReading(readingValue())
 
-    fireEvent.click(screen.getByRole("button", { name: "默认字体" }))
+    fireEvent.click(screen.getByRole("combobox", { name: "默认字体" }))
     fireEvent.click(screen.getByRole("option", { name: "楷体" }))
     expect(harness.draft().fontFamily).toBe("kai")
     expect(sampleElement().className).toContain("font-serif")
@@ -593,7 +593,7 @@ describe("reading controls round-trip through the draft", () => {
     // 旧快照里的 fangsong 在阅读器里就是「系统衬线」：选项里不再提供它，但必须仍然
     // 回选当前值，否则用户一进设置就看到空选择、一保存就静默改掉旧设置。
     const harness = renderStatefulReading(readingValue({ fontFamily: "fangsong" }))
-    const trigger = screen.getByRole("button", { name: "默认字体" })
+    const trigger = screen.getByRole("combobox", { name: "默认字体" })
     expect(trigger.textContent).toContain(readingFontLabel("fangsong"))
 
     fireEvent.click(trigger)
@@ -614,7 +614,7 @@ describe("reading controls round-trip through the draft", () => {
   it("offers no duplicate-render font entries for a value that is already pickable", () => {
     renderStatefulReading(readingValue({ fontFamily: "serif" }))
 
-    fireEvent.click(screen.getByRole("button", { name: "默认字体" }))
+    fireEvent.click(screen.getByRole("combobox", { name: "默认字体" }))
     const labels = screen.getAllByRole("option").map((option) => option.textContent)
     expect(labels).toEqual(["系统无衬线", "系统衬线", "楷体", "黑体", "自定义"])
     // 与「系统衬线」渲染完全相同的「仿宋」「免费字体」不再作为新选项出现。
@@ -644,9 +644,12 @@ describe("resource-level reading width", () => {
       />,
     )
 
-    const width = await screen.findByRole("button", { name: "本资源正文宽度" })
+    const width = await screen.findByRole("combobox", { name: "本资源正文宽度" })
+    expect(width).toBeInstanceOf(HTMLButtonElement)
+    expect(width.getAttribute("aria-expanded")).toBe("false")
     expect(width.textContent).toContain("适中")
     fireEvent.click(width)
+    expect(width.getAttribute("aria-expanded")).toBe("true")
     fireEvent.click(screen.getByRole("option", { name: "宽" }))
     fireEvent.click(screen.getByRole("button", { name: "保存本资源设置" }))
 
@@ -677,7 +680,7 @@ describe("resource-level reading width", () => {
       />,
     )
 
-    await screen.findByRole("button", { name: "本资源正文宽度" })
+    await screen.findByRole("combobox", { name: "本资源正文宽度" })
     fireEvent.click(screen.getByRole("button", { name: "保存本资源设置" }))
 
     await waitFor(() => expect(update).toHaveBeenCalledWith(expect.objectContaining({

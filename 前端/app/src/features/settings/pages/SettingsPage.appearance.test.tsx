@@ -38,6 +38,8 @@ const resetCalls = vi.hoisted(() => ({ count: 0 }))
  * 「没设过」时的外观分区就是一个空草稿，而不是另一份看起来合法的外观。
  */
 const formsState = vi.hoisted(() => ({
+  appearanceStatus: "ready" as "ready" | "loading" | "load-error",
+  retry: vi.fn(),
   appearance: { section: "appearance" } as Record<string, unknown>,
 }))
 const appearanceAssetHookState = vi.hoisted(() => ({
@@ -82,7 +84,8 @@ vi.mock("@/features/settings/lib/useSettingsForm", () => ({
   useSettingsForm: (section: string) => ({
     section,
     state: {
-      status: "ready",
+      status: section === "appearance" ? formsState.appearanceStatus : "ready",
+      message: "暂时无法读取外观设置",
       saved: { section: "general", launchPage: "home", restoreSession: false, language: "zh_cn", notifications: true },
       revision: null,
     },
@@ -96,7 +99,7 @@ vi.mock("@/features/settings/lib/useSettingsForm", () => ({
     errorMessage: null,
     change: (patch: unknown) => { draftWrites.push(patch) },
     save: () => undefined,
-    retry: () => undefined,
+    retry: formsState.retry,
     reload: () => undefined,
     resetToDefaults: () => { resetCalls.count += 1 },
   }),
@@ -144,6 +147,8 @@ afterEach(() => {
   notices.length = 0
   resetCalls.count = 0
   draftWrites.length = 0
+  formsState.appearanceStatus = "ready"
+  formsState.retry.mockClear()
   formsState.appearance = { section: "appearance" }
   appearanceAssetHookState.lists = { fonts: [], staticWallpapers: [], dynamicWallpapers: [] }
   Reflect.deleteProperty(window, "matchMedia")
@@ -594,16 +599,41 @@ describe("dynamic wallpaper preview and reduced motion", () => {
 })
 
 describe("appearance section feeds the merged reduced-motion value into the preview", () => {
-  function renderAppearanceSection() {
-    appearanceAssetHookState.lists = LISTS
-    return render(
+  function appearanceSection() {
+    return (
       <MemoryRouter initialEntries={["/settings/appearance"]}>
         <Routes>
           <Route path="/settings/:section" element={<SettingsPage />} />
         </Routes>
-      </MemoryRouter>,
+      </MemoryRouter>
     )
   }
+
+  function renderAppearanceSection() {
+    appearanceAssetHookState.lists = LISTS
+    return render(appearanceSection())
+  }
+
+  it("recovers the same mounted section from a read error without displaying or saving guessed values", () => {
+    formsState.appearance = appearanceDraftValue(false)
+    stubSystemReducedMotion(false)
+    formsState.appearanceStatus = "loading"
+    const view = renderAppearanceSection()
+    expect(view.container.querySelector("video")).toBeNull()
+    formsState.appearanceStatus = "load-error"
+    view.rerender(appearanceSection())
+    expect(screen.getByText("暂时无法读取外观设置")).toBeTruthy()
+    fireEvent.click(screen.getByRole("button", { name: "重试" }))
+    expect(formsState.retry).toHaveBeenCalledTimes(1)
+    formsState.appearanceStatus = "ready"
+    view.rerender(appearanceSection())
+    expect(screen.getByLabelText("当前动态壁纸预览").tagName).toBe("VIDEO")
+    expect(screen.queryByText("暂时无法读取外观设置")).toBeNull()
+    formsState.appearanceStatus = "loading"
+    view.rerender(appearanceSection())
+    expect(view.container.querySelector("video")).toBeNull()
+    expect(draftWrites).toEqual([])
+  })
 
   it("drops the video when the system asks for reduced motion, even with the setting off", () => {
     formsState.appearance = appearanceDraftValue(false)
