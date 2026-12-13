@@ -1294,6 +1294,11 @@ impl SearchEventSink for FeedCaptureSink {
 /// `custom_feed_`），因此断言的是真实的解析/调度语义，而不是参与者自身的搜索。
 #[tokio::test]
 async fn feed_sources_dispatch_to_the_feed_participant_not_the_custom_opds_participant() {
+    assert_feed_dispatch(None).await;
+    assert_feed_dispatch(Some(haven_application::wire::QueryCategory::Periodical)).await;
+}
+
+async fn assert_feed_dispatch(category: Option<haven_application::wire::QueryCategory>) {
     use haven_application::services::search_source::SearchSourceService;
     use haven_application::wire::{SearchSourceEventKind, SearchSourceStartRequest};
     use haven_infrastructure::opds::{CUSTOM_OPDS_ID_PREFIX, OpdsClient, OpdsSearchParticipant};
@@ -1325,7 +1330,7 @@ async fn feed_sources_dispatch_to_the_feed_participant_not_the_custom_opds_parti
     let started = service
         .start(SearchSourceStartRequest {
             query: "订阅".to_owned(),
-            category: None,
+            category,
             limit_per_source: Some(10),
         })
         .await
@@ -1347,6 +1352,41 @@ async fn feed_sources_dispatch_to_the_feed_participant_not_the_custom_opds_parti
     }
 
     let events = sink.snapshot();
+    let (begin, events) = events.split_first().expect("missing operation start");
+    assert_eq!(begin.kind, SearchSourceEventKind::Started);
+    assert_eq!(begin.sequence, 1);
+    assert_eq!(begin.operation_id, started.operation_id);
+    assert!(begin.data.source_id.is_none());
+    for (index, event) in events.iter().enumerate() {
+        assert_eq!(event.operation_id, started.operation_id);
+        assert_eq!(event.sequence as usize, index + 2);
+    }
+    // Unfiltered search advertises the missing video capability once. It
+    // cannot belong to a source, and must not appear in a periodical search.
+    let events = if category.is_none() {
+        let (capability, outcomes) = events.split_first().expect("missing capability notice");
+        assert_eq!(capability.sequence, 2);
+        assert_eq!(capability.kind, SearchSourceEventKind::Warning);
+        assert!(capability.data.source_id.is_none());
+        assert!(capability.data.works.is_empty());
+        assert_eq!(
+            capability.data.code.as_deref(),
+            Some("NO_VIDEO_PLAYBACK_SOURCE")
+        );
+        assert_eq!(
+            capability.data.message.as_deref(),
+            Some("没有已启用且已配置的影视播放来源")
+        );
+        outcomes
+    } else {
+        events
+    };
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].kind, SearchSourceEventKind::SourceResult);
+    assert_eq!(events[1].kind, SearchSourceEventKind::Completed);
+    assert_eq!(events[1].sequence, events[0].sequence + 1);
+    assert!(events[1].data.source_id.is_none());
+    assert!(events[1].data.code.is_none());
     let result = events
         .iter()
         .find(|event| event.kind == SearchSourceEventKind::SourceResult)
