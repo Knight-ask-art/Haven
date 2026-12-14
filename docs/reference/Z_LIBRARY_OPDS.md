@@ -1,3 +1,14 @@
+---
+doc_id: reference.z-library-opds
+type: reference
+status: active
+owner: repository-steward
+visibility: public
+source_of_truth: opds-source-registry-and-acquisition-policy
+last_reviewed: 2026-12-14
+review_after: 2027-03-14
+---
+
 # Z-Library：通过已授权的 OPDS 网关导入图书
 
 Haven 不提供网关，也不直连 Z-Library 的 EAPI。使用前，你需要一个可信、支持 OPDS 搜索的 HTTPS 目录，并有权获取所选图书。没有兼容目录时，不能仅靠平台账号启用此功能。
