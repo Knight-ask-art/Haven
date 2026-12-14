@@ -45,11 +45,12 @@ def run(session):
         return drive_folder(pane.wrapper_object(), session.process.pid, folder)
 
     def menu(name):
-        option = wait(lambda: next((e for e in session.window.descendants()
+        option = wait(lambda: next((e for e in controls("Button")
                                      if name in e.window_text() and e.window_text().endswith("的更多操作")
                                      and e.is_visible()), None), "no storage actions for synthetic binding")
         option.set_focus()
-        option.type_keys("{ENTER}", set_foreground=True)
+        option.invoke()
+        session.control("移除绑定", "Button")
 
     original = bindings()
     require(len(original) == 1 and original[0][2] == "connected", "one online test directory required")

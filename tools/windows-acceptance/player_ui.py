@@ -51,10 +51,18 @@ def run(session):
         primary.invoke()
         pointer()
         session.control("播放进度", "Slider")
+        # Do not toggle playback during the startup transition from metadata
+        # to autoplay. Exercise a trusted keyboard gesture if explicitly paused.
+        wait(lambda: any(e.window_text() == "00:45" for e in session.window.descendants(control_type="Text")),
+             "duration never became available")
+        time.sleep(.5)
+        pointer()
         play_pause = wait(lambda: next((e for e in buttons() if e.window_text() in ("播放", "暂停")), None),
                           "play/pause control absent")
         if play_pause.window_text() == "播放":
-            play_pause.invoke()
+            play_pause.set_focus()
+            wait(play_pause.has_keyboard_focus, "play button never received keyboard focus")
+            send_keys("{SPACE}", pause=.05, vk_packet=False)
         session.control("暂停", "Button")
 
     def markers():

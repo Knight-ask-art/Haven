@@ -45,7 +45,12 @@ def run(session):
         return locator["data"]
 
     def at_zoom():
-        return any(e.window_text() == "250%" for e in session.window.descendants(control_type="Text"))
+        # WebView2 may expose the numeral and percent sign as adjacent UIA
+        # runs. They must be the label between the two zoom controls.
+        names = [e.window_text().strip() for e in session.window.descendants()]
+        if "缩小 PDF" not in names or "放大 PDF" not in names:
+            return False
+        return "".join(names[names.index("缩小 PDF") + 1:names.index("放大 PDF")]) == "250%"
 
     resources = rowset(session.db, "SELECT id FROM resources WHERE mime_type='application/pdf'")
     require(len(resources) == 1, "expected one synthetic PDF")

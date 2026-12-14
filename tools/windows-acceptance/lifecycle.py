@@ -104,10 +104,14 @@ def digest(file):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+# The standard-user runner executes Python with -I. Load this one trusted
+# sibling explicitly without adding any search path to the isolated process.
+poll_ui_condition = runpy.run_path(str(Path(__file__).with_name("native_picker.py")))["poll_ui_condition"]
+
+
 def wait(get, reason, timeout=25):
     limit = time.monotonic() + timeout
     while time.monotonic() < limit:
-        from native_picker import poll_ui_condition
         result = poll_ui_condition(get)
         if result:
             return result
@@ -539,7 +543,12 @@ class Lifecycle:
                 require(len(rows) == 1, "progress vanished while turning a PDF page")
                 return json.loads(rows[0][0]) == active_pdf_locator(page, self.expected_pdf_version)
 
-            wait(matching_database_page, "SQLite progress did not converge to the rendered page", 20)
+            try:
+                wait(matching_database_page, "SQLite progress did not converge to the rendered page", 20)
+            except TimeoutError as exc:
+                actual = rowset(self.db, "SELECT locator_json FROM progress")
+                expected = active_pdf_locator(page, self.expected_pdf_version)
+                raise AssertionError(f"Unexpected progress after page {page}: {actual}, expected {expected}") from exc
             database = self.active_soak_database(stable_hashes, baseline_progress, page)
 
             processes = [root, *root.children(recursive=True)]

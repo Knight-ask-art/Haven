@@ -48,8 +48,18 @@ def _seed(db_path, amount, expected_ids):
 
 
 def _page_visible(session, page):
-    return next((e for e in session.window.descendants()
-                 if e.window_text() == f"第 {page} 页" and e.is_visible()), None)
+    items = session.window.descendants()
+    expected = f"第{page}页"
+    for i, item in enumerate(items):
+        if not item.is_visible() or not item.window_text().strip().startswith("第"):
+            continue
+        # React inserts the page number between two static text nodes.
+        for count in (1, 2, 3):
+            parts = items[i:i+count]
+            if all(p.is_visible() for p in parts) and "".join(p.window_text().strip() for p in parts) \
+                    .replace(" ", "") == expected:
+                return item
+    return None
 
 
 def _buttons(session, prefix):
@@ -76,7 +86,9 @@ def run(session):
 
     def go_to_second(amount):
         cards(200)
-        require(_page_visible(session, 1), "no page 1 navigation")
+        next_page = session.control("下一页", "Button")
+        next_page.set_focus()
+        wait(lambda: _page_visible(session, 1), "no page 1 navigation")
         session.activate("下一页")
         buttons = cards(amount)
         require(_page_visible(session, 2), "page 2 did not open")
@@ -117,7 +129,8 @@ def run(session):
     session.screenshot("history-restart-second-page")
     session.activate("上一页")
     cards(200)
-    require(_page_visible(session, 1), "failed to return to the first page")
+    session.control("下一页", "Button").set_focus()
+    wait(lambda: _page_visible(session, 1), "failed to return to the first page")
     checks["restart"] = {"rows": 204, "pageSizes": [200, 4],
                          "orderedIdsSha256": hashlib.sha256("".join(after).encode()).hexdigest()}
     return checks

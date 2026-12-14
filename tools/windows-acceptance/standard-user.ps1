@@ -63,7 +63,7 @@ if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows'
 $name = '栖阅 测试' + [Guid]::NewGuid().ToString('N').Substring(0, 7)
 $root = Join-Path $env:PUBLIC ('Haven-QA-' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $root, "$root/out", "$root/app/tools", "$root/app/后端/crates/haven-infrastructure/src/db" | Out-Null
-Copy-Item -LiteralPath "$PSScriptRoot/lifecycle.py", $PSCommandPath -Destination $root
+Copy-Item -LiteralPath "$PSScriptRoot/lifecycle.py", "$PSScriptRoot/native_picker.py", $PSCommandPath -Destination $root
 Copy-Item -LiteralPath "$env:RUNNER_TEMP/haven-packages" -Destination "$root/packages" -Recurse
 Copy-Item -LiteralPath 'app/tools/haven.py' -Destination "$root/app/tools"
 Copy-Item -LiteralPath 'app/后端/migrations' -Destination "$root/app/后端" -Recurse
