@@ -79,3 +79,22 @@ def drive_folder(native, owner_pid, folder, cancel=False):
             return method
         time.sleep(.25)
     raise TimeoutError(f"folder picker stayed open ({method})")
+
+
+def poll_ui_condition(condition):
+    """Retry only a detached UIA node observed while WebView2 replaces a page."""
+    try:
+        return condition()
+    except KeyError as exc:
+        # pywinauto 0.6.9 reads control_type twice in find_wrapper(). A
+        # detached provider can turn the second read into a lookup of None.
+        if exc.args != (None,):
+            raise
+        tb = exc.__traceback__
+        while tb:
+            frame = tb.tb_frame
+            if (frame.f_globals.get("__name__") == "pywinauto.controls.uiawrapper"
+                    and frame.f_code.co_name == "find_wrapper"):
+                return None
+            tb = tb.tb_next
+        raise

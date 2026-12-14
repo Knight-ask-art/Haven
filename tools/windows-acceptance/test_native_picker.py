@@ -1,6 +1,6 @@
 import unittest
 from types import SimpleNamespace
-from native_picker import _field, drive_folder
+from native_picker import _field, drive_folder, poll_ui_condition
 
 
 def field(accessible_id, enabled=True, visible=True):
@@ -28,3 +28,17 @@ class PickerSelectionTests(unittest.TestCase):
         other = SimpleNamespace(element_info=SimpleNamespace(process_id=12, class_name="#32770"))
         with self.assertRaisesRegex(AssertionError, "outside"):
             drive_folder(other, 13, None)
+
+    def test_detached_uia_node_retried_only_for_known_wrapper(self):
+        def find_wrapper():
+            raise KeyError(None)
+        def normal():
+            raise KeyError(None)
+        with self.assertRaises(KeyError):
+            poll_ui_condition(find_wrapper)
+        import types
+        fields = {"__name__": "pywinauto.controls.uiawrapper"}
+        self.assertIsNone(poll_ui_condition(types.FunctionType(find_wrapper.__code__, fields)))
+        with self.assertRaises(KeyError):
+            poll_ui_condition(types.FunctionType(normal.__code__, fields))
+        self.assertEqual(poll_ui_condition(lambda: 42), 42)

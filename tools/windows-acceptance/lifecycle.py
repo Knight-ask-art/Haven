@@ -107,7 +107,8 @@ def digest(file):
 def wait(get, reason, timeout=25):
     limit = time.monotonic() + timeout
     while time.monotonic() < limit:
-        result = get()
+        from native_picker import poll_ui_condition
+        result = poll_ui_condition(get)
         if result:
             return result
         time.sleep(0.25)

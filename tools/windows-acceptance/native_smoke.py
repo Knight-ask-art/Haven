@@ -162,7 +162,8 @@ def main():
             return WebDriverWait(driver, timeout).until(lambda _: condition())
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            result = condition()
+            from native_picker import poll_ui_condition
+            result = poll_ui_condition(condition)
             if result:
                 return result
             time.sleep(0.25)
