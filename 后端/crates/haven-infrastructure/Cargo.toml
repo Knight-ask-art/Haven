@@ -23,7 +23,7 @@ haven-domain = { path = "../haven-domain" }
 # 方 header。解码在 reqwest 的正文流内部完成，`chunk()` 已经给出解码后的字节，所以
 # 正文大小上限天然落在**解码后**的字节上。
 reqwest = { workspace = true, features = ["gzip", "brotli"] }
-rusqlite = { version = "0.43.0", features = ["bundled"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 serde = "1.0.229"
 serde_json = "1.0.151"
 sha2 = "0.11.0"
@@ -35,13 +35,13 @@ sha2 = "0.11.0"
 toml_edit = "0.25.21"
 tokio = { version = "1.53.1", features = ["rt", "fs", "io-util", "sync", "net", "time", "macros"] }
 uuid = { version = "1.24.0", features = ["v4"] }
-walkdir = "2.5.0"
+walkdir = "3.0.0"
 axum = { version = "0.8", features = ["json"] }
 mdns-sd = "0.22"
 quick-xml = { version = "0.42", features = ["serialize"] }
-scraper = "0.24"
+scraper = "0.29"
 rfd = "0.18"
-if-addrs = "0.15"
+if-addrs = "0.16"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
 rust_cast = "0.21.0"
 unicode-normalization = "0.1.24"
@@ -49,7 +49,7 @@ zeroize = "1.9.0"
 zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [target."cfg(windows)".dependencies]
-windows-sys = { version = "=0.59.0", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+windows-sys = { version = "=0.101.0", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 keyring-core = "1.0.0"
 # `Win32_Security` / `Win32_Security_Authorization` 是**纯模块开关**（`windows` crate 里
 # 每个 feature 只是 `["Win32"]` 的一层，不牵扯任何可选依赖），因此这两条不会给
