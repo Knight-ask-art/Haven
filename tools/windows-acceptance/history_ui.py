@@ -29,9 +29,9 @@ def _seed(db_path, amount, expected_ids):
             raise AssertionError("refusing a history profile not seeded by this run")
         refs = db.execute("""SELECT m.id,e.work_id,m.edition_id FROM media_items m
                      JOIN editions e ON e.id=m.edition_id JOIN resources r ON r.media_item_id=m.id
-                     WHERE r.mime_type='application/pdf'""").fetchall()
-        if len(refs) != 1:
-            raise AssertionError("expected one synthetic imported PDF")
+                     WHERE r.mime_type='application/pdf' ORDER BY m.id""").fetchall()
+        if len(refs) != 205 or len({ref[0] for ref in refs}) != 205:
+            raise AssertionError("expected 205 distinct imported PDF media items")
         db.executemany("DELETE FROM history_entries WHERE id=?", [(i,) for i in expected_ids])
         now = int(time.time() * 1000)
         # Deliberately tie timestamps at the page boundary (indices 199, 200).
@@ -41,7 +41,7 @@ def _seed(db_path, amount, expected_ids):
             stamp = now - ((i + 1) // 2) * 1000
             db.execute("""INSERT INTO history_entries(id,media_item_id,work_id,edition_id,
                      locator_json,started_at,last_active_at) VALUES(?,?,?,?,?,?,?)""",
-                       (str(uuid.uuid4()), *refs[0], locator, stamp, stamp))
+                       (str(uuid.uuid4()), *refs[i], locator, stamp, stamp))
         if db.execute("PRAGMA foreign_key_check").fetchall():
             raise AssertionError("synthetic history has a broken relationship")
     return _rows(db_path)

@@ -21,15 +21,17 @@ class HistoryUiTests(unittest.TestCase):
             db = Path(td) / "测试 #2.db"
             with closing(sqlite3.connect(db)) as con:
                 con.executescript("""
-                CREATE TABLE history_entries(id TEXT PRIMARY KEY,media_item_id TEXT,work_id TEXT,edition_id TEXT,
+                CREATE TABLE history_entries(id TEXT PRIMARY KEY,media_item_id TEXT UNIQUE,work_id TEXT,edition_id TEXT,
                     locator_json TEXT,started_at INTEGER,last_active_at INTEGER);
                 CREATE TABLE media_items(id TEXT,edition_id TEXT);
                 CREATE TABLE editions(id TEXT,work_id TEXT);
                 CREATE TABLE resources(media_item_id TEXT,mime_type TEXT);
-                INSERT INTO media_items VALUES ('m','e');
-                INSERT INTO editions VALUES ('e','w');
-                INSERT INTO resources VALUES ('m','application/pdf');
                 """)
+                for i in range(205):
+                    con.execute("INSERT INTO media_items VALUES (?,?)", (f"m{i}", f"e{i}"))
+                    con.execute("INSERT INTO editions VALUES (?,?)", (f"e{i}", f"w{i}"))
+                    con.execute("INSERT INTO resources VALUES (?,'application/pdf')", (f"m{i}",))
+                con.commit()
             ids = history_ui._seed(db, 200, [])
             with self.assertRaises(AssertionError):
                 history_ui._seed(db, 205, [])

@@ -322,6 +322,18 @@ class Lifecycle:
                     pdf.line(40, 390 - row * 21, 300 - row * 3, 390 - row * 21)
             pdf.showPage()
         pdf.save()
+        expected_count = 1
+        if self.args.mode == "history-ui":
+            # 003_fingerprint_and_history_unique requires a separate real
+            # media item per history row. Exercise the actual scanner for all.
+            expected_count = 205
+            for index in range(1, expected_count):
+                path = self.fixture.with_name(f"Haven Upgrade Item {index:03}.pdf")
+                page = canvas.Canvas(str(path), pagesize=(360, 520), invariant=True)
+                for number in range(1, 4):
+                    page.drawString(40, 420, f"Haven Upgrade Item {index} Page {number}")
+                    page.showPage()
+                page.save()
         self.activate("媒体库", "Hyperlink")
         self.activate("更多")
         self.activate("设置", "Hyperlink")
@@ -334,7 +346,8 @@ class Lifecycle:
         wait(lambda: count(self.db, "storage_locations") == 1, f"{label} did not record the location")
         if not count(self.db, "resources"):
             self.activate("扫描")
-        wait(lambda: count(self.db, "resources") == 1, f"{label} scan did not import the PDF", 45)
+        wait(lambda: count(self.db, "resources") == expected_count,
+             f"{label} scan did not import all {expected_count} files", 120 if expected_count > 1 else 45)
         self.screenshot(label + "-scan")
         self.activate("媒体库", "Hyperlink")
         wait(lambda: any("Haven Upgrade" in e.window_text() for e in self.window.descendants()),
