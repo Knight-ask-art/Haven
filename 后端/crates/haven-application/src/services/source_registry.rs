@@ -88,6 +88,7 @@ const PAYLOAD_SCHEMA_VERSION: u32 = 4;
 
 /// 自定义源 sourceId 前缀。
 pub const CUSTOM_SOURCE_PREFIX: &str = "custom_";
+const ZLIBRARY_PREFIX: &str = "custom_zlibrary_";
 /// 用户登记的 RSS/Atom 订阅源 sourceId 前缀（`custom_` 家族的子前缀）。
 ///
 /// 订阅源与自定义 OPDS 书源共用同一份持久化与启用语义，但身份前缀更长，
@@ -1112,16 +1113,27 @@ impl SourceRegistryService {
             .await
     }
 
+    /// User-authorized OPDS gateway, not a direct EAPI or account connection.
+    pub async fn add_zlibrary_gateway(
+        &self,
+        display_name: &str,
+        endpoint: &str,
+    ) -> Result<crate::wire::SourceAddResult, AppError> {
+        self.register_custom_source(
+            display_name,
+            validate_zlibrary_gateway(endpoint)?,
+            CustomSourceKind::Opds,
+            ZLIBRARY_PREFIX,
+        )
+        .await
+    }
+
     async fn add_custom_source_with_kind(
         &self,
         display_name: &str,
         endpoint: &str,
         kind: CustomSourceKind,
     ) -> Result<crate::wire::SourceAddResult, AppError> {
-        let name = display_name.trim();
-        if name.is_empty() || name.chars().count() > 100 {
-            return Err(invalid_argument("显示名不能为空且不超过 100 字符"));
-        }
         let normalized = match kind {
             CustomSourceKind::RuleBook | CustomSourceKind::RuleComic => {
                 return Err(invalid_argument("规则来源请通过规则文件导入"));
@@ -1148,6 +1160,21 @@ impl SourceRegistryService {
             CustomSourceKind::Kavita => CUSTOM_KAVITA_SOURCE_PREFIX,
             CustomSourceKind::Tvbox => CUSTOM_TVBOX_SOURCE_PREFIX,
         };
+        self.register_custom_source(display_name, normalized, kind, prefix)
+            .await
+    }
+
+    async fn register_custom_source(
+        &self,
+        display_name: &str,
+        normalized: String,
+        kind: CustomSourceKind,
+        prefix: &'static str,
+    ) -> Result<crate::wire::SourceAddResult, AppError> {
+        let name = display_name.trim();
+        if name.is_empty() || name.chars().count() > 100 {
+            return Err(invalid_argument("显示名不能为空且不超过 100 字符"));
+        }
         // 数量上限、端点去重与 sourceId 唯一性都必须在事务内相对**当前**负载判定：
         // 事务外的读会把两个并发新增都放进来，或让两个新增撞上同一个 id。
         self.mutate_sources(move |payload, _persisted| {
@@ -1252,6 +1279,9 @@ impl SourceRegistryService {
                                 return Err(invalid_argument("本地播放列表请通过重新导入文件替换"));
                             }
                             video::validate_video_endpoint(endpoint, record.kind)?
+                        }
+                        CustomSourceKind::Opds if source_id.starts_with(ZLIBRARY_PREFIX) => {
+                            validate_zlibrary_gateway(endpoint)?
                         }
                         CustomSourceKind::Opds => validate_opds_endpoint(endpoint)?,
                         CustomSourceKind::Feed => validate_feed_endpoint(endpoint)?,
@@ -1447,6 +1477,14 @@ fn validate_endpoint(raw: &str) -> Result<Option<String>, AppError> {
 /// 未指定、组播、云元数据与其它保留地址；固定来源和媒体资源仍使用更严格策略。
 fn validate_user_provided_endpoint(raw: &str) -> Result<Option<String>, AppError> {
     validate_source_endpoint_with(raw, HttpUrlPolicy::UserProvidedSource)
+}
+
+fn validate_zlibrary_gateway(raw: &str) -> Result<String, AppError> {
+    validate_scoped_user_endpoint(
+        raw,
+        "Z-Library 授权 OPDS 网关必须使用 HTTPS",
+        "网关地址不能包含查询串，请在登记后单独配置网关凭据",
+    )
 }
 
 /// OPDS 目录路径必须原样保留：尾斜杠既决定服务端路由，也决定相对链接的基址。
@@ -1774,7 +1812,11 @@ fn custom_descriptor(custom: &CustomSourceRecord) -> SourceDescriptorDto {
         kinds: custom_kind_kinds(custom.kind).to_vec(),
         categories: custom_kind_categories(custom.kind).to_vec(),
         mode: SourceModeDto::Single,
-        notes: custom_kind_notes(custom.kind).to_owned(),
+        notes: if custom.source_id.starts_with(ZLIBRARY_PREFIX) {
+            "Z-Library 授权 OPDS 网关；仅支持获授权的 EPUB，不直连账号或同步历史。".into()
+        } else {
+            custom_kind_notes(custom.kind).to_owned()
+        },
         enabled: custom.enabled,
         health: SourceHealthDto::Unknown,
         endpoint_configured: !custom.endpoint.is_empty(),
@@ -1841,6 +1883,60 @@ mod tests {
         let repos = Arc::new(SqliteRepositories::new(db));
         SourceRegistryService::new(repos)
             .with_credential_lease(Arc::new(InMemorySourceCredentialLease::new()))
+    }
+
+    #[tokio::test]
+    async fn zlibrary_gateway_is_opt_in_and_keeps_its_policy_after_rename() {
+        let service = service_from_memory();
+        let url = "https://library.example.invalid/opds/";
+        let id = service
+            .add_zlibrary_gateway("Z-Library", url)
+            .await
+            .unwrap()
+            .source_id;
+        assert!(id.starts_with(ZLIBRARY_PREFIX));
+        assert_eq!(
+            SourceRegistryService::custom_kind_from_source_id(&id),
+            Some(CustomSourceKind::Opds)
+        );
+        let registry = service.list().await.unwrap();
+        let source = registry.sources.iter().find(|s| s.source_id == id).unwrap();
+        assert!(!source.enabled && source.endpoint_configured);
+        assert!(source.kinds.contains(&SourceKindDto::OfflineDownload));
+        assert!(service.enabled_endpoint(&id).await.unwrap().is_none());
+        assert!(service.add_custom_source("重复", url).await.is_err());
+        service
+            .update_custom_source(crate::wire::SourceUpdateRequest {
+                source_id: id.clone(),
+                display_name: Some("我的书库".into()),
+                endpoint: None,
+            })
+            .await
+            .unwrap();
+        for invalid in [
+            "http://library.example.invalid/opds",
+            "https://library.example.invalid/opds?key=test",
+            "https://reader:example@library.example.invalid/opds",
+            "https://library.example.invalid/opds#test",
+        ] {
+            assert!(service.add_zlibrary_gateway("拒绝", invalid).await.is_err());
+            let update = crate::wire::SourceUpdateRequest {
+                source_id: id.clone(),
+                display_name: None,
+                endpoint: Some(invalid.into()),
+            };
+            assert!(service.update_custom_source(update).await.is_err());
+        }
+        service.set_custom_source_enabled(&id, true).await.unwrap();
+        assert_eq!(
+            service.enabled_endpoint(&id).await.unwrap().as_deref(),
+            Some(url)
+        );
+        let remote = crate::services::source_import::opds_remote_id(&id, url).unwrap();
+        assert_eq!(
+            crate::services::source_import::split_opds_remote_id(&remote).unwrap(),
+            (id, url.to_owned())
+        );
     }
 
     #[tokio::test]

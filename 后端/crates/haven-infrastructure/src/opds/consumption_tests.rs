@@ -420,3 +420,71 @@ async fn custom_epub_rejects_foreign_acquisition_and_invalid_payload_without_fil
     }
     assert!(server.paths().iter().all(|path| path != "/foreign.epub"));
 }
+
+/// No external TLS service: seed a synthetic authorized response at the cache
+/// boundary. Import must persist a remote identity, never invent a local file.
+#[tokio::test]
+async fn zlibrary_gateway_cached_selection_imports_once_and_is_revision_bound() {
+    let db = Arc::new(Db::open_in_memory().unwrap());
+    let repos = Arc::new(SqliteRepositories::new(db.clone()));
+    let registry = SourceRegistryService::new(repos.clone())
+        .with_settings_uow(Arc::new(SqliteSettingsUoW::new(db.clone())));
+    let base = "https://library.example.invalid/catalog";
+    let source = registry
+        .add_zlibrary_gateway("Gateway", base)
+        .await
+        .unwrap()
+        .source_id;
+    registry
+        .set_custom_source_enabled(&source, true)
+        .await
+        .unwrap();
+    let client = Arc::new(
+        OpdsClient::new()
+            .unwrap()
+            .with_source_registry(registry.clone()),
+    );
+    let context = client.request_context(Some(&source)).await.unwrap();
+    let xml = r#"<feed><entry><id>urn:book:1</id><title>Book</title>
+        <link rel="http://opds-spec.org/acquisition/open-access" type="application/epub+zip" href="/book.epub"/>
+    </entry></feed>"#;
+    let mut entry = parse_atom_with_policy(xml, base, is_zlibrary_gateway(&context))
+        .0
+        .remove(0);
+    assert!(client.candidate_stays_on_source(&context, base, &entry));
+    let key = format!("{OPDS_CACHED_ENTRY_PREFIX}{}", uuid::Uuid::new_v4());
+    client.cached_entries.lock().unwrap().insert(
+        key.clone(),
+        CachedOpdsEntry {
+            context,
+            feed: base.into(),
+            entry: entry.clone(),
+            created: client.candidate_cache_now(),
+        },
+    );
+    entry.entry_id = key;
+    let card = opds_card(&source, entry, None);
+    assert_eq!(card.source_importable, Some(true));
+    let provider = Arc::new(OpdsCatalogProvider::new(client));
+    let importer = SourceImportService::new(
+        repos,
+        Arc::new(SqliteUnitOfWork::new(db)),
+        registry.clone(),
+        provider,
+    );
+    importer.assess_candidate(&card.work_id).await.unwrap();
+    let first = importer.import_candidate(&card.work_id).await.unwrap();
+    assert_eq!(
+        first,
+        importer.import_candidate(&card.work_id).await.unwrap()
+    );
+    registry
+        .update_custom_source(SourceUpdateRequest {
+            source_id: source,
+            display_name: None,
+            endpoint: Some("https://library.example.invalid/other".into()),
+        })
+        .await
+        .unwrap();
+    assert!(importer.assess_candidate(&card.work_id).await.is_err());
+}

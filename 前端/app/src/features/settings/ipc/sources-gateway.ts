@@ -186,7 +186,7 @@ export function isTvboxSourceId(sourceId: string): boolean {
 }
 
 /** `source_add` 的来源种类；与后端 `SourceAddKind` 一致，缺省为 `opds`。 */
-export type SourceAddKind = "opds" | "feed" | "komga" | "kavita" | "cms10" | "m3u";
+export type SourceAddKind = "opds" | "feed" | "komga" | "kavita" | "cms10" | "m3u" | "zlibrary";
 export async function importM3uFile(request: import("@/lib/ipc/generated/wire").SourceM3uImportRequest): Promise<import("@/lib/ipc/generated/wire").SourceM3uImportResult> {
   const result = await getHavenClient().sourceM3uImport(request);
   if (result.schemaVersion !== 1 || typeof result.sourceId !== "string" || !Number.isInteger(result.channelCount) || result.channelCount < 1 || result.channelCount > 5000) throw new Error("播放列表导入响应无效");

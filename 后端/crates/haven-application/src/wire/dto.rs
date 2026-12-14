@@ -2986,6 +2986,8 @@ pub struct SourceEndpointSetResult {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub enum SourceAddKindDto {
+    /// Authorized OPDS gateway; no direct account or EAPI connection.
+    Zlibrary,
     Cms10,
     M3u,
     /// 自定义 OPDS 书库（图书；搜索 + 受控 EPUB 正文）。
@@ -3016,7 +3018,7 @@ pub struct SourceAddRequest {
     #[serde(default)]
     #[ts(
         optional,
-        type = "\"opds\" | \"feed\" | \"komga\" | \"kavita\" | \"cms10\" | \"m3u\""
+        type = "\"opds\" | \"feed\" | \"komga\" | \"kavita\" | \"cms10\" | \"m3u\" | \"zlibrary\""
     )]
     pub kind: SourceAddKindDto,
 }

@@ -43,6 +43,7 @@ const SOURCE_DISPLAY_NAMES: Record<string, string> = {
 }
 
 export function sourceDisplayName(sourceId: string): string {
+  if (sourceId.startsWith("custom_zlibrary_") || sourceId.startsWith("custom-zlibrary-")) return "Z-Library（授权 OPDS 网关）"
   return SOURCE_DISPLAY_NAMES[sourceId] ?? sourceId
 }
 

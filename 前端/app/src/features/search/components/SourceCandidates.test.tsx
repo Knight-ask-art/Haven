@@ -51,6 +51,7 @@ describe("SourceCandidates 源健康度明细", () => {
 
   it("内置源显示中文名映射，自定义源保留原样", () => {
     expect(sourceDisplayName("tvmaze")).toBe("TVMaze")
+    expect(sourceDisplayName("custom_zlibrary_0123456789ab")).toBe("Z-Library（授权 OPDS 网关）")
     expect(sourceDisplayName("opds_gutenberg")).toBe("古腾堡计划（OPDS）")
     expect(sourceDisplayName("custom_xyz")).toBe("custom_xyz")
   })

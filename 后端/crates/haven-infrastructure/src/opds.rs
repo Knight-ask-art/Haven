@@ -187,6 +187,21 @@ struct TextCapture {
 /// XML Base 绝对化——`xml:base` 从 feed/entry/link 逐层继承，相对值按父作用域解析。
 /// feed 级链接也已是绝对地址；调用方仍会逐条做来源授权校验。
 fn parse_atom(xml: &str, base: &str) -> (Vec<OpdsEntry>, Vec<(String, String)>) {
+    parse_atom_with_policy(xml, base, false)
+}
+
+fn is_zlibrary_gateway(context: &OpdsRequestContext) -> bool {
+    context.is_registered_custom_opds()
+        && context
+            .source_id()
+            .is_some_and(|id| id.starts_with("custom_zlibrary_"))
+}
+
+fn parse_atom_with_policy(
+    xml: &str,
+    base: &str,
+    strict_acquisition: bool,
+) -> (Vec<OpdsEntry>, Vec<(String, String)>) {
     use quick_xml::events::Event;
 
     let mut reader = quick_xml::Reader::from_str(xml);
@@ -263,6 +278,7 @@ fn parse_atom(xml: &str, base: &str) -> (Vec<OpdsEntry>, Vec<(String, String)>) 
                         &element_base,
                         &mut builder,
                         &mut feed_links,
+                        strict_acquisition,
                     );
                 }
             }
@@ -276,6 +292,7 @@ fn parse_atom(xml: &str, base: &str) -> (Vec<OpdsEntry>, Vec<(String, String)>) 
                         &element_base,
                         &mut builder,
                         &mut feed_links,
+                        strict_acquisition,
                     );
                 }
             }
@@ -525,6 +542,7 @@ fn collect_link(
     base: &str,
     builder: &mut EntryBuilder,
     feed_links: &mut Vec<(String, String)>,
+    strict_acquisition: bool,
 ) {
     let Some(href) = attr(e, "href") else { return };
     let rel = attr(e, "rel").unwrap_or_default();
@@ -536,7 +554,17 @@ fn collect_link(
         return;
     }
     let absolute = absolutize(base, &href);
-    if typ.contains("epub") || (rel.contains("acquisition") && href.ends_with(".epub")) {
+    // Gateway entitlement is asserted by its explicit acquisition link, never
+    // inferred from an EPUB-looking buy/borrow/sample URL or an Atom id.
+    let acquisition = if strict_acquisition {
+        matches!(
+            rel.as_str(),
+            "http://opds-spec.org/acquisition" | "http://opds-spec.org/acquisition/open-access"
+        ) && typ.eq_ignore_ascii_case(EPUB_MIME)
+    } else {
+        typ.contains("epub") || (rel.contains("acquisition") && href.ends_with(".epub"))
+    };
+    if acquisition {
         if builder.epub_href.is_none() {
             builder.epub_href = absolute;
         }
@@ -1126,13 +1154,12 @@ impl OpdsClient {
                         *last_err = Some(invalid_feed("目录返回了无效的 Atom 搜索结果"));
                         continue;
                     }
-                    let mut entries: Vec<OpdsEntry> =
-                        book_candidates(parse_atom(&xml, &resolved_url).0)
-                            .into_iter()
-                            .filter(|entry| {
-                                self.candidate_stays_on_source(context, source_endpoint, entry)
-                            })
-                            .collect();
+                    let mut entries: Vec<OpdsEntry> = book_candidates(
+                        parse_atom_with_policy(&xml, &resolved_url, is_zlibrary_gateway(context)).0,
+                    )
+                    .into_iter()
+                    .filter(|entry| self.candidate_stays_on_source(context, source_endpoint, entry))
+                    .collect();
                     // 空结果同样是**成功读到的**事实：截断后返回，不再继续试下一个候选。
                     entries.truncate(limit as usize);
                     if context.is_registered_custom_opds() {
@@ -1205,6 +1232,12 @@ impl OpdsClient {
                             entry.entry_id = key;
                         }
                         entries.retain(|entry| {
+                            if is_zlibrary_gateway(context) {
+                                return cache.get(&entry.entry_id).is_some_and(|cached| {
+                                    cached.context == *context
+                                        && cached.entry.epub_href == entry.epub_href
+                                });
+                            }
                             !entry.entry_id.starts_with(OPDS_CACHED_ENTRY_PREFIX)
                                 || cache.contains_key(&entry.entry_id)
                         });
@@ -1230,6 +1263,9 @@ impl OpdsClient {
         source_endpoint: &str,
         entry: &OpdsEntry,
     ) -> bool {
+        if is_zlibrary_gateway(context) && entry.epub_href.is_none() {
+            return false;
+        }
         for target in entry.fetchable_urls() {
             if !self.is_source_url_allowed(context, source_endpoint, target) {
                 return false;
@@ -1266,6 +1302,11 @@ impl OpdsClient {
         entry_page_url: &str,
         transfer: Option<&RemoteTransferContext<'_>>,
     ) -> Result<OpdsEntry, AppError> {
+        // This gateway only accepts an explicit acquisition from a searched
+        // feed. Never turn an HTTP Atom id into a detail or download request.
+        if is_zlibrary_gateway(context) {
+            return Err(invalid_feed("请从授权网关重新搜索并选择可获取的 EPUB"));
+        }
         let (page_url, body) = self
             .get_feed_with_host_fallback(context, entry_page_url, transfer)
             .await?;
@@ -1709,7 +1750,7 @@ impl OpdsCatalogProvider {
         if !valid_search_feed(&xml) {
             return Err(invalid_feed("目录返回了无效的 Atom 搜索结果"));
         }
-        let mut entries = parse_atom(&xml, &resolved)
+        let mut entries = parse_atom_with_policy(&xml, &resolved, is_zlibrary_gateway(context))
             .0
             .into_iter()
             .filter(|entry| entry.entry_id == entry_id);
@@ -2953,6 +2994,68 @@ mod tests {
             validate_builtin_gutenberg_url("https://user:secret@www.gutenberg.org/ebooks/84.opds")
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn zlibrary_gateway_only_accepts_explicit_same_origin_epub_acquisition() {
+        let base = "https://catalog.example.invalid/opds/";
+        let (registry, _) = seeded_opds_registry("https://other.example.invalid/", false).await;
+        let id = registry
+            .add_zlibrary_gateway("Gateway", base)
+            .await
+            .unwrap()
+            .source_id;
+        registry.set_custom_source_enabled(&id, true).await.unwrap();
+        let client = OpdsClient::new().unwrap().with_source_registry(registry);
+        let context = client.request_context(Some(&id)).await.unwrap();
+        assert!(is_zlibrary_gateway(&context));
+        let accepted = |rel: &str, mime: &str, href: &str| {
+            let xml = format!(
+                r#"<feed xmlns="http://www.w3.org/2005/Atom"><entry>
+                <id>https://catalog.example.invalid/book</id><title>Book</title>
+                <link rel="{rel}" type="{mime}" href="{href}"/></entry></feed>"#
+            );
+            let (entries, _) = parse_atom_with_policy(&xml, base, is_zlibrary_gateway(&context));
+            assert_eq!(entries.len(), 1);
+            client.candidate_stays_on_source(&context, base, &entries[0])
+        };
+        let acquisition = "http://opds-spec.org/acquisition";
+        assert!(accepted(acquisition, EPUB_MIME, "/book.epub"));
+        assert!(accepted(
+            &format!("{acquisition}/open-access"),
+            EPUB_MIME,
+            "/book"
+        ));
+        for suffix in ["buy", "borrow", "sample", "subscribe"] {
+            assert!(!accepted(
+                &format!("{acquisition}/{suffix}"),
+                EPUB_MIME,
+                "/book.epub"
+            ));
+        }
+        assert!(!accepted("", EPUB_MIME, "/book.epub"));
+        assert!(!accepted(acquisition, "application/pdf", "/book.epub"));
+        assert!(!accepted(
+            acquisition,
+            EPUB_MIME,
+            "https://cdn.example.invalid/book.epub"
+        ));
+        assert!(!accepted(
+            acquisition,
+            EPUB_MIME,
+            "http://catalog.example.invalid/book.epub"
+        ));
+        let mixed = r#"<feed xmlns="http://www.w3.org/2005/Atom"><entry>
+            <id>urn:edition:1</id><title>Book</title>
+            <link rel="http://opds-spec.org/acquisition/buy" type="application/epub+zip" href="/pay.epub"/>
+            <link rel="http://opds-spec.org/acquisition/open-access" type="application/epub+zip" href="/free.epub"/>
+        </entry></feed>"#;
+        let (books, _) = parse_atom_with_policy(mixed, base, true);
+        assert_eq!(
+            books[0].epub_href.as_deref(),
+            Some("https://catalog.example.invalid/free.epub")
+        );
+        assert!(client.fetch_entry_metadata(Some(&id), base).await.is_err());
     }
 
     #[tokio::test]
