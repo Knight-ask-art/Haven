@@ -318,6 +318,13 @@ export function PlayerPage() {
   const activeSessionId = state.status === "ready" && sessionView.status === "ready"
     ? state.session.sessionId
     : null
+  const playIntentRef = useRef(0)
+  const fullscreenIntentRef = useRef(0)
+  useLayoutEffect(() => () => {
+    // A previous request may finish after switching the source or closing the player.
+    ++playIntentRef.current
+    ++fullscreenIntentRef.current
+  }, [activeSessionId, sessionContentUri, currentEpisodeId])
   const bookmarkOwner = activeSessionId && mediaItemId && sessionContentUri
     ? JSON.stringify([activeSessionId, mediaItemId, sessionContentUri]) : null
   const bookmarkPriorProgress = state.status === "ready" ? state.session.progress : null
@@ -939,17 +946,25 @@ export function PlayerPage() {
   }
 
   // 播放 / 暂停切换
-  const togglePlay = () => {
-    if (!videoRef.current || sessionView.status !== "ready") return
+  const togglePlay = async () => {
+    const video = videoRef.current
+    if (!video || sessionView.status !== "ready") return
+    const intent = ++playIntentRef.current
     cancelPendingAutoAdvance()
     automaticResumeDecidedRef.current = true
     if (isPlaying) {
-      videoRef.current.pause()
+      video.pause()
       setIsPlaying(false)
-    } else {
-      void videoRef.current.play()
-        .then(() => setIsPlaying(true))
-        .catch(() => setIsPlaying(false))
+      return
+    }
+    try {
+      await video.play()
+      if (intent === playIntentRef.current && video === videoRef.current) setIsPlaying(true)
+    } catch (error: unknown) {
+      if (intent !== playIntentRef.current || video !== videoRef.current
+        || (error instanceof DOMException && error.name === "AbortError")) return
+      setIsPlaying(false)
+      push({ kind: "warning", title: "无法开始播放", message: "请检查当前片源后重试。", dedupeKey: `player-play:${activeSessionId}` })
     }
   }
 
@@ -1104,12 +1119,26 @@ export function PlayerPage() {
   }
 
   // 全屏切换
-  const toggleFullscreen = () => {
-    if (!containerRef.current) return
-    if (!document.fullscreenElement) {
-      containerRef.current.requestFullscreen().then(() => setIsFullscreen(true)).catch(() => {})
-    } else {
-      document.exitFullscreen().then(() => setIsFullscreen(false)).catch(() => {})
+  const toggleFullscreen = async () => {
+    const target = containerRef.current
+    if (!target) return
+    const intent = ++fullscreenIntentRef.current
+    const entering = !document.fullscreenElement
+    try {
+      if (entering) await target.requestFullscreen()
+      else await document.exitFullscreen()
+      if (intent === fullscreenIntentRef.current && target === containerRef.current) {
+        setIsFullscreen(document.fullscreenElement === target)
+      }
+    } catch (error: unknown) {
+      if (intent !== fullscreenIntentRef.current || target !== containerRef.current
+        || (error instanceof DOMException && error.name === "AbortError")) return
+      const action = entering ? "进入全屏" : "退出全屏"
+      push({
+        kind: "warning", title: `无法${action}`,
+        message: entering ? "请检查窗口的全屏权限后重试。" : "请按 Esc 键退出全屏。",
+        dedupeKey: `player-fullscreen:${activeSessionId}:${action}`,
+      })
     }
   }
 
@@ -1336,6 +1365,7 @@ export function PlayerPage() {
             setRecoveryNote(null)
           }}
           onPause={(event) => {
+            ++playIntentRef.current
             setIsPlaying(false)
             const position = vodPosition(event.currentTarget)
             if (position !== undefined) void progressControllerRef.current?.pause(position)
