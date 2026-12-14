@@ -73,6 +73,7 @@
     "allow-session-open",
     "allow-session-close",
     "allow-comic-page-manifest-get",
+    "allow-comic-page-grant-validate",
     "allow-comic-work-chapter-catalog-get",
     "allow-comic-work-chapter-catalog-refresh",
     "allow-comic-chapter-catalog-get",

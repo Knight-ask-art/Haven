@@ -52,6 +52,8 @@ pub fn generate_wire_bindings() -> String {
         SessionCloseRequest::export_to_string(&config).unwrap(),
         SessionCloseResultDto::export_to_string(&config).unwrap(),
         ComicPageManifestGetRequest::export_to_string(&config).unwrap(),
+        ComicPageGrantValidateRequest::export_to_string(&config).unwrap(),
+        ComicPageGrantValidateResultDto::export_to_string(&config).unwrap(),
         ComicPageAvailabilityDto::export_to_string(&config).unwrap(),
         ComicPageDto::export_to_string(&config).unwrap(),
         ComicPageManifestDto::export_to_string(&config).unwrap(),

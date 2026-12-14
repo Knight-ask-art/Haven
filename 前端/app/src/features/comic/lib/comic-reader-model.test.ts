@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest"
 import type { ComicPageManifestDto } from "@/lib/ipc/generated/wire"
-import { createDemoComicPageSequence, mapComicPageManifest, pageAt, pageNumbersAround, resolveComicReaderDefaults } from "./comic-reader-model"
+import { comicPrefetchTargets, createDemoComicPageSequence, mapComicPageManifest, pageAt, pageNumbersAround, resolveComicReaderDefaults } from "./comic-reader-model"
 
 const manifest: ComicPageManifestDto = {
   schemaVersion: 1,
@@ -20,11 +20,24 @@ describe("comic-reader-model", () => {
     expect(sequence.pages.map((page) => page.pageNumber)).toEqual([1, 2, 3])
     expect(pageAt(sequence, 2)?.availability).toBe("unavailable")
     expect(pageAt(sequence, 2)?.contentUri).toBeNull()
+    expect(sequence.canPreloadLocally).toBe(false)
+    expect(mapComicPageManifest({ ...manifest, canPreloadLocally: true } as ComicPageManifestDto).canPreloadLocally).toBe(true)
   })
 
   it("bounds a prefetch window without changing page identity", () => {
     expect(pageNumbersAround(1, 5, 2)).toEqual([1, 2, 3, 4, 5])
     expect(pageNumbersAround(5000, 5000, 2)).toEqual([4998, 4999, 5000])
+  })
+
+  it("preloads only nonvisible neighbors and reflects one versus five page settings", () => {
+    expect(comicPrefetchTargets(1, 1, 1, [1])).toEqual([])
+    expect(comicPrefetchTargets(1, 2, 5, [1, 2])).toEqual([])
+    expect(comicPrefetchTargets(10, 20, 0, [10])).toEqual([])
+    const one = comicPrefetchTargets(10, 20, 1, [10])
+    const five = comicPrefetchTargets(10, 20, 5, [10])
+    expect(one).toEqual([9, 11])
+    expect(five).toHaveLength(10)
+    expect(five).toEqual(expect.arrayContaining([5, 15]))
   })
 
   it("creates browser-only demo pages", () => {

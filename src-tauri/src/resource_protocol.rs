@@ -29,7 +29,7 @@ use haven_domain::enums::{Availability, ResourceType, StorageProviderType, Stora
 use haven_domain::ids::{MediaItemId, ResourceId, StorageLocationId};
 use haven_infrastructure::artwork_cache::{ArtworkResponse, ArtworkVariant};
 
-use crate::session_registry::VerifiedSession;
+use crate::session_registry::{resource_not_found, VerifiedSession};
 use crate::state::AppState;
 use crate::stream_registry::{manifest_identity, StreamGrantInner};
 
@@ -192,7 +192,10 @@ enum ResourceRequest {
     Session(Uuid),
     HlsAsset(Uuid, String),
     Subtitle(Uuid, Uuid),
-    ComicPage(Uuid),
+    ComicPage {
+        grant_id: Uuid,
+        prefetch: bool,
+    },
     /// 远端流代理（V2-B 实战批次）：grant UUID + 上游目标（空 = 初始 manifest）。
     Stream(Uuid, String, String),
     /// 受控图片资源：image_proxy 注册的 opaque id + 只允许的列表变体。
@@ -287,6 +290,22 @@ fn parse_subtitle_resource_uri(uri: &Uri) -> Result<(Uuid, Uuid), ResourceUriErr
         parse_canonical_uuid_segment(session)?,
         parse_canonical_uuid_segment(track)?,
     ))
+}
+
+/// The sole query extension allowed for a comic-page URI. It reuses the
+/// manifest-issued grant and is restricted to local sessions by the handler.
+fn parse_comic_page_request(uri: &Uri) -> Result<ResourceRequest, ResourceUriError> {
+    let prefetch = match uri.query() {
+        None => false,
+        Some("preload=1") => true,
+        Some(_) => return Err(ResourceUriError::InvalidPath),
+    };
+    let segment = uri
+        .path()
+        .strip_prefix('/')
+        .ok_or(ResourceUriError::InvalidPath)?;
+    let grant_id = parse_canonical_uuid_segment(segment)?;
+    Ok(ResourceRequest::ComicPage { grant_id, prefetch })
 }
 
 fn parse_canonical_uuid_segment(segment: &str) -> Result<Uuid, ResourceUriError> {
@@ -690,6 +709,66 @@ pub(crate) async fn authorize_comic_page(
         .begin_comic_page_read(grant_id, owner_webview_label)
 }
 
+/// Revalidate a locally authorized page before reusing a preloaded image node.
+/// This intentionally performs the provider's complete content-identity check
+/// but returns only parsed dimensions, never a second network response body.
+pub(crate) async fn validate_comic_page_for_reuse(
+    state: &AppState,
+    session_id: &str,
+    page_id: &str,
+    grant_id: &str,
+    owner_webview_label: &str,
+) -> Result<(u32, u32), AppError> {
+    let (resolved_grant, snapshot) = state.session_registry.lookup_comic_page_by_identity(
+        session_id,
+        page_id,
+        grant_id,
+        owner_webview_label,
+    )?;
+    if resolved_grant != grant_id
+        || snapshot.session_id != session_id
+        || snapshot.prepared.source != PreparedSessionSource::Local
+        || !matches!(
+            snapshot.prepared.resource_type,
+            ResourceType::ComicArchive | ResourceType::ImageSequence
+        )
+    {
+        return Err(resource_not_found());
+    }
+    authorize_session_binding(state, &snapshot.prepared).await?;
+    let permit = state
+        .session_registry
+        .begin_comic_page_read(grant_id, owner_webview_label)?;
+    if permit.session_id != session_id || permit.page != snapshot.page {
+        return Err(resource_not_found());
+    }
+    let page_body = state
+        .comic_pages
+        .read_page(&permit.prepared, &permit.page)
+        .await?;
+    let reader = image::ImageReader::new(std::io::Cursor::new(page_body.bytes))
+        .with_guessed_format()
+        .map_err(|_| resource_not_found())?;
+    let (width, height) = reader.into_dimensions().map_err(|_| resource_not_found())?;
+    if width == 0 || height == 0 {
+        return Err(resource_not_found());
+    }
+
+    // A replaced/revoked grant or changed binding during the provider read is
+    // not allowed to authorize reusing the old decoded Image node.
+    let (current_grant, current) = state.session_registry.lookup_comic_page_by_identity(
+        session_id,
+        page_id,
+        grant_id,
+        owner_webview_label,
+    )?;
+    if current_grant != grant_id || current.page != snapshot.page {
+        return Err(resource_not_found());
+    }
+    authorize_session_binding(state, &current.prepared).await?;
+    Ok((width, height))
+}
+
 fn resolver_error_response(error: &AppError, origin: Option<&str>) -> Response<Vec<u8>> {
     let status = if error.kind() == ErrorKind::Timeout {
         503
@@ -946,7 +1025,7 @@ pub(crate) fn register_resource_protocol<R: tauri::Runtime>(
                             };
                             Ok(response)
                         }
-                        ResourceRequest::ComicPage(grant_id) => {
+                        ResourceRequest::ComicPage { grant_id, prefetch } => {
                             if method == Method::HEAD {
                                 return Ok::<_, AppError>(comic_method_not_allowed_response(
                                     origin.as_deref(),
@@ -965,6 +1044,10 @@ pub(crate) fn register_resource_protocol<R: tauri::Runtime>(
                                 &grant_id.to_string(),
                                 &owner_webview_label,
                             ))?;
+                            if prefetch && verified.prepared.source != PreparedSessionSource::Local
+                            {
+                                return Err(resource_not_found());
+                            }
                             let page = tauri::async_runtime::block_on(
                                 state
                                     .comic_pages
@@ -975,6 +1058,7 @@ pub(crate) fn register_resource_protocol<R: tauri::Runtime>(
                                 page,
                                 range.as_deref(),
                                 origin.as_deref(),
+                                prefetch,
                             ))
                         }
                         ResourceRequest::Artwork { id, variant } => {
@@ -1070,7 +1154,7 @@ fn parse_request_resource(uri: &Uri) -> Result<ResourceRequest, ResourceUriError
                     parse_canonical_resource_id(uri).map(ResourceRequest::Session)
                 }
             }
-            Some("comic-page") => parse_canonical_resource_id(uri).map(ResourceRequest::ComicPage),
+            Some("comic-page") => parse_comic_page_request(uri),
             Some("hls") => parse_hls_asset(uri),
             Some("artwork") => {
                 parse_artwork_id(uri).map(|(id, variant)| ResourceRequest::Artwork { id, variant })
@@ -1094,9 +1178,7 @@ fn parse_request_resource(uri: &Uri) -> Result<ResourceRequest, ResourceUriError
                 parse_canonical_resource_id(uri).map(ResourceRequest::Session)
             }
         }
-        Some("haven-resource.comic-page") => {
-            parse_canonical_resource_id(uri).map(ResourceRequest::ComicPage)
-        }
+        Some("haven-resource.comic-page") => parse_comic_page_request(uri),
         Some("haven-resource.hls") => parse_hls_asset(uri),
         Some("haven-resource.artwork") => {
             parse_artwork_id(uri).map(|(id, variant)| ResourceRequest::Artwork { id, variant })
@@ -1500,12 +1582,16 @@ fn response_for_comic_page(
     page: ComicPageBody,
     range_header: Option<&str>,
     origin: Option<&str>,
+    prefetch: bool,
 ) -> Response<Vec<u8>> {
     if method != Method::GET {
         return comic_method_not_allowed_response(origin);
     }
     if range_header.is_some() {
         return error_response(416, false, None, origin);
+    }
+    if prefetch && !comic_page_within_prefetch_pixel_limit(&page.bytes) {
+        return error_response(413, false, None, origin);
     }
     let content_length = page.bytes.len() as u64;
     if content_length > MAX_RESPONSE_BYTES {
@@ -1520,6 +1606,22 @@ fn response_for_comic_page(
     ];
     push_allowed_origin(&mut headers, origin);
     response(200, &headers, page.bytes)
+}
+
+const MAX_COMIC_PREFETCH_PIXELS: u64 = 4_000_000;
+
+fn comic_page_within_prefetch_pixel_limit(bytes: &[u8]) -> bool {
+    image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()
+        .and_then(|reader| reader.into_dimensions().ok())
+        .is_some_and(|(width, height)| {
+            width > 0
+                && height > 0
+                && u64::from(width)
+                    .checked_mul(u64::from(height))
+                    .is_some_and(|pixels| pixels <= MAX_COMIC_PREFETCH_PIXELS)
+        })
 }
 
 fn push_allowed_origin(headers: &mut Vec<(&'static str, String)>, origin: Option<&str>) {
@@ -2873,7 +2975,10 @@ mod tests {
         );
         assert_eq!(
             parse_request_resource(&windows_comic).unwrap(),
-            ResourceRequest::ComicPage(id)
+            ResourceRequest::ComicPage {
+                grant_id: id,
+                prefetch: false
+            }
         );
 
         for invalid in [
@@ -3773,6 +3878,7 @@ mod tests {
             },
             None,
             Some("http://tauri.localhost"),
+            false,
         );
         assert_eq!(response.status().as_u16(), 200);
         assert_eq!(response.body(), b"png-bytes");
@@ -3798,6 +3904,7 @@ mod tests {
             },
             None,
             None,
+            false,
         );
         assert_eq!(response.status().as_u16(), 405);
         assert!(response.body().is_empty());
@@ -3812,6 +3919,7 @@ mod tests {
             },
             Some("bytes=0-1"),
             None,
+            false,
         );
         assert_eq!(response.status().as_u16(), 416);
         assert!(response.body().is_empty());
@@ -3826,6 +3934,7 @@ mod tests {
             },
             Some("bytes=0-1"),
             Some("tauri://localhost"),
+            false,
         );
         assert_eq!(
             response
@@ -3834,6 +3943,41 @@ mod tests {
                 .unwrap(),
             "tauri://localhost"
         );
+    }
+
+    #[test]
+    fn comic_page_prefetch_query_is_exact_and_pixel_probe_fails_closed() {
+        let id = Uuid::parse_str("0196f0d2-0000-7000-8000-000000000001").unwrap();
+        let normal = format!("haven-resource://comic-page/{id}")
+            .parse::<Uri>()
+            .unwrap();
+        let preload = format!("haven-resource://comic-page/{id}?preload=1")
+            .parse::<Uri>()
+            .unwrap();
+        assert_eq!(
+            parse_comic_page_request(&normal).unwrap(),
+            ResourceRequest::ComicPage {
+                grant_id: id,
+                prefetch: false
+            }
+        );
+        assert_eq!(
+            parse_comic_page_request(&preload).unwrap(),
+            ResourceRequest::ComicPage {
+                grant_id: id,
+                prefetch: true
+            }
+        );
+        for query in ["preload=0", "preload=1&x=1", "x=1", "preload=%31"] {
+            let uri = format!("haven-resource://comic-page/{id}?{query}")
+                .parse::<Uri>()
+                .unwrap();
+            assert_eq!(
+                parse_comic_page_request(&uri),
+                Err(ResourceUriError::InvalidPath)
+            );
+        }
+        assert!(!comic_page_within_prefetch_pixel_limit(b"not an image"));
     }
 
     fn binding_fixture(root: &Path) -> (PreparedSession, Resource, StorageLocation) {

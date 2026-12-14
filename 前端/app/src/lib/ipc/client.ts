@@ -216,6 +216,17 @@ export interface UpdaterProgress {
   totalBytes: number | null;
 }
 
+export interface ComicPageGrantValidateRequest {
+  sessionId: string
+  pageId: string
+  grantId: string
+}
+
+export interface ComicPageGrantValidateResultDto {
+  width: number
+  height: number
+}
+
 /**
  * 前端统一客户端契约。
  *
@@ -261,6 +272,7 @@ export interface HavenClient extends CloudStorageClient {
     request: ComicProgressMigrationRevertRequestDto,
   ): Promise<ComicProgressMigrationRevertResultDto>;
   comicPageManifestGet(request: ComicPageManifestGetRequest): Promise<ComicPageManifestDto>;
+  comicPageGrantValidate(request: ComicPageGrantValidateRequest): Promise<ComicPageGrantValidateResultDto>;
   readerTocGet(request: ReaderTocGetRequest): Promise<ReaderTocResultDto>;
   readerSearch(request: ReaderSearchRequest): Promise<ReaderSearchResultDto>;
   readerSearchStart(

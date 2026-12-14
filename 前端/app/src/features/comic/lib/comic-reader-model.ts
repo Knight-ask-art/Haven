@@ -13,6 +13,7 @@ export interface ComicPageSequence {
   sessionId: string
   mediaItemId: string
   pageCount: number
+  canPreloadLocally?: boolean
   pages: readonly ComicPageModel[]
 }
 
@@ -51,6 +52,7 @@ export function mapComicPageManifest(manifest: ComicPageManifestDto): ComicPageS
     sessionId: manifest.sessionId,
     mediaItemId: manifest.mediaItemId,
     pageCount: manifest.pageCount,
+    canPreloadLocally: (manifest as ComicPageManifestDto & { canPreloadLocally?: boolean }).canPreloadLocally === true,
     pages: manifest.pages.map((page) => ({
       pageId: page.pageId,
       pageIndex: page.pageIndex,
@@ -92,4 +94,17 @@ export function pageNumbersAround(
   const start = Math.max(1, Math.min(pageCount, pageNumber) - Math.max(0, radius))
   const end = Math.min(pageCount, start + Math.max(0, radius * 2))
   return Array.from({ length: end - start + 1 }, (_, index) => start + index)
+}
+
+/** Pages to fetch before they become visible; zero disables real requests. */
+export function comicPrefetchTargets(
+  pageNumber: number,
+  pageCount: number,
+  radius: number,
+  visiblePageNumbers: readonly number[],
+): number[] {
+  if (!Number.isFinite(radius) || radius <= 0) return []
+  const visible = new Set(visiblePageNumbers)
+  return pageNumbersAround(pageNumber, pageCount, Math.min(12, Math.floor(radius)))
+    .filter((number) => !visible.has(number))
 }

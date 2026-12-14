@@ -1609,6 +1609,7 @@ dependencies = [
  "haven-common",
  "haven-domain",
  "haven-infrastructure",
+ "image",
  "libc",
  "minisign-verify",
  "reqwest 0.12.28",

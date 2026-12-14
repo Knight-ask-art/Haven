@@ -299,6 +299,11 @@ define_commands!(
         commands::comic::comic_page_manifest_get
     ),
     (
+        "comic_page_grant_validate",
+        "allow-comic-page-grant-validate",
+        commands::comic::comic_page_grant_validate
+    ),
+    (
         "comic_work_chapter_catalog_get",
         "allow-comic-work-chapter-catalog-get",
         commands::comic::comic_work_chapter_catalog_get

@@ -4,7 +4,8 @@ use tauri::{Runtime, State, Webview};
 
 use haven_application::wire::{
     ComicChapterCatalogDto, ComicChapterCatalogGetRequest, ComicChapterSourceCandidatesDto,
-    ComicChapterSourceCandidatesGetRequestDto, ComicPageManifestDto, ComicPageManifestGetRequest,
+    ComicChapterSourceCandidatesGetRequestDto, ComicPageGrantValidateRequest,
+    ComicPageGrantValidateResultDto, ComicPageManifestDto, ComicPageManifestGetRequest,
     ComicPageProgressRemapRequestDto, ComicProgressMigrationRequestDto,
     ComicProgressMigrationResultDto, ComicProgressMigrationRevertRequestDto,
     ComicProgressMigrationRevertResultDto, ComicRegisteredChapterCatalogDto,
@@ -322,6 +323,40 @@ pub async fn comic_page_manifest_get<R: Runtime>(
     let state = (*state.inner()).clone();
     run_blocking(move || async move {
         run_comic_page_manifest_get(&state, &owner_webview_label, request).await
+    })
+    .await
+}
+
+pub async fn run_comic_page_grant_validate(
+    state: &AppState,
+    owner_webview_label: &str,
+    request: ComicPageGrantValidateRequest,
+) -> Result<ComicPageGrantValidateResultDto, ErrorDto> {
+    let session_id = parse_canonical_uuid(&request.session_id)?;
+    let page_id = parse_canonical_uuid(&request.page_id)?;
+    let grant_id = parse_canonical_uuid(&request.grant_id)?;
+    let (width, height) = crate::resource_protocol::validate_comic_page_for_reuse(
+        state,
+        &session_id.to_string(),
+        &page_id.to_string(),
+        &grant_id.to_string(),
+        owner_webview_label,
+    )
+    .await
+    .map_err(|error| to_error_dto(&error))?;
+    Ok(ComicPageGrantValidateResultDto { width, height })
+}
+
+#[tauri::command]
+pub async fn comic_page_grant_validate<R: Runtime>(
+    webview: Webview<R>,
+    state: State<'_, AppState>,
+    request: ComicPageGrantValidateRequest,
+) -> Result<ComicPageGrantValidateResultDto, ErrorDto> {
+    let owner_webview_label = webview.label().to_owned();
+    let state = (*state.inner()).clone();
+    run_blocking(move || async move {
+        run_comic_page_grant_validate(&state, &owner_webview_label, request).await
     })
     .await
 }

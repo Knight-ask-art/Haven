@@ -17,7 +17,7 @@
 // - 校验通过 + 实际变化 → 新 revision（set-mock-N），changed=true，记入 settingsChangedEvents
 //   （revision 与 Result 同源，镜像 P1-8 settings.changed 语义）。
 
-import type { HavenClient } from "./client";
+import type { ComicPageGrantValidateRequest, ComicPageGrantValidateResultDto, HavenClient } from "./client";
 import { guardAgentTraceGetRequest } from "./agent-trace-wire.js";
 import type { UpdaterCheckResult, UpdaterInstallResult } from "./client";
 import type {
@@ -1166,6 +1166,16 @@ export class MockHavenClient implements HavenClient {
     };
     this.comicManifests.set(request.sessionId, manifest);
     return manifest;
+  }
+
+  async comicPageGrantValidate(
+    request: ComicPageGrantValidateRequest,
+  ): Promise<ComicPageGrantValidateResultDto> {
+    const session = this.activeSessions.get(request.sessionId);
+    if (!session || session.engine !== "comic") {
+      throw new HavenError({ code: "RESOURCE_NOT_FOUND", userMessage: "漫画页面不可用", retryable: false });
+    }
+    return { width: 1, height: 1 };
   }
 
   /**

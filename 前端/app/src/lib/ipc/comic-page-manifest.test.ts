@@ -34,6 +34,8 @@ describe("isComicPageManifestDto", () => {
   it("accepts exact ready/unavailable pages and expected identities", () => {
     expect(isComicPageManifestDto(manifest(), { sessionId, mediaItemId })).toBe(true)
     expect(isComicPageManifestDto({ ...manifest(), pageCount: 0, pages: [] })).toBe(true)
+    expect(isComicPageManifestDto({ ...manifest(), canPreloadLocally: true })).toBe(true)
+    expect(isComicPageManifestDto({ ...manifest(), canPreloadLocally: false })).toBe(true)
   })
 
   it.each([
@@ -45,6 +47,7 @@ describe("isComicPageManifestDto", () => {
     { pageCount: 0.5 },
     { pageCount: 5_001 },
     { pageCount: 1 },
+    { canPreloadLocally: "true" },
   ])("rejects an invalid top-level field set %#", (change) => {
     expect(isComicPageManifestDto({ ...manifest(), ...change })).toBe(false)
   })

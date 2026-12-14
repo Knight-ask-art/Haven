@@ -894,6 +894,25 @@ pub struct ComicPageManifestGetRequest {
     pub session_id: String,
 }
 
+/// Validate a previously issued local comic page for reuse in the same live session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct ComicPageGrantValidateRequest {
+    pub session_id: String,
+    pub page_id: String,
+    pub grant_id: String,
+}
+
+/// Dimensions read from a currently authorized and content-verified local page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct ComicPageGrantValidateResultDto {
+    pub width: u32,
+    pub height: u32,
+}
+
 /// 当前 Session 内某一页的可用性。不可用页保留 pageIndex，不让后续页重排。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -924,6 +943,11 @@ pub struct ComicPageManifestDto {
     pub session_id: String,
     pub media_item_id: String,
     pub page_count: u32,
+    /// True only when the server can read these page grants from a local resource.
+    /// Missing values from old servers remain non-preloadable in the UI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub can_preload_locally: Option<bool>,
     pub pages: Vec<ComicPageDto>,
 }
 

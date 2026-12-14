@@ -4,4 +4,9 @@ import type { ComicPageDto } from "./ComicPageDto";
 /**
  * 当前 Comic Session 的稳定页面清单。pageIndex 严格连续且从 0 开始。
  */
-export type ComicPageManifestDto = { schemaVersion: 1, sessionId: string, mediaItemId: string, pageCount: number, pages: Array<ComicPageDto>, };
+export type ComicPageManifestDto = { schemaVersion: 1, sessionId: string, mediaItemId: string, pageCount: number, 
+/**
+ * True only when the server can read these page grants from a local resource.
+ * Missing values from old servers remain non-preloadable in the UI.
+ */
+canPreloadLocally?: boolean, pages: Array<ComicPageDto>, };
