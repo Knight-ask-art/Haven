@@ -26,7 +26,22 @@ CHECKS = (
 )
 
 
-def record(name, result):
+def diagnostic_index(root):
+    """Map only fixed application-authored error literals to code locations."""
+    entries = {}
+    for path in sorted(root.rglob("*.rs")):
+        if not re.fullmatch(r"[a-z][a-z0-9_]{0,70}\.rs", path.name):
+            continue
+        source = path.read_text("utf-8")
+        for match in re.finditer(r'"([^"\\\r\n{}]{4,100})"', source):
+            literal = match.group(1)
+            if re.search(r"[\u4e00-\u9fff]", literal):
+                marker = f"{path.name}:{source.count(chr(10), 0, match.start()) + 1}"
+                entries.setdefault(literal, []).append(marker)
+    return entries
+
+
+def record(name, result, index=None):
     text = result.stdout
     passed = (result.returncode == 0 and f"test {name} ... ok" in text
               and "test result: ok. 1 passed; 0 failed; 0 ignored" in text)
@@ -35,6 +50,15 @@ def record(name, result):
         # No remote payloads, downloaded artifacts, addresses, or redirect URLs.
         locations = re.findall(r'([a-z0-9_]+\.rs:\d+:\d+)', text)
         codes = re.findall(r'code: "([A-Z0-9_]{2,90})"', text)
+        imports = re.findall(r"(?m)^(guwendao|archive|webtoon|xkcd|kuaikan|mangadex) normal import: "
+                             r"\[([A-Z0-9_]{2,90})\] ([^\r\n]{1,150})$", text)
+        messages = re.findall(r'message: "([^"\r\n]{1,150})"', text)
+        for provider, code, message in imports:
+            details["importSource"] = provider
+            codes.append(code)
+            messages.append(message)
+        if index:
+            details["errorOrigins"] = sorted({marker for msg in messages for marker in index.get(msg, [])})[:10]
         details["locations"] = locations[-3:]
         details["errorCodes"] = sorted(set(codes))[:5]
         details["noTests"] = "running 0 tests" in text
@@ -53,6 +77,7 @@ def main():
     if source != actual:
         raise SystemExit("source revision mismatch")
     output = Path(os.environ["RUNNER_TEMP"]) / "public-checks.json"
+    index = diagnostic_index(Path("app/后端/crates"))
     checks = []
     report = {"platform": platform.platform(), "application": source, "expected": len(CHECKS),
               "checks": checks, "result": "fail"}
@@ -76,7 +101,7 @@ def main():
                 result = subprocess.run(args + [name, "--", "--exact", "--ignored", "--test-threads=1"],
                                         cwd="app", env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                         encoding="utf-8", errors="replace", timeout=360)
-                row = record(name, result)
+                row = record(name, result, index)
             except subprocess.TimeoutExpired:
                 row = {"test": name, "result": "timeout"}
             row["seconds"] = round(time.monotonic() - started, 3)
