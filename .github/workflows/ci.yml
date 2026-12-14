@@ -28,7 +28,7 @@ on:
       lifecycle_mode:
         description: 'Installer lifecycle on an isolated Windows profile'
         type: choice
-        options: [none, legacy, upgrade, failure, msi, reinstall, crash, soak, soak-active, standard, history-ui, search-ui, pdf-ui, storage-ui, player-ui, comic-ui, vm-prerequisites, desktop10, desktop11, desktop10-ui, desktop11-ui]
+        options: [none, legacy, upgrade, failure, msi, reinstall, crash, soak, soak-active, standard, history-ui, search-ui, pdf-ui, storage-ui, player-ui, comic-ui, public-sources, vm-prerequisites, desktop10, desktop11, desktop10-ui, desktop11-ui]
         default: none
       windows_runner:
         description: 'Windows native acceptance OS/architecture'
@@ -228,9 +228,49 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  windows-public-sources:
+    name: Explicit Windows public provider tests
+    if: github.event_name == 'workflow_dispatch' && inputs.windows_acceptance_only && inputs.lifecycle_mode == 'public-sources'
+    runs-on: windows-latest
+    timeout-minutes: 70
+    permissions:
+      contents: read
+      checks: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: harness
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: app
+          persist-credentials: false
+          ref: ${{ inputs.application_commit }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.94.1
+      - name: Run fixed public examples without credentials or user data
+        run: python harness/tools/windows-acceptance/public_sources.py
+      - name: Publish status without provider content
+        if: always()
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $path = Join-Path $env:RUNNER_TEMP 'public-checks.json'
+          if (!(Test-Path -LiteralPath $path)) { throw 'Missing provider report' }
+          $report = Get-Content -Raw -LiteralPath $path -Encoding utf8
+          $data = $report | ConvertFrom-Json
+          $outcome = if ($data.result -eq 'pass') { 'success' } else { 'failure' }
+          $body = @{ name='Windows public providers (x64)'; head_sha=$env:HAVEN_APPLICATION_COMMIT;
+            status='completed'; conclusion=$outcome; details_url="$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID";
+            output=@{ title='Explicit public provider checks'; summary=$report } }
+          $body | ConvertTo-Json -Depth 5 | gh api --method POST "repos/$env:GITHUB_REPOSITORY/check-runs" --input - --silent
+          if ($LASTEXITCODE) { throw 'Evidence publication failed' }
+
   windows-lifecycle:
     name: Windows package validation (${{ inputs.lifecycle_mode }})
-    if: github.event_name == 'workflow_dispatch' && inputs.windows_acceptance_only && inputs.diagnose_run_id == '' && inputs.lifecycle_mode != 'none' && inputs.lifecycle_mode != 'vm-prerequisites' && !startsWith(inputs.lifecycle_mode, 'desktop')
+    if: github.event_name == 'workflow_dispatch' && inputs.windows_acceptance_only && inputs.diagnose_run_id == '' && inputs.lifecycle_mode != 'none' && inputs.lifecycle_mode != 'vm-prerequisites' && inputs.lifecycle_mode != 'public-sources' && !startsWith(inputs.lifecycle_mode, 'desktop')
     runs-on: ${{ inputs.windows_runner || 'windows-latest' }}
     timeout-minutes: ${{ inputs.lifecycle_mode == 'soak-active' && 180 || inputs.lifecycle_mode == 'soak' && 90 || 30 }}
     permissions:
