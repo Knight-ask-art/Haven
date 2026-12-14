@@ -727,6 +727,8 @@ class Lifecycle:
         self.data["uiCases"] = [{key: case[key] for key in ("id", "result", "seconds", "error")
                                  if key in case} for case in cases]
         self.data["screens"] = facts.get("uiaWindowSizes", [])
+        self.data["focusTrace"] = facts.get("focusTrace", [])
+        self.data["foreground"] = facts.get("nativeForeground")
         require(facts.get("sourceCommit") == self.args.source and facts.get("applicationSha256") == digest(self.app),
                 "Incorrect installed desktop binary")
         require(len(cases) == facts.get("plannedCaseCount") and len(cases) >= 11 and

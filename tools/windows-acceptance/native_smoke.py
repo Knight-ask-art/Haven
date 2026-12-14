@@ -329,7 +329,7 @@ def main():
         from PIL import ImageStat
         native = Desktop(backend='uia').window(process=application_process.pid, title='栖阅 Haven')
         native.wait('visible', timeout=15)
-        def foreground():
+        def activate_window():
             user32=ctypes.windll.user32
             user32.GetForegroundWindow.restype=ctypes.c_void_p
             user32.SetForegroundWindow.argtypes=[ctypes.c_void_p]
@@ -370,8 +370,19 @@ def main():
             ctypes.windll.kernel32.ProcessIdToSessionId(os.getpid(),ctypes.byref(session))
             report['nativeForeground']={'applicationHandle':native.handle,'foregroundHandle':current,
                 'processSession':session.value,'activeConsoleSession':ctypes.windll.kernel32.WTSGetActiveConsoleSessionId()}
-            if current!=native.handle:
-                raise NativeDesktopUnavailable('Actual foreground window unavailable: '+json.dumps(report['nativeForeground']))
+            return current == native.handle
+
+        def foreground():
+            # Explorer and the first-logon shell can briefly take focus. Do
+            # not send a keystroke until the real application owns the HWND.
+            deadline = time.monotonic() + 40
+            while time.monotonic() < deadline:
+                if activate_window():
+                    time.sleep(0.25)
+                    if ctypes.windll.user32.GetForegroundWindow() == native.handle:
+                        return
+                time.sleep(0.5)
+            raise NativeDesktopUnavailable('Actual foreground window unavailable: '+json.dumps(report['nativeForeground']))
         report['transport' if args.uia else 'fallbackTransport'] = 'Windows UI Automation and native keyboard/mouse input'
 
         def control(name, kind=None, visible=True):
@@ -415,15 +426,45 @@ def main():
                 wait(contained,10)
                 report.setdefault('uiaWindowSizes',[]).append({'requestedOuter':[width,height],
                     'actualOuter':str(native.rectangle()),'document':str(control('app','Document').rectangle())})
-                control('添加本地文件夹','Button').set_focus()
+                from pywinauto.keyboard import send_keys
                 foreground()
+                start_button = control('添加本地文件夹','Button')
+                start_button.set_focus()
+                wait(start_button.has_keyboard_focus, 8)
+
+                def focus_identity():
+                    # Some WebView2 versions reuse the UIA runtime ID. Capture
+                    # the focused accessible control as well, inside this
+                    # modal only, and await an actual transition after each key.
+                    for element in guide().descendants():
+                        if element.has_keyboard_focus():
+                            return (element.element_info.control_type,
+                                    element.window_text()[:60],
+                                    tuple(element.element_info.runtime_id or ()))
+                    return None
+
                 for key, count in [('{TAB}',18),('+{TAB}',12)]:
-                    identities=set()
+                    before = wait(focus_identity, 5)
+                    identities = {before}
+                    trace = {'width': width, 'key': key, 'positions': [before[1]], 'moves': 0}
+                    report.setdefault('focusTrace', []).append(trace)
                     for _ in range(count):
-                        native.type_keys(key, pause=0.01,set_foreground=False)
-                        wait(lambda: any(e.has_keyboard_focus() for e in guide().descendants()),5)
-                        identities.update(tuple(e.element_info.runtime_id) for e in guide().descendants() if e.has_keyboard_focus())
-                    assert_true(len(identities)>1,'Native Tab did not actually move keyboard focus')
+                        if ctypes.windll.user32.GetForegroundWindow() != native.handle:
+                            foreground()
+                            before = wait(focus_identity, 5)
+                        send_keys(key, pause=0.05, vk_packet=False)
+                        def changed():
+                            current = focus_identity()
+                            return current if current and current != before else None
+                        try:
+                            after = wait(changed, 5)
+                        except TimeoutError as exc:
+                            raise AssertionError(f'No focus transition in guide after {key} at {before[1]}') from exc
+                        identities.add(after)
+                        trace['positions'].append(after[1])
+                        trace['moves'] += 1
+                        before = after
+                    assert_true(len(identities)>1 and trace['moves']==count,'Native Tab did not actually move keyboard focus')
                 native.capture_as_image().save(args.output / f'UIA-first-run-{width}x{height}.png')
         case('WIN-FIRST-GEOMETRY-KEYBOARD',geometry)
         if next(c for c in report['cases'] if c['id']=='WIN-FIRST-GEOMETRY-KEYBOARD')['result']=='blocked':
