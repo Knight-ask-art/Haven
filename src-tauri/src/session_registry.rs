@@ -31,6 +31,7 @@ use haven_application::wire::{
     SubtitleTrackDto,
 };
 use haven_common::{AppError, ErrorKind, UtcMillis};
+use haven_infrastructure::pdf_snapshot::PdfSessionSnapshot;
 
 pub(crate) const MAX_CONCURRENT_COMIC_PAGE_READS: usize = 4;
 /// Runtime sessions are short-lived capabilities. A caller can reopen a
@@ -50,6 +51,7 @@ struct RegistryState {
 }
 
 struct SessionRecord {
+    pdf_snapshot: Option<Arc<PdfSessionSnapshot>>,
     prepared: PreparedSession,
     owner_webview_label: String,
     owner_window_label: String,
@@ -96,6 +98,7 @@ struct ComicGrant {
 /// changed path after authorization.
 #[derive(Debug)]
 pub(crate) struct VerifiedSessionFile {
+    pub(crate) pdf_snapshot: Option<Arc<PdfSessionSnapshot>>,
     pub(crate) prepared: PreparedSession,
     pub(crate) file: File,
 }
@@ -243,6 +246,14 @@ impl SessionRegistry {
         state.sessions.insert(
             id.clone(),
             SessionRecord {
+                // Allocate only the session-local slot. The first authorized
+                // GET computes the index after the registry lock is released.
+                pdf_snapshot: (prepared.engine == SessionEngineDto::Reader
+                    && prepared.source == PreparedSessionSource::Local
+                    && prepared.canonical_file.as_deref().is_some_and(|path| {
+                        crate::resource_protocol::mime_for_path(path) == "application/pdf"
+                    }))
+                .then(|| Arc::new(PdfSessionSnapshot::new(prepared.resource_id))),
                 prepared,
                 owner_webview_label,
                 owner_window_label,
@@ -324,7 +335,7 @@ impl SessionRegistry {
         owner_webview_label: &str,
     ) -> Result<ComicPageManifestDto, AppError> {
         let mut state = self.write_state()?;
-        let (media_item_id, prepared_pages) = {
+        let (media_item_id, prepared_pages, can_preload_locally) = {
             let record = state
                 .sessions
                 .get(id)
@@ -343,7 +354,11 @@ impl SessionRegistry {
                 .comic_pages
                 .clone()
                 .ok_or_else(format_unsupported)?;
-            (record.prepared.media_item_id.clone(), pages)
+            (
+                record.prepared.media_item_id.clone(),
+                pages,
+                matches!(&record.prepared.source, PreparedSessionSource::Local),
+            )
         };
 
         let page_count = u32::try_from(prepared_pages.len()).map_err(|_| format_unsupported())?;
@@ -388,6 +403,7 @@ impl SessionRegistry {
             session_id: id.to_owned(),
             media_item_id,
             page_count,
+            can_preload_locally: Some(can_preload_locally),
             pages,
         };
         for (grant_id, page_index) in &grants {
@@ -414,6 +430,76 @@ impl SessionRegistry {
     ) -> Result<VerifiedComicPage, AppError> {
         let state = self.read_state()?;
         verified_comic_page(&state, grant_id, owner_webview_label)
+    }
+
+    /// Resolve a manifest page back to its owner-bound grant without accepting
+    /// a client supplied URI/grant. Used by the local page reuse validator.
+    pub(crate) fn lookup_comic_page_by_identity(
+        &self,
+        session_id: &str,
+        page_id: &str,
+        grant_id: &str,
+        owner_webview_label: &str,
+    ) -> Result<(String, VerifiedComicPage), AppError> {
+        let state = self.read_state()?;
+        let record = state
+            .sessions
+            .get(session_id)
+            .filter(|record| {
+                record.owner_webview_label == owner_webview_label && !record.is_expired()
+            })
+            .ok_or_else(resource_not_found)?;
+        if record.prepared.engine != SessionEngineDto::Comic {
+            return Err(format_unsupported());
+        }
+        let manifest = record
+            .comic_manifest
+            .as_ref()
+            .ok_or_else(resource_not_found)?;
+        let projected = manifest
+            .dto
+            .pages
+            .iter()
+            .find(|page| page.page_id == page_id)
+            .filter(|page| page.availability == ComicPageAvailabilityDto::Ready)
+            .ok_or_else(resource_not_found)?;
+        let content_uri = projected
+            .content_uri
+            .as_deref()
+            .ok_or_else(resource_not_found)?;
+        let uri_grant_id = content_uri
+            .strip_prefix("haven-resource://comic-page/")
+            .ok_or_else(resource_not_found)?;
+        let parsed_grant = uuid::Uuid::parse_str(grant_id).map_err(|_| resource_not_found())?;
+        if parsed_grant.to_string() != grant_id
+            || uri_grant_id != grant_id
+            || Self::comic_page_uri(grant_id) != content_uri
+        {
+            return Err(resource_not_found());
+        }
+        let grant = state
+            .grants
+            .get(grant_id)
+            .filter(|grant| {
+                grant.session_id == session_id && grant.page_index == projected.page_index as usize
+            })
+            .ok_or_else(resource_not_found)?;
+        let page = record
+            .prepared
+            .comic_pages
+            .as_ref()
+            .and_then(|pages| pages.get(grant.page_index))
+            .filter(|page| page.availability == PreparedComicPageAvailability::Ready)
+            .cloned()
+            .ok_or_else(resource_not_found)?;
+        Ok((
+            grant_id.to_owned(),
+            VerifiedComicPage {
+                session_id: session_id.to_owned(),
+                prepared: comic_session_snapshot(&record.prepared),
+                page,
+            },
+        ))
     }
 
     /// Replace the server-side prepared page facts for an owner-bound Comic
@@ -638,8 +724,10 @@ impl SessionRegistry {
         {
             return Err(policy_denied("资源路径校验失败"));
         }
-        let handle = File::open(&file).map_err(|_| resource_unavailable())?;
+        let handle = haven_infrastructure::local_file::open_session_file(&root, &file)
+            .map_err(|_| resource_unavailable())?;
         Ok(VerifiedSession::Local(VerifiedSessionFile {
+            pdf_snapshot: record.pdf_snapshot.clone(),
             prepared: prepared.clone(),
             file: handle,
         }))
@@ -685,7 +773,8 @@ impl SessionRegistry {
         {
             return Err(policy_denied("字幕资源路径校验失败"));
         }
-        let handle = File::open(&file).map_err(|_| resource_unavailable())?;
+        let handle = haven_infrastructure::local_file::open_session_file(&root, &file)
+            .map_err(|_| resource_unavailable())?;
         Ok(VerifiedSubtitleFile {
             track,
             file: handle,
@@ -809,7 +898,7 @@ fn unique_uuid(mut exists: impl FnMut(&str) -> bool) -> String {
     }
 }
 
-fn resource_not_found() -> AppError {
+pub(crate) fn resource_not_found() -> AppError {
     AppError::new(
         "RESOURCE_NOT_FOUND",
         ErrorKind::NotFound,
@@ -915,6 +1004,12 @@ mod tests {
         prepared.engine = SessionEngineDto::Comic;
         prepared.media_type = MediaType::Comic;
         prepared.resource_type = ResourceType::ComicArchive;
+        let snapshot =
+            std::sync::Arc::new(haven_application::services::session::LocalContentSnapshot {
+                size: 3,
+                revision: None,
+                blocks: Box::new([[1; 32]]),
+            });
         prepared.comic_pages = Some(vec![
             PreparedComicPage {
                 availability: PreparedComicPageAvailability::Ready,
@@ -925,8 +1020,7 @@ mod tests {
                     crc32: 1,
                     compressed_size: 3,
                     uncompressed_size: 3,
-                    source_size: 3,
-                    source_sha256: [1; 32],
+                    snapshot: snapshot.clone(),
                 },
             },
             PreparedComicPage {
@@ -938,8 +1032,7 @@ mod tests {
                     crc32: 2,
                     compressed_size: 0,
                     uncompressed_size: 0,
-                    source_size: 3,
-                    source_sha256: [1; 32],
+                    snapshot: snapshot.clone(),
                 },
             },
             PreparedComicPage {
@@ -951,8 +1044,7 @@ mod tests {
                     crc32: 3,
                     compressed_size: 3,
                     uncompressed_size: 3,
-                    source_size: 3,
-                    source_sha256: [1; 32],
+                    snapshot: snapshot.clone(),
                 },
             },
             PreparedComicPage {
@@ -964,8 +1056,7 @@ mod tests {
                     crc32: 4,
                     compressed_size: 3,
                     uncompressed_size: 3,
-                    source_size: 3,
-                    source_sha256: [1; 32],
+                    snapshot: snapshot.clone(),
                 },
             },
         ]);
@@ -1065,6 +1156,7 @@ mod tests {
         let first = registry.comic_manifest(&id, "main").unwrap();
         let second = registry.comic_manifest(&id, "main").unwrap();
         assert_eq!(first, second);
+        assert_eq!(first.can_preload_locally, Some(true));
         assert_eq!(first.page_count, 4);
         assert_eq!(first.pages[0].page_index, 0);
         assert_eq!(first.pages[1].page_index, 1);
@@ -1106,6 +1198,86 @@ mod tests {
                 .code()
                 .as_str(),
             "RESOURCE_NOT_FOUND"
+        );
+    }
+
+    #[test]
+    fn comic_page_identity_lookup_binds_session_page_window_and_revocation() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("chapter.cbz");
+        std::fs::write(&file, b"zip").unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let file = std::fs::canonicalize(file).unwrap();
+        let registry = SessionRegistry::new();
+        let session_id = registry
+            .register(comic_prepared(root, file), "main".into(), "window-a".into())
+            .unwrap();
+        let manifest = registry.comic_manifest(&session_id, "main").unwrap();
+        let ready_page = manifest
+            .pages
+            .iter()
+            .find(|page| page.content_uri.is_some())
+            .unwrap();
+        let other_ready_page = manifest
+            .pages
+            .iter()
+            .filter(|page| page.content_uri.is_some())
+            .nth(1)
+            .unwrap();
+        let other_grant_id = grant_id(other_ready_page.content_uri.as_deref().unwrap());
+        let grant_id = grant_id(ready_page.content_uri.as_deref().unwrap());
+
+        let (resolved_grant, verified) = registry
+            .lookup_comic_page_by_identity(&session_id, &ready_page.page_id, &grant_id, "main")
+            .unwrap();
+        assert_eq!(resolved_grant, grant_id);
+        assert_eq!(
+            verified.page,
+            registry.lookup_comic_page(&grant_id, "main").unwrap().page
+        );
+        assert!(registry
+            .lookup_comic_page_by_identity(&session_id, &ready_page.page_id, &grant_id, "side")
+            .is_err());
+        assert!(
+            registry
+                .lookup_comic_page_by_identity(
+                    &session_id,
+                    &other_ready_page.page_id,
+                    &grant_id,
+                    "main"
+                )
+                .is_err(),
+            "a grant for a different page must be rejected"
+        );
+        assert!(registry
+            .lookup_comic_page_by_identity(
+                &session_id,
+                &other_ready_page.page_id,
+                &other_grant_id,
+                "main"
+            )
+            .is_ok());
+        assert!(registry
+            .lookup_comic_page_by_identity(&session_id, "not-a-page", &grant_id, "main")
+            .is_err());
+        assert!(
+            registry
+                .lookup_comic_page_by_identity(
+                    &session_id,
+                    &manifest.pages[1].page_id,
+                    &grant_id,
+                    "main"
+                )
+                .is_err(),
+            "unavailable pages must not resolve to a grant"
+        );
+
+        registry.remove_for_owner(&session_id, "main").unwrap();
+        assert!(
+            registry
+                .lookup_comic_page_by_identity(&session_id, &ready_page.page_id, &grant_id, "main")
+                .is_err(),
+            "closed sessions must revoke page reuse validation"
         );
     }
 

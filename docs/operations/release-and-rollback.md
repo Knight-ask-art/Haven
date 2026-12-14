@@ -11,6 +11,8 @@ review_after: 2026-12-20
 
 # Release and Rollback
 
+See the [Windows library recovery guide](windows-library-recovery.md) for the installed database location, snapshot verification and safe restoration to a fresh destination.
+
 ## Release evidence
 
 A release candidate is tied to one immutable commit and must identify:

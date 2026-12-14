@@ -92,6 +92,30 @@ describe("subtitle track runtime", () => {
     expect(createObjectURL).not.toHaveBeenCalled()
   })
 
+  it("reports partial normalization separately from a safe warning", async () => {
+    const runtime = new SubtitleTrackRuntime({
+      createObjectURL: () => "blob:partial",
+      revokeObjectURL: vi.fn(),
+    })
+    const partial = await runtime.load(firstTrack, async () => payload([
+      "1",
+      "00:00:00,000 --> 00:00:01,000",
+      "valid cue",
+      "",
+      "2",
+      "bad timing",
+      "unreadable cue",
+    ].join("\n")))
+    expect(partial).toMatchObject({ status: "ready", partial: true, asset: { cueCount: 1 } })
+
+    const safeWarning = await runtime.load(firstTrack, async () => payload([
+      "1",
+      "00:00:00,000 --> 00:00:01,000",
+      "<script>safe as escaped text</script>",
+    ].join("\n")))
+    expect(safeWarning).toMatchObject({ status: "ready", partial: false, asset: { cueCount: 1 } })
+  })
+
   it("aborts the active request and makes its completion stale when cleared", async () => {
     let resolveResource: ((value: { bytes: ArrayBuffer; contentType: string }) => void) | undefined
     let requestSignal: AbortSignal | undefined

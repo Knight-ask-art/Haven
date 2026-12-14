@@ -685,9 +685,24 @@ impl LocalDownloadRunner {
         }
         if let Some(error) = failure {
             // Worker 错误只影响任务状态；错误详情不写日志，避免把本地路径带出。
-            self.fail_task(task_id).await;
-            if let Ok(Some(task)) = self.repos.download.get(task_id).await {
-                self.events.emit_task(&task, Some(error.code));
+            match self.repos.download.fail_running(task_id, error.code) {
+                Ok(Some(task)) => self.events.emit_task(&task, task.failure_code.as_deref()),
+                Ok(None) => {} // A concurrent user action already owns the state.
+                Err(_) => {
+                    // No raw SQLite or filesystem error is exposed.
+                    eprintln!("DOWNLOAD_FAILURE_STATE_WRITE_FAILED");
+                    if let Ok(Some(task)) = self.repos.download.get(task_id).await
+                        && matches!(
+                            task.state,
+                            DownloadState::Resolving
+                                | DownloadState::Downloading
+                                | DownloadState::Verifying
+                        )
+                    {
+                        self.events
+                            .emit_task(&task, Some("DOWNLOAD_FAILURE_STATE_WRITE_FAILED"));
+                    }
+                }
             }
         } else if let Ok(Some(task)) = self.repos.download.get(task_id).await {
             self.events.emit_task(&task, None);
@@ -1733,24 +1748,6 @@ impl LocalDownloadRunner {
         false
     }
 
-    async fn fail_task(&self, task_id: DownloadTaskId) {
-        for state in [
-            DownloadState::Resolving,
-            DownloadState::Downloading,
-            DownloadState::Verifying,
-        ] {
-            if self
-                .repos
-                .download
-                .compare_and_set_state(task_id, state, DownloadState::Failed)
-                .await
-                .unwrap_or(false)
-            {
-                break;
-            }
-        }
-    }
-
     async fn discard_idle_partial(&self, task: &DownloadTask) -> Result<(), AppError> {
         let Some(current) = self.repos.download.get(task.id).await? else {
             return Ok(());
@@ -2419,6 +2416,7 @@ mod tests {
             retry_count: 0,
             not_before: None,
             resumable: None,
+            failure_code: None,
         }
     }
 
@@ -2988,6 +2986,7 @@ mod tests {
             retry_count: 0,
             not_before: None,
             resumable: None,
+            failure_code: None,
         };
         repos.download.save(&task).await.unwrap();
 
@@ -3440,6 +3439,7 @@ mod tests {
             retry_count: 0,
             not_before: None,
             resumable: None,
+            failure_code: None,
         };
         repos.download.save(&task).await.unwrap();
         // Keep the database handle for tests that need to inject a precise
@@ -3663,6 +3663,10 @@ mod tests {
         runner.run(task.id).await;
         let failed = repos.download.get(task.id).await.unwrap().unwrap();
         assert_eq!(failed.state, DownloadState::Failed);
+        assert_eq!(
+            failed.failure_code.as_deref(),
+            Some("DOWNLOAD_SOURCE_UNAVAILABLE")
+        );
         let expected_dir = target_root.path().join("articles");
         assert!(!expected_dir.join(format!("{}.part", task.id)).exists());
         assert_eq!(
@@ -4069,6 +4073,7 @@ mod tests {
             retry_count: 0,
             not_before: None,
             resumable: None,
+            failure_code: None,
         };
         let task_a = DownloadTaskId::new();
         let task_b = DownloadTaskId::new();

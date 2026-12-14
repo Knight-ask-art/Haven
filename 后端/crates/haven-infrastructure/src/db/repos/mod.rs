@@ -625,6 +625,17 @@ impl haven_domain::contracts::HistoryRepository for SqliteRepositories {
     ) -> Result<Vec<haven_domain::entities::HistoryEntry>, haven_common::AppError> {
         self.history.recent_page(limit, offset).await
     }
+    async fn recent_cursor(
+        &self,
+        limit: u32,
+        last_active_at: haven_common::UtcMillis,
+        id: haven_domain::ids::HistoryEntryId,
+        direction: haven_domain::contracts::HistoryPageDirection,
+    ) -> Result<Vec<haven_domain::entities::HistoryEntry>, haven_common::AppError> {
+        self.history
+            .recent_cursor(limit, last_active_at, id, direction)
+            .await
+    }
     async fn clear_all(&self) -> Result<(), haven_common::AppError> {
         self.history.clear_all().await
     }
@@ -1056,6 +1067,14 @@ impl haven_domain::contracts::DownloadRepository for SqliteRepositories {
         offset: u32,
     ) -> Result<Vec<haven_domain::entities::DownloadTask>, haven_common::AppError> {
         self.download.list(limit, offset).await
+    }
+    async fn list_before(
+        &self,
+        limit: u32,
+        created_at: haven_common::UtcMillis,
+        id: haven_domain::ids::DownloadTaskId,
+    ) -> Result<Vec<haven_domain::entities::DownloadTask>, haven_common::AppError> {
+        self.download.list_before(limit, created_at, id).await
     }
     async fn find_active(
         &self,

@@ -9,6 +9,7 @@ describe("trending gateway", () => {
   it("fails closed for external poster URLs", () => {
     const result = normalizeTrendingBoards({
       schemaVersion: 1,
+      staleCache: true, lastRefreshedAt: 1234, refreshWarning: "来源暂不可用",
       boards: [
         {
           boardId: "anime",
@@ -28,11 +29,14 @@ describe("trending gateway", () => {
       ],
     })
     expect(result.boards[0]?.items[0]?.posterUri).toBeNull()
+    expect(result.staleCache).toBe(true)
+    expect(result.refreshWarning).toBe("来源暂不可用")
   })
 
   it("keeps controlled artwork identities and partial boards", () => {
     const result = normalizeTrendingBoards({
       schemaVersion: 1,
+      staleCache: false, lastRefreshedAt: null, refreshWarning: null,
       boards: [
         {
           boardId: "cn_drama",

@@ -4,4 +4,16 @@ import type { TrendingBoardDto } from "./TrendingBoardDto";
 /**
  * `trending_boards_get` 响应（schemaVersion 1，空榜返回 []）。
  */
-export type TrendingBoardsDto = { schemaVersion: 1, boards: Array<TrendingBoardDto>, };
+export type TrendingBoardsDto = { schemaVersion: 1, boards: Array<TrendingBoardDto>, 
+/**
+ * Backend-confirmed cache state; clients must not infer it from age.
+ */
+staleCache: boolean, 
+/**
+ * Unix milliseconds from the newest board included in this snapshot.
+ */
+lastRefreshedAt: number | null, 
+/**
+ * Safe, user-readable reason when refresh returned a stale snapshot.
+ */
+refreshWarning: string | null, };

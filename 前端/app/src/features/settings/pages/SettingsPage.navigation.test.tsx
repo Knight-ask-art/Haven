@@ -2,7 +2,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { StrictMode } from "react"
 import { MemoryRouter, Route, Routes } from "react-router"
-import { afterEach, describe, expect, it } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 import { SettingsPage } from "./SettingsPage"
 import { SETTINGS_REGISTRY } from "../lib/settings-registry"
 
@@ -14,6 +14,19 @@ function renderSettings(initialEntry = "/settings/reading") {
 }
 
 describe("设置搜索到表单的真实页面路径", () => {
+  it("切换设置分区时从新分区顶部开始", async () => {
+    renderSettings("/settings/reading")
+    const content = document.querySelector(".settings-scrollbar-hidden") as HTMLElement
+    content.scrollTo = vi.fn(({ top }) => { content.scrollTop = top })
+    const scrollTo = vi.mocked(content.scrollTo)
+    content.scrollTop = 720
+
+    fireEvent.click(screen.getByRole("button", { name: /^外观/ }))
+
+    await waitFor(() => expect(content.scrollTop).toBe(0))
+    expect(scrollTo).toHaveBeenCalledWith({ top: 0, behavior: "auto" })
+  })
+
   it.each(SETTINGS_REGISTRY.filter((entry) => entry.id !== "ai"))("$id 的所有可搜索能力都有真实定位锚点", async (entry) => {
     const view = renderSettings(`/settings/${entry.id}`)
     await waitFor(() => {

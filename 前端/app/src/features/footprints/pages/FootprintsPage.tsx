@@ -8,7 +8,7 @@ import { ContentShelf } from "@/features/home/components/ContentShelf"
 import { HavenIcon } from "@/components/ui/haven/HavenIcon"
 import { ArtworkImage } from "@/components/ui/haven/ArtworkImage"
 import { defaultCoverCategoryForMediaType } from "@/lib/default-cover"
-import { ArrowRight, Bookmark, Heart, Trash2 } from "lucide-react"
+import { ArrowRight, Bookmark, Heart, Trash2, X } from "lucide-react"
 import type { MediaCardProps } from "@/components/ui/haven/MediaCard"
 import { setFavorite } from "@/features/media/ipc/favorite-gateway"
 import { deleteOfflineDownload, getMediaItemDownloadInfo, revealOfflineDownload, startDownloadFromProjection, subscribeDownloadEvents, type MediaItemDownloadInfo } from "@/features/downloads/ipc/download-gateway"
@@ -781,6 +781,17 @@ export function FootprintsPage() {
               重试
             </button>
           )}
+          <button
+            type="button"
+            aria-label="关闭操作提示"
+            onClick={() => {
+              setBatchActionMessage(null)
+              setHeroDownloadRefreshErrorMediaItemId(null)
+            }}
+            className="rounded-full p-1 text-white/80 transition-colors hover:bg-white/10 hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white"
+          >
+            <X aria-hidden="true" className="h-4 w-4" />
+          </button>
         </div>
       )}
       {unavailableMode ? (
@@ -802,6 +813,15 @@ export function FootprintsPage() {
                 title="继续"
                 items={continueShelfItems}
               />
+              {continueSliceState.kind === "loading" && <p role="status" className="px-[48px] text-sm text-muted-foreground md:px-[64px] lg:px-[96px]">正在加载继续内容…</p>}
+              {continueSliceState.kind === "empty" && <p className="px-[48px] text-sm text-muted-foreground md:px-[64px] lg:px-[96px]">暂无可继续的内容。</p>}
+              {(continueSliceState.kind === "retryable_error" || continueSliceState.kind === "terminal_error") && <div role="alert" className="px-[48px] text-sm text-muted-foreground md:px-[64px] lg:px-[96px]">
+                <p>{continueSliceState.message || "继续内容加载失败"}</p>
+                {continueSliceState.canRetry && <button type="button" onClick={() => void loadContinue()} className="mt-3 font-semibold text-foreground underline">重试加载继续内容</button>}
+              </div>}
+              {continueSliceState.kind === "offline_partial" && <p role="status" className="px-[48px] text-sm text-muted-foreground md:px-[64px] lg:px-[96px]">
+                {continueSliceState.message || "部分继续内容暂时不可用"}{continueError && continueSliceState.canRetry && <> <button type="button" onClick={() => void loadContinue()} className="font-semibold text-foreground underline">重试更新</button></>}
+              </p>}
             </div>
             <div data-slice-state={recentSliceState.kind} aria-busy={recentSliceState.kind === "loading"}>
               <ContentShelf
@@ -813,6 +833,15 @@ export function FootprintsPage() {
                   </Link>
                 }
               />
+              {recentSliceState.kind === "loading" && <p role="status" className="px-[48px] text-sm text-muted-foreground md:px-[64px] lg:px-[96px]">正在加载最近活动…</p>}
+              {recentSliceState.kind === "empty" && <p className="px-[48px] text-sm text-muted-foreground md:px-[64px] lg:px-[96px]">暂无最近活动。</p>}
+              {(recentSliceState.kind === "retryable_error" || recentSliceState.kind === "terminal_error") && <div role="alert" className="px-[48px] text-sm text-muted-foreground md:px-[64px] lg:px-[96px]">
+                <p>{recentSliceState.message || "最近活动加载失败"}</p>
+                {recentSliceState.canRetry && <button type="button" onClick={() => void loadRecent()} className="mt-3 font-semibold text-foreground underline">重试加载最近活动</button>}
+              </div>}
+              {recentSliceState.kind === "offline_partial" && <p role="status" className="px-[48px] text-sm text-muted-foreground md:px-[64px] lg:px-[96px]">
+                {recentSliceState.message || "部分最近活动暂时不可用"}{recentError && recentSliceState.canRetry && <> <button type="button" onClick={() => void loadRecent()} className="font-semibold text-foreground underline">重试更新</button></>}
+              </p>}
             </div>
 
             <section className="flex flex-col gap-5">

@@ -27,5 +27,8 @@ export function resolveBookReaderHeaderContext({
     return `读取失败 · ${contentErrorMessage.trim()}`
   }
   if (contentStatus === "loading") return "正在读取文本…"
-  return currentChapterTitle?.trim() || "正在准备内容"
+  if (contentStatus === "pdf_ready") return "PDF 文档"
+  if (contentStatus === "empty") return "暂无可读内容"
+  if (contentStatus === "terminal_error" || contentStatus === "retryable_error") return "读取失败"
+  return currentChapterTitle?.trim() || (contentStatus === "ready" ? "正文" : "正在准备内容")
 }

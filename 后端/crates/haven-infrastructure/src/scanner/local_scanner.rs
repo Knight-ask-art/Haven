@@ -72,6 +72,14 @@ pub struct ScanReport {
     pub errors: u64,
 }
 
+#[derive(Default)]
+struct ScanObservations {
+    // Include pruned directories, skipped files, links and all image pages.
+    paths: std::collections::HashSet<String>,
+    // A registered directory can still exist after losing its last page.
+    empty_image_sequences: std::collections::HashSet<String>,
+}
+
 /// 本地媒体库扫描器。
 pub struct LocalLibraryScanner {
     db: Arc<Db>,
@@ -243,6 +251,52 @@ impl LocalLibraryScanner {
         // D1：扫描开始快照（一次读，不跨 IO 持锁）——用于结束后 Missing 协调与改名匹配。
         let snapshot = self.snapshot_local_resources(storage_id)?;
         let series = super::series::is_series_location(&self.db.lock(), storage_id)?;
+        let mut overlapping_locations = self.snapshot_overlapping_local_roots(storage_id, &root)?;
+        overlapping_locations.sort_by_key(|(id, _, _)| id.to_string());
+        if let Some((other_id, other_name, other_root)) = overlapping_locations
+            .iter()
+            .find(|(_, _, other_root)| same_path_identity(other_root, &root))
+        {
+            if other_id.to_string() < storage_id.to_string() {
+                if let Some(o) = observer {
+                    o.on_warning(
+                        format!(
+                            "存在同路径绑定“{}”（目录名“{}”）；按稳定顺序由该绑定负责扫描，本位置及已有记录均保留",
+                            other_name,
+                            file_name(other_root)
+                        ),
+                        to_progress(&report, None),
+                    );
+                }
+                return Ok(report);
+            }
+            if let Some(o) = observer {
+                o.on_warning(
+                    format!(
+                        "存在同路径绑定“{}”（目录名“{}”）；本位置按稳定顺序负责扫描，另一绑定及已有记录均保留",
+                        other_name,
+                        file_name(other_root)
+                    ),
+                    to_progress(&report, None),
+                );
+            }
+        }
+        let child_roots: Vec<_> = overlapping_locations
+            .into_iter()
+            .filter(|(_, _, other_root)| resolve_under_root(&root, other_root).is_some())
+            .collect();
+        if let Some(o) = observer {
+            for (_, display_name, child_root) in &child_roots {
+                o.on_warning(
+                    format!(
+                        "为避免重复入库，跳过已单独登记的位置“{}”（目录名“{}”）子树；该范围已有记录不会被自动清除",
+                        display_name,
+                        file_name(child_root)
+                    ),
+                    to_progress(&report, None),
+                );
+            }
+        }
         let mut slots = std::collections::HashMap::new();
         // 阶段事件（契约 §14.4）：枚举与指纹交错，写入在完整清单之后进行，
         // Detecting/Fingerprinting 是单文件内的子阶段——若按文件发阶段事件，
@@ -260,16 +314,33 @@ impl LocalLibraryScanner {
                 // Keep lexical candidates for comparison only. A blocked old
                 // path can defer a new identity, but can never be read/reused.
                 ResourceLocator::LocalPath { path } => {
-                    in_lexical_scan_scope(&root, Path::new(path))
+                    (in_lexical_scan_scope(&root, Path::new(path))
+                        || (r.resource_type == haven_domain::enums::ResourceType::ImageSequence
+                            && same_path_identity(&root, Path::new(path))))
+                        && !child_roots
+                            .iter()
+                            .any(|(_, _, child_root)| path_is_within(child_root, Path::new(path)))
                 }
                 _ => false,
             })
             .collect();
+        // Page numbering and the absence of subfolders are discovery rules
+        // only. A registered sequence stays readable while any page remains.
+        let known_sequences: std::collections::HashSet<String> = root_candidates
+            .iter()
+            .filter_map(|resource| match &resource.locator {
+                ResourceLocator::LocalPath { path }
+                    if resource.resource_type
+                        == haven_domain::enums::ResourceType::ImageSequence =>
+                {
+                    Some(observation_key(Path::new(path)))
+                }
+                _ => None,
+            })
+            .collect();
         // D1：是否完整观察（无取消、无令观察不确定的枚举或读取失败）。
         let mut scan_complete = true;
-        // D1：所有实际访问到的条目身份（含剪枝目录、临时文件、未知扩展名、符号链接、
-        // 图片页文件）——这些路径绝不能被标记 Missing。
-        let mut observed: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut observations = ScanObservations::default();
         // D1：推迟写入的新条目（Existing Match 未命中且暂不能断定是否改名/复制）。
         let mut deferred: Vec<(PathBuf, PreparedEntry)> = Vec::new();
         for entry in WalkDir::new(&root)
@@ -279,7 +350,13 @@ impl LocalLibraryScanner {
             // 根目录自身（depth 0）永不剪枝——即使存储根目录名恰好是临时样式；
             // 出错条目交给下面的错误分支计数与上报。
             .into_iter()
-            .filter_entry(|entry| entry.depth() == 0 || !is_pruned_directory(entry))
+            .filter_entry(|entry| {
+                entry.depth() == 0
+                    || (!is_pruned_directory(entry)
+                        && !child_roots
+                            .iter()
+                            .any(|(_, _, child_root)| path_is_within(child_root, entry.path())))
+            })
         {
             // 协作式取消（端口契约）：文件边界检查；取消时返回 Ok，已索引部分保留。
             if observer.is_some_and(|o| o.is_cancelled()) {
@@ -303,7 +380,7 @@ impl LocalLibraryScanner {
                 }
             };
             // D1：条目已被访问（含被剪枝的目录本身）→ 其路径不是缺失证据。
-            observed.insert(observation_key(entry.path()));
+            observations.paths.insert(observation_key(entry.path()));
             // 符号链接显式上报（follow_links(false) 下不遍历）：链接组织的目录
             // 此前会被静默扫成"0 条目 Completed"，无从排查（审查 P2-1）。
             // C-06：仅上报条目名，不携带本地路径。
@@ -338,19 +415,27 @@ impl LocalLibraryScanner {
                     }
                 }
             } else if entry.file_type().is_dir() {
-                // 存储根目录只负责容纳资源，不能因为根目录下直接放了图片就把
-                // 整个媒体库登记成一个漫画资源。隐藏/临时目录也不作为来源。
-                if series || entry.depth() == 0 || is_temporary(path) {
+                // A selected root may be a comic only when its direct images
+                // use an explicit page-number sequence. Other roots remain
+                // containers so a few cover images are not a comic import.
+                if series || (entry.depth() > 0 && is_temporary(path)) {
                     continue;
                 }
-                match detect_image_sequence_directory(path) {
+                let key = observation_key(path);
+                let known_sequence = known_sequences.contains(&key);
+                match detect_image_sequence_directory(path, entry.depth() == 0 && !known_sequence) {
                     Ok(Some(detected)) => {
                         report.files_seen += 1;
                         // D1：图片页文件本身绝不作为独立资源或缺失候选。
-                        observe_image_sequence_pages(path, &mut observed);
+                        observe_image_sequence_pages(path, &mut observations.paths);
                         detected
                     }
-                    Ok(None) => continue,
+                    Ok(None) => {
+                        if known_sequence {
+                            observations.empty_image_sequences.insert(key);
+                        }
+                        continue;
+                    }
                     Err(e) if is_file_level_error(&e) => {
                         report.errors += 1;
                         scan_complete = false;
@@ -462,7 +547,8 @@ impl LocalLibraryScanner {
         // Only a complete scan can establish a unique rename. Incomplete scans
         // may still import unrelated paths, but must not turn a credible rename
         // into a permanent second identity before the next complete scan.
-        let rename_plan = plan_rename_reuse(&root, &root_candidates, &deferred, &observed);
+        let rename_plan =
+            plan_rename_reuse(&root, &root_candidates, &deferred, &observations.paths);
         // Ordinary writes can reveal a late file error. Finish them before
         // changing any old identity, even if the filesystem enumerated a
         // planned rename first. Within each group retain enumeration order.
@@ -634,7 +720,7 @@ impl LocalLibraryScanner {
                 storage_id,
                 &root,
                 &root_candidates,
-                &observed,
+                &observations,
                 observer,
             )
             .await?;
@@ -666,6 +752,48 @@ impl LocalLibraryScanner {
             .map_err(map_db_error("查询存储位置资源快照失败"))?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(map_db_error("读取存储位置资源快照失败"))
+    }
+
+    /// Legacy bindings may overlap. Return only exact or descendant local
+    /// roots so a parent scan can prune separately owned subtrees safely.
+    fn snapshot_overlapping_local_roots(
+        &self,
+        storage_id: StorageLocationId,
+        root: &Path,
+    ) -> Result<Vec<(StorageLocationId, String, PathBuf)>, AppError> {
+        let conn = self.db.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, display_name, root_ref FROM storage_locations
+                 WHERE provider_type = 'local' AND id <> ?1",
+            )
+            .map_err(map_db_error("查询重叠本地位置失败"))?;
+        let rows = stmt
+            .query_map([storage_id.to_string()], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(map_db_error("读取重叠本地位置失败"))?;
+        let mut overlapping = Vec::new();
+        for row in rows {
+            let (id, name, path) = row.map_err(map_db_error("读取重叠本地位置失败"))?;
+            let path = PathBuf::from(path);
+            if same_path_identity(&path, root) || resolve_under_root(root, &path).is_some() {
+                let id = id.parse().map_err(|_| {
+                    AppError::new(
+                        "DATABASE_ERROR",
+                        haven_common::ErrorKind::Internal,
+                        "重叠存储位置标识无效",
+                        false,
+                    )
+                })?;
+                overlapping.push((id, name, path));
+            }
+        }
+        Ok(overlapping)
     }
 
     /// D1：只读的索引准备阶段（metadata / 类型校验 / EPUB 校验 / 指纹 / 全量哈希 /
@@ -1230,9 +1358,13 @@ impl LocalLibraryScanner {
         storage_id: StorageLocationId,
         root: &Path,
         candidates: &[Resource],
-        observed: &std::collections::HashSet<String>,
+        observations: &ScanObservations,
         observer: Option<&dyn ScanObserver>,
     ) -> Result<(), AppError> {
+        let ScanObservations {
+            paths: observed,
+            empty_image_sequences,
+        } = observations;
         let mut absent: Vec<Resource> = Vec::new();
         for candidate in candidates {
             let ResourceLocator::LocalPath { path } = &candidate.locator else {
@@ -1243,11 +1375,22 @@ impl LocalLibraryScanner {
             }
             // 未被观察才可能是缺失；规范化身份比较（Windows 大小写 + 分隔符）。
             let identity = observation_key(Path::new(path));
-            if observed.contains(&identity) {
+            let confirmed_empty_image_sequence = candidate.resource_type
+                == haven_domain::enums::ResourceType::ImageSequence
+                && empty_image_sequences.contains(&identity);
+            if observed.contains(&identity) && !confirmed_empty_image_sequence {
                 continue;
             }
             match probe_local_scan_path(root, Path::new(path)) {
                 ScanPathProbe::Missing => absent.push(candidate.clone()),
+                ScanPathProbe::Present(meta) if confirmed_empty_image_sequence && meta.is_dir() => {
+                    match detect_image_sequence_directory(Path::new(path), false) {
+                        Ok(None) => absent.push(candidate.clone()),
+                        // The directory changed since enumeration or became unreadable.
+                        // Keep availability unchanged for this full scan.
+                        Ok(Some(_)) | Err(_) => return Ok(()),
+                    }
+                }
                 ScanPathProbe::Present(_) | ScanPathProbe::Blocked => {}
                 // 权限/其它错误：无法证明不存在 → 整次协调放弃。
                 ScanPathProbe::Unavailable(_) => return Ok(()),
@@ -1297,6 +1440,18 @@ impl LocalLibraryScanner {
                 }
                 match probe_local_scan_path(root, Path::new(fresh_path)) {
                     ScanPathProbe::Missing => updates.push(fresh),
+                    ScanPathProbe::Present(meta)
+                        if fresh.resource_type
+                            == haven_domain::enums::ResourceType::ImageSequence
+                            && empty_image_sequences
+                                .contains(&observation_key(Path::new(fresh_path)))
+                            && meta.is_dir() =>
+                    {
+                        match detect_image_sequence_directory(Path::new(fresh_path), false) {
+                            Ok(None) => updates.push(fresh),
+                            Ok(Some(_)) | Err(_) => return Ok(()),
+                        }
+                    }
                     ScanPathProbe::Present(_) | ScanPathProbe::Blocked => {}
                     ScanPathProbe::Unavailable(_) => return Ok(()),
                 }
@@ -1516,20 +1671,16 @@ async fn full_hash_off_thread(
 /// 大小复核；扫描阶段不读取图片正文，也不把目录下的任意文件当作漫画页面。
 fn detect_image_sequence_directory(
     path: &Path,
+    require_numbered_pages: bool,
 ) -> Result<Option<crate::scanner::detect::DetectResult>, AppError> {
-    let Ok(entries) = fs::read_dir(path) else {
-        // WalkDir 会在后续枚举阶段报告不可读目录。这里不重复制造一个资源，
-        // 以便单个目录权限问题继续隔离，不影响同一存储位置的其他条目。
-        return Ok(None);
-    };
+    let entries = fs::read_dir(path).map_err(scan_directory_read_error)?;
+    let mut supported_images = Vec::new();
+    let mut contains_subdirectory = false;
     for entry in entries {
-        let Ok(entry) = entry else {
-            continue;
-        };
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
+        let entry = entry.map_err(scan_directory_read_error)?;
+        let file_type = entry.file_type().map_err(scan_directory_read_error)?;
         if !file_type.is_file() {
+            contains_subdirectory |= file_type.is_dir() || file_type.is_symlink();
             continue;
         }
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -1537,14 +1688,57 @@ fn detect_image_sequence_directory(
             continue;
         }
         if is_supported_image_file_name(&name) {
-            let title = path
-                .file_name()
-                .map(|value| value.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            return Ok(Some(detect_image_sequence(&title)));
+            supported_images.push(name);
         }
     }
-    Ok(None)
+    if require_numbered_pages
+        && (contains_subdirectory || !has_numbered_page_sequence(&supported_images))
+    {
+        return Ok(None);
+    }
+    if supported_images.is_empty() {
+        return Ok(None);
+    }
+    let title = path
+        .file_name()
+        .map(|value| value.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    Ok(Some(detect_image_sequence(&title)))
+}
+
+/// A selected library root is treated as a comic only when its images have
+/// an explicit page-number pattern, avoiding false imports of cover images.
+fn has_numbered_page_sequence(names: &[String]) -> bool {
+    fn page_number(name: &str) -> Option<u64> {
+        let stem = Path::new(name).file_stem()?.to_str()?;
+        let normalized = stem.to_ascii_lowercase();
+        let digits = normalized
+            .strip_prefix("page")
+            .or_else(|| normalized.strip_prefix('p'))
+            .unwrap_or(&normalized);
+        if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        digits.parse().ok()
+    }
+    let mut numbers: Vec<_> = names.iter().filter_map(|name| page_number(name)).collect();
+    if numbers.len() != names.len() || numbers.len() < 2 {
+        return false;
+    }
+    numbers.sort_unstable();
+    numbers
+        .windows(2)
+        .all(|pair| pair[0].checked_add(1) == Some(pair[1]))
+}
+
+fn scan_directory_read_error(error: std::io::Error) -> AppError {
+    AppError::new(
+        "SCAN_STAT_FAILED",
+        haven_common::ErrorKind::Io,
+        "读取扫描目录失败",
+        false,
+    )
+    .with_source(error)
 }
 
 /// 为图片目录构造稳定且有界的清单指纹。
@@ -1905,6 +2099,10 @@ fn in_lexical_scan_scope(root: &Path, path: &Path) -> bool {
             .any(|part| is_temporary(Path::new(part.as_os_str())))
 }
 
+fn path_is_within(root: &Path, path: &Path) -> bool {
+    same_path_identity(root, path) || resolve_under_root(root, path).is_some()
+}
+
 enum ScanPathProbe {
     Present(std::fs::Metadata),
     Missing,
@@ -1988,13 +2186,18 @@ fn non_followable(_path: &Path, metadata: &std::fs::Metadata) -> bool {
 /// particular, a missing leaf behind a non-followed link is NOT evidence of
 /// absence. The filesystem may still change between separate probes.
 fn probe_local_scan_path(root: &Path, path: &Path) -> ScanPathProbe {
-    if !in_lexical_scan_scope(root, path) {
+    if !in_lexical_scan_scope(root, path) && !same_path_identity(root, path) {
         return ScanPathProbe::Blocked;
     }
     match std::fs::symlink_metadata(root) {
         Ok(meta) if meta.is_dir() && !non_followable(root, &meta) => {}
         Ok(_) => return ScanPathProbe::Blocked,
         Err(error) => return ScanPathProbe::Unavailable(error),
+    }
+    if same_path_identity(root, path) {
+        return std::fs::symlink_metadata(root)
+            .map(ScanPathProbe::Present)
+            .unwrap_or_else(ScanPathProbe::Unavailable);
     }
     let mut cursor = root.to_path_buf();
     let mut components = path.components().skip(root.components().count()).peekable();
@@ -2448,6 +2651,10 @@ mod tests {
         std::fs::create_dir(&chapter).unwrap();
         write(&chapter, "page10.jpg", b"page ten");
         write(&chapter, "page2.png", b"page two");
+        // Scanner treats these as temporary sidecars; reader inspection must
+        // apply the same filename rule when opening the resulting resource.
+        write(&chapter, "._page1.png", b"AppleDouble metadata");
+        write(&chapter, "page3.png.part", b"partial image");
         write(&chapter, "notes.dat", b"metadata");
 
         let db = Arc::new(Db::open_in_memory().unwrap());
@@ -3918,6 +4125,224 @@ mod tests {
         assert_eq!(result.errors, 1);
         assert_eq!(result.updated, 0);
         assert_eq!(availability_of(&db, &normalize_path(&path)).0, "missing");
+    }
+
+    #[tokio::test]
+    async fn empty_registered_image_directory_becomes_missing_and_restoration_recovers_same_identity()
+     {
+        let dir = TempDir::new().unwrap();
+        let (storage_id, root) = sample_storage(&dir);
+        let chapter = root.join("本地漫画");
+        fs::create_dir(&chapter).unwrap();
+        let page = write(&chapter, "001.jpg", b"page bytes");
+        let db = Arc::new(Db::open_in_memory().unwrap());
+        let scanner = LocalLibraryScanner::new(db.clone());
+        scanner
+            .scan_storage_location(storage_id, &root)
+            .await
+            .unwrap();
+        let identity = || {
+            db.lock()
+                .query_row(
+                    "SELECT id, availability, availability_source FROM resources WHERE resource_type='image_sequence'",
+                    [],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
+                )
+                .unwrap()
+        };
+        let original = identity();
+        assert_eq!(
+            (original.1.as_str(), original.2.as_str()),
+            ("available", "user")
+        );
+
+        fs::remove_file(&page).unwrap();
+        let report = scanner
+            .scan_storage_location(storage_id, &root)
+            .await
+            .unwrap();
+        assert_eq!(report.errors, 0);
+        assert_eq!(
+            identity(),
+            (original.0.clone(), "missing".into(), "storage".into())
+        );
+        assert_eq!(table_count(&db, "resources"), 1);
+
+        write(&chapter, "001.jpg", b"page bytes");
+        let report = scanner
+            .scan_storage_location(storage_id, &root)
+            .await
+            .unwrap();
+        assert_eq!(report.errors, 0);
+        assert_eq!(report.updated, 1);
+        assert_eq!(identity(), original, "恢复页面后应恢复原资源身份与可用状态");
+    }
+
+    #[tokio::test]
+    async fn selected_comic_directory_is_scanned_as_a_single_image_sequence() {
+        let dir = TempDir::new().unwrap();
+        let (storage_id, root) = sample_storage(&dir);
+        write(&root, "001.jpg", b"page one");
+        write(&root, "002.png", b"page two");
+        let db = Arc::new(Db::open_in_memory().unwrap());
+        let scanner = LocalLibraryScanner::new(db.clone());
+
+        let report = scanner
+            .scan_storage_location(storage_id, &root)
+            .await
+            .unwrap();
+        assert_eq!((report.recognized, report.new, report.errors), (1, 1, 0));
+        assert_eq!(table_count(&db, "resources"), 1);
+        assert_eq!(
+            db.lock()
+                .query_row("SELECT resource_type FROM resources", [], |row| row
+                    .get::<_, String>(0))
+                .unwrap(),
+            "image_sequence"
+        );
+    }
+
+    #[tokio::test]
+    async fn registered_root_comic_keeps_its_identity_until_all_readable_pages_disappear() {
+        let dir = TempDir::new().unwrap();
+        let (storage_id, root) = sample_storage(&dir);
+        let first = write(&root, "001.jpg", b"first page");
+        let second = write(&root, "002.png", b"second page");
+        let db = Arc::new(Db::open_in_memory().unwrap());
+        let scanner = LocalLibraryScanner::new(db.clone());
+        let identity =
+            || {
+                db.lock().query_row(
+                "SELECT id, availability FROM resources WHERE resource_type='image_sequence'",
+                [],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            ).unwrap()
+            };
+        scanner
+            .scan_storage_location(storage_id, &root)
+            .await
+            .unwrap();
+        let original = identity();
+        assert_eq!(original.1, "available");
+
+        // The discovery heuristic for a previously unknown library root must
+        // not turn an already registered book into an empty directory.
+        let cover = write(&root, "cover.jpg", b"cover image");
+        fs::create_dir(root.join("notes")).unwrap();
+        let result = scanner
+            .scan_storage_location(storage_id, &root)
+            .await
+            .unwrap();
+        assert_eq!((result.updated, result.errors), (1, 0));
+        assert_eq!(identity(), original);
+        fs::remove_file(first).unwrap();
+        fs::remove_file(cover).unwrap();
+        scanner
+            .scan_storage_location(storage_id, &root)
+            .await
+            .unwrap();
+        assert_eq!(identity(), original, "one valid page remains");
+
+        fs::remove_file(second).unwrap();
+        scanner
+            .scan_storage_location(storage_id, &root)
+            .await
+            .unwrap();
+        assert_eq!(identity(), (original.0.clone(), "missing".into()));
+        // Reusing the filename and length with unrelated bytes must never
+        // attach a different book to the old progress or bookmarks.
+        write(&root, "002.png", b"random page");
+        let unrelated = scanner
+            .scan_storage_location(storage_id, &root)
+            .await
+            .unwrap();
+        assert_eq!((unrelated.updated, unrelated.errors), (0, 1));
+        assert_eq!(identity(), (original.0.clone(), "missing".into()));
+
+        write(&root, "002.png", b"second page");
+        let restored = scanner
+            .scan_storage_location(storage_id, &root)
+            .await
+            .unwrap();
+        assert_eq!((restored.updated, restored.errors), (1, 0));
+        assert_eq!(
+            identity(),
+            original,
+            "restoring the original page must reactivate the same resource"
+        );
+        assert_eq!(table_count(&db, "resources"), 1);
+    }
+
+    #[tokio::test]
+    async fn a_root_with_a_few_unlabeled_cover_images_is_not_guessed_as_a_comic() {
+        let dir = TempDir::new().unwrap();
+        let (storage_id, root) = sample_storage(&dir);
+        write(&root, "cover-front.jpg", b"front");
+        write(&root, "cover-back.jpg", b"back");
+        let db = Arc::new(Db::open_in_memory().unwrap());
+        let scanner = LocalLibraryScanner::new(db.clone());
+
+        let report = scanner
+            .scan_storage_location(storage_id, &root)
+            .await
+            .unwrap();
+        assert_eq!((report.recognized, report.new, report.errors), (0, 0, 0));
+        assert_eq!(table_count(&db, "resources"), 0);
+    }
+
+    #[tokio::test]
+    async fn parent_scan_prunes_legacy_child_binding_and_preserves_its_records() {
+        let dir = TempDir::new().unwrap();
+        let parent = dir.path().join("library");
+        let child = parent.join("comic");
+        fs::create_dir_all(&child).unwrap();
+        let outside = write(&parent, "book.txt", b"parent content");
+        let inside = write(&child, "issue.txt", b"child content");
+        let parent_id = StorageLocationId::new();
+        let child_id = StorageLocationId::new();
+        let db = Arc::new(Db::open_in_memory().unwrap());
+        let now = haven_common::UtcMillis::now().0;
+        db.lock()
+            .execute(
+                "INSERT INTO storage_locations(id,provider_type,display_name,root_ref,credential_ref,status,created_at,updated_at)
+                 VALUES (?1,'local','独立漫画目录',?2,NULL,'connected',?3,?3)",
+                rusqlite::params![child_id.to_string(), normalize_path(&child), now],
+            )
+            .unwrap();
+        let scanner = LocalLibraryScanner::new(db.clone());
+
+        scanner
+            .scan_storage_location(parent_id, &parent)
+            .await
+            .unwrap();
+        assert!(
+            scanner
+                .find_resource_by_local_path(&normalize_path(&outside), parent_id)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            scanner
+                .find_resource_by_local_path(&normalize_path(&inside), parent_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(table_count(&db, "resources"), 1);
+
+        scanner
+            .scan_storage_location(child_id, &child)
+            .await
+            .unwrap();
+        assert!(
+            scanner
+                .find_resource_by_local_path(&normalize_path(&inside), child_id)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(table_count(&db, "resources"), 2);
     }
 
     #[tokio::test]

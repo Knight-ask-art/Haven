@@ -59,14 +59,18 @@ export function LibraryTVRowShelf({
       <div className="relative w-full">
         {/* 左右滚动悬浮按键 */}
         <button
+          type="button"
           onClick={() => scroll("left")}
-          className="absolute left-[8px] top-1/2 -translate-y-1/2 z-30 hidden md:flex items-center justify-center w-10 h-10 rounded-full bg-black/80 text-white border border-white/20 shadow-2xl opacity-0 group-hover/shelf:opacity-100 transition-all hover:scale-110 cursor-pointer"
+          aria-label="向左滚动媒体架"
+          className="absolute left-[8px] top-1/2 -translate-y-1/2 z-30 hidden md:flex items-center justify-center w-10 h-10 rounded-full bg-black/80 text-white border border-white/20 shadow-2xl opacity-0 group-hover/shelf:opacity-100 group-focus-within/shelf:opacity-100 focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white transition-all hover:scale-110 cursor-pointer"
         >
           <ChevronLeft className="w-5 h-5" />
         </button>
         <button
+          type="button"
           onClick={() => scroll("right")}
-          className="absolute right-6 top-1/2 -translate-y-1/2 z-30 hidden md:flex items-center justify-center w-10 h-10 rounded-full bg-black/80 text-white border border-white/20 shadow-2xl opacity-0 group-hover/shelf:opacity-100 transition-all hover:scale-110 cursor-pointer"
+          aria-label="向右滚动媒体架"
+          className="absolute right-6 top-1/2 -translate-y-1/2 z-30 hidden md:flex items-center justify-center w-10 h-10 rounded-full bg-black/80 text-white border border-white/20 shadow-2xl opacity-0 group-hover/shelf:opacity-100 group-focus-within/shelf:opacity-100 focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white transition-all hover:scale-110 cursor-pointer"
         >
           <ChevronRight className="w-5 h-5" />
         </button>

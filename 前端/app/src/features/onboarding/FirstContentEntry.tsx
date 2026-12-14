@@ -39,6 +39,7 @@ function DesktopFirstContent({ libraryEmpty }: { libraryEmpty?: boolean }) {
   const [attempt, setAttempt] = useState(0)
   const [lookup, setLookup] = useState<{ key: number; empty?: boolean; error?: string }>()
   const [locations, setLocations] = useState<StorageLocationWire[]>([])
+  const [locationsError, setLocationsError] = useState<string | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
   const entryButton = useRef<HTMLButtonElement>(null)
   const viewButton = useRef<HTMLButtonElement>(null)
@@ -71,8 +72,15 @@ function DesktopFirstContent({ libraryEmpty }: { libraryEmpty?: boolean }) {
   useEffect(() => {
     if (!open || opened) return
     let live = true
-    void listStorageLocations().then(all => { if (live) setLocations(all.filter(l => l.providerType === "local" && l.status === "connected")) })
-      .catch(() => { if (live) setLocations([]) })
+    setLocationsError(null)
+    void listStorageLocations().then(all => {
+      if (!live) return
+      setLocations(all.filter(l => l.providerType === "local" && l.status === "connected"))
+    }).catch(cause => {
+      if (!live) return
+      setLocations([])
+      setLocationsError(toHavenError(cause).message)
+    })
     return () => { live = false }
   }, [open, opened, flow.locationId, attempt])
   useLayoutEffect(() => {
@@ -111,7 +119,7 @@ function DesktopFirstContent({ libraryEmpty }: { libraryEmpty?: boolean }) {
           {scan.warning && <span>{scan.warning}</span>}
         </div>}
         {active && <p>可以先关闭指引，扫描会继续。稍后用「查看扫描进度」回到同一个任务。</p>}
-        {(actionError || flow.error || error) && <p role="alert">{actionError || flow.error || error} {error && <button type="button" onClick={retry}>重新读取</button>}</p>}
+        {(actionError || flow.error || error || locationsError) && <p role="alert">{actionError || flow.error || error || `无法读取已绑定的本地目录：${locationsError}`} {(error || locationsError) && <button type="button" onClick={retry}>重新读取</button>}</p>}
         <div className="first-content-actions">
           {needsResult && <button type="button" className="first-content-primary" onClick={() => {
             watchFirstLibraryOpen()

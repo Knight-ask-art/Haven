@@ -58,6 +58,37 @@ afterEach(() => {
 })
 
 describe("LibraryBrowsePage pagination races", () => {
+  it("D04 distinguishes a loaded page count from the completed result count", async () => {
+    getLibraryBrowsePage
+      .mockResolvedValueOnce({ items: [item("first", "第一项")], nextCursor: "cursor-1", total: 2 })
+      .mockResolvedValueOnce({ items: [item("second", "第二项")], nextCursor: null, total: 2 })
+    renderPage("/library/video")
+    await screen.findByText("第一项")
+    expect(screen.getByText("已加载 1 项，仍有后续内容")).toBeTruthy()
+    expect(screen.queryByText("找到 1 项符合条件的作品")).toBeNull()
+    fireEvent.click(screen.getByRole("button", { name: "加载更多" }))
+    await screen.findByText("第二项")
+    expect(screen.getByText("找到 2 项符合条件的作品")).toBeTruthy()
+  })
+
+  it("D05 ignores unsupported demo filters from old desktop links", async () => {
+    getLibraryBrowsePage.mockResolvedValue({ items: [item("real", "真实作品")], nextCursor: null, total: 1 })
+    renderPage("/library/video?genre=剧情&source=本地媒体库")
+    expect(await screen.findByText("真实作品")).toBeTruthy()
+    expect(screen.queryByText(/已选.*项/)).toBeNull()
+    expect(screen.getByText("找到 1 项符合条件的作品")).toBeTruthy()
+    expect(getLibraryBrowsePage).toHaveBeenCalledTimes(1)
+  })
+
+  it("D27 gives an ordinary empty category a neutral state without filter or more actions", async () => {
+    getLibraryBrowsePage.mockResolvedValue({ items: [], nextCursor: null, total: 0 })
+    renderPage("/library/video")
+    expect(await screen.findByText("当前影视暂无作品")).toBeTruthy()
+    expect(screen.queryByRole("button", { name: "重置所有筛选" })).toBeNull()
+    expect(screen.queryByRole("button", { name: "继续查找后续内容" })).toBeNull()
+    expect(screen.queryByRole("button", { name: "加载更多" })).toBeNull()
+  })
+
   it("keeps backend FTS matches and clears the URL query with the clear button", async () => {
     getLibraryBrowsePage.mockImplementation((_cursor, query) => Promise.resolve({
       items: query.query ? [item("match", "Spider-Man")] : [item("all", "全部作品")],

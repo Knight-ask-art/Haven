@@ -23,13 +23,15 @@ updates:
           - "*"
 
   - package-ecosystem: npm
-    directory: "/前端/app"
+    directories:
+      - "/前端/app"
+      - "/mcp/haven-mcp"
     schedule:
       interval: weekly
       day: monday
     open-pull-requests-limit: 5
     groups:
-      frontend-dependencies:
+      javascript-dependencies:
         patterns:
           - "*"
 

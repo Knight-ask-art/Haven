@@ -28,6 +28,28 @@ function locatorWithData(kind: string, data: unknown): LocatorDto {
 
 
 describe("progress gateway", () => {
+  it("validates the optional PDF content version with both normalized axes for saving and completing", async () => {
+    const progressSave = vi.fn<HavenClient["progressSave"]>().mockResolvedValue({ revision: "r1" })
+    const progressMarkCompleted = vi.fn<HavenClient["progressMarkCompleted"]>().mockResolvedValue({ revision: "r2" })
+    const client = { progressSave, progressMarkCompleted } as unknown as HavenClient
+    const data = { pageIndex: 1, x: 0, y: 1, zoom: 2.5, textAnchor: null, contentVersion: `pdfv1-${"c".repeat(64)}` }
+    const locator = locatorWithData("pdf", data)
+    await expect(saveProgress({ ...request, locator }, client)).resolves.toEqual({ revision: "r1" })
+    await expect(markCompletedProgress({ ...completedRequest, initialLocator: locator }, client)).resolves.toEqual({ revision: "r2" })
+    for (const invalid of [
+      { contentVersion: null }, { contentVersion: undefined }, { contentVersion: "pdfv1-" },
+      { contentVersion: `pdfv1-${"A".repeat(64)}` }, { contentVersion: data.contentVersion + "0" },
+      { x: null }, { x: -0.1 }, { y: 1.1 }, { y: NaN }, { y: undefined }, { zoom: Infinity },
+      { pageIndex: 2 ** 32 }, { extra: true }, { [Symbol()]: 1 },
+    ]) {
+      const bad = locatorWithData("pdf", { ...data, ...invalid })
+      await expect(saveProgress({ ...request, locator: bad }, client)).rejects.toHaveProperty("code", "INVALID_ARGUMENT")
+      await expect(markCompletedProgress({ ...completedRequest, initialLocator: bad }, client)).rejects.toHaveProperty("code", "INVALID_ARGUMENT")
+    }
+    expect(progressSave).toHaveBeenCalledTimes(1)
+    expect(progressMarkCompleted).toHaveBeenCalledTimes(1)
+  })
+
   it("passes the typed request and rejects malformed responses", async () => {
     const progressSave = vi.fn<HavenClient["progressSave"]>().mockResolvedValue({ revision: "r1" })
     const client = { progressSave } as unknown as HavenClient

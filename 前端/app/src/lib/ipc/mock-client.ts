@@ -17,7 +17,7 @@
 // - 校验通过 + 实际变化 → 新 revision（set-mock-N），changed=true，记入 settingsChangedEvents
 //   （revision 与 Result 同源，镜像 P1-8 settings.changed 语义）。
 
-import type { HavenClient } from "./client";
+import type { ComicPageGrantValidateRequest, ComicPageGrantValidateResultDto, HavenClient } from "./client";
 import { guardAgentTraceGetRequest } from "./agent-trace-wire.js";
 import type { UpdaterCheckResult, UpdaterInstallResult } from "./client";
 import type {
@@ -1168,6 +1168,16 @@ export class MockHavenClient implements HavenClient {
     return manifest;
   }
 
+  async comicPageGrantValidate(
+    request: ComicPageGrantValidateRequest,
+  ): Promise<ComicPageGrantValidateResultDto> {
+    const session = this.activeSessions.get(request.sessionId);
+    if (!session || session.engine !== "comic") {
+      throw new HavenError({ code: "RESOURCE_NOT_FOUND", userMessage: "漫画页面不可用", retryable: false });
+    }
+    return { width: 1, height: 1 };
+  }
+
   /**
    * 浏览器 Demo 的期刊层级：只对演示 Work 返回确定性层级，其它 Work（含演示书库里
    * 的图书）一律 `PERIODICAL_NOT_FOUND`。这里不按标题猜期刊、不伪造空树，与后端
@@ -2019,7 +2029,8 @@ export class MockHavenClient implements HavenClient {
   }
 
   async downloadList(request: DownloadListRequest): Promise<DownloadTaskDto[]> {
-    return this.downloadTasks.slice(0, request.limit ?? 100);
+    const offset = request.offset ?? 0;
+    return this.downloadTasks.slice(offset, offset + (request.limit ?? 100));
   }
 
   async downloadPause(request: DownloadTaskActionRequest): Promise<DownloadTaskDto> {
@@ -2239,8 +2250,8 @@ export class MockHavenClient implements HavenClient {
     const deliverRest = async (): Promise<void> => {
       const eligible = registry.sources.filter(source => source.enabled && source.kinds.includes("search")
         && (!request.category || request.category === "all" || source.categories.includes(request.category)));
-      if (request.category === "video" && !eligible.some(source =>
-        source.kinds.includes("online_read") && source.endpointConfigured)) {
+      if ((!request.category || request.category === "all" || request.category === "video") && !eligible.some(source =>
+        source.categories.includes("video") && source.kinds.includes("online_read") && source.endpointConfigured)) {
         emit("warning", null, "NO_VIDEO_PLAYBACK_SOURCE");
       }
       for (const source of eligible) {
@@ -2745,11 +2756,11 @@ export class MockHavenClient implements HavenClient {
   }
 
   async trendingBoardsGet(): Promise<import("./generated/wire").TrendingBoardsDto> {
-    return { schemaVersion: 1, boards: [] };
+    return { schemaVersion: 1, boards: [], staleCache: false, lastRefreshedAt: null, refreshWarning: null };
   }
 
   async trendingBoardsRefresh(): Promise<import("./generated/wire").TrendingBoardsDto> {
-    return { schemaVersion: 1, boards: [] };
+    return { schemaVersion: 1, boards: [], staleCache: false, lastRefreshedAt: null, refreshWarning: null };
   }
 
   async appInfoGet(): Promise<AppInfoDto> {
@@ -3562,6 +3573,10 @@ export class MockHavenClient implements HavenClient {
 
   async cloudBrowseNextPage(_cursor: string): Promise<CloudBrowsePageWire> {
     throw cloudUnsupported("翻页浏览云盘目录")
+  }
+
+  async cloudBrowseAbandonPage(_pageHandle: string, _preserveFolderHandle?: string): Promise<void> {
+    throw cloudUnsupported("释放云盘页面句柄")
   }
 
   async cloudBrowseLocation(_locationId: string): Promise<CloudBrowsePageWire> {

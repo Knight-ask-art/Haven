@@ -54,6 +54,7 @@ it("does not introduce a fresh-library prompt for an established library or an I
 })
 
 it("goes from verified-empty Home through native picker, scan and real result; remount and a click do not fake success", async () => {
+  localStorage.clear()
   const cards: Partial<WorkCardDto>[] = []
   api.list.mockImplementation(async () => ({ items: cards, nextCursor: null, total: cards.length }))
   api.locations.mockResolvedValue([])

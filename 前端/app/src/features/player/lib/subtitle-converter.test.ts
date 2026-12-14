@@ -33,6 +33,32 @@ describe("subtitle converter", () => {
     expect(result.webVtt).toContain("Hello")
   })
 
+  it("preserves standard WebVTT voice annotations while rejecting markup injection", () => {
+    const result = normalizeSubtitle(utf8([
+      "WEBVTT",
+      "",
+      "00:00:00.000 --> 00:00:02.000",
+      "<V Speaker Name>Hello</V>",
+      "",
+    ].join("\n")), "vtt")
+
+    expect(result).toMatchObject({ status: "ok", cueCount: 1, warnings: [] })
+    if (result.status !== "ok") return
+    expect(result.webVtt).toContain("<v Speaker Name>Hello</v>")
+
+    const hostile = normalizeSubtitle(utf8([
+      "WEBVTT",
+      "",
+      "00:00:00.000 --> 00:00:02.000",
+      "<v Speaker><script>alert(1)</script></v>",
+      "",
+    ].join("\n")), "vtt")
+    expect(hostile.status).toBe("ok")
+    if (hostile.status === "rejected") return
+    expect(hostile.webVtt).toContain("&lt;script&gt;alert(1)&lt;/script&gt;")
+    expect(hostile.warnings.map((warning) => warning.code)).toContain("unsafe_markup")
+  })
+
   it("keeps WebVTT cue IDs with directive-like prefixes while ignoring real directives", () => {
     const result = normalizeSubtitle(utf8([
       "WEBVTT",

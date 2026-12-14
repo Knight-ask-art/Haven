@@ -15,10 +15,13 @@ import { artworkRequestUri } from "@/lib/artwork-url"
 import { pickCardImage } from "@/lib/artwork-policy"
 import { defaultCoverCategoryForMediaType } from "@/lib/default-cover"
 import { contentCategoryLabel } from "@/features/media/lib/periodical-presentation"
+import { HavenError } from "@/lib/ipc/errors"
 
 import type {
 
   HistoryEntryDto,
+  HistoryListRequest,
+  HistoryPageCursorDto,
   LocatorDto,
   MarkerDto,
   PageDto,
@@ -223,24 +226,40 @@ function historyToCard(
   }
 }
 
-/** 拉取「继续」分组：progress_recent 联查 WorkCard 投影（浏览器演示环境返回空，由页面兜底 mock）。
- *  去重：同一 work 仅保留最新一条（progress_recent 已按 updatedAt 倒序），避免多集同一作品刷屏。 */
+/** 拉取「继续」分组：分页扫描最近进度，先按作品去重，再限制展示数量。 */
 export async function getContinueFootprintItems(): Promise<FootprintActionCard[]> {
   if (getHavenClientMode() !== "tauri") return []
-  const [progressItems, cards] = await Promise.all([
-    getHavenClient().progressRecent({ limit: LIST_LIMIT }),
-    loadAllWorkCards(),
-  ])
+  const client = getHavenClient()
+  const cards = await loadAllWorkCards()
   const index = buildMediaItemIndex(cards)
   const seenWork = new Set<string>()
+  const seenMediaItemIds = new Set<string>()
   const result: FootprintActionCard[] = []
-  for (const p of progressItems) {
-    const card = index.get(p.mediaItemId)
-    if (!card) continue
-    if (seenWork.has(card.workId)) continue
-    seenWork.add(card.workId)
-    const mapped = progressToCard(p, card)
-    if (mapped) result.push(mapped)
+  let offset = 0
+  while (result.length < LIST_LIMIT) {
+    const page = await client.progressRecent({ limit: LIST_LIMIT, offset })
+    let hasNewProgress = false
+    for (const progress of page) {
+      if (seenMediaItemIds.has(progress.mediaItemId)) continue
+      seenMediaItemIds.add(progress.mediaItemId)
+      hasNewProgress = true
+      const card = index.get(progress.mediaItemId)
+      if (!card || seenWork.has(card.workId)) continue
+      const mapped = progressToCard(progress, card)
+      if (!mapped) continue
+      seenWork.add(card.workId)
+      result.push(mapped)
+      if (result.length >= LIST_LIMIT) break
+    }
+    if (page.length === 0) break
+    if (!hasNewProgress) {
+      throw new HavenError({
+        code: "PROGRESS_RECENT_PAGINATION_STALLED",
+        userMessage: "继续列表分页没有前进，已停止加载；请重试以免遗漏内容。",
+        retryable: true,
+      })
+    }
+    offset += LIST_LIMIT
   }
   return result
 }
@@ -248,6 +267,73 @@ export async function getContinueFootprintItems(): Promise<FootprintActionCard[]
 /** 拉取「最近活动」分组：history_list 联查 WorkCard 投影（浏览器演示环境返回空，由页面兜底 mock）。
  *  浏览记录一律海报，不取关键帧。 */
 export const HISTORY_PAGE_SIZE = LIST_LIMIT
+
+export type HistoryPageCursor = HistoryPageCursorDto
+
+export interface RecentHistoryPage {
+  items: HistoryCardProps[]
+  hasMore: boolean
+  nextCursor: HistoryPageCursor | null
+}
+
+/** Stable keyset history page. The extra row is a sentinel only and is never returned as a card. */
+export async function getRecentActivityHistoryPage(
+  cursor: HistoryPageCursor | null,
+  seenHistoryEntryIds: readonly string[] = [],
+): Promise<RecentHistoryPage> {
+  if (getHavenClientMode() !== "tauri") return { items: [], hasMore: false, nextCursor: null }
+  const client = getHavenClient()
+  const seen = new Set(seenHistoryEntryIds)
+  const uniqueRows: HistoryEntryDto[] = []
+  let scanCursor = cursor
+  let lastScannedCursor: HistoryPageCursor | null = null
+  let exhausted = false
+  for (let attempt = 0; attempt < 8 && uniqueRows.length <= HISTORY_PAGE_SIZE; attempt += 1) {
+    const request: HistoryListRequest = scanCursor
+      ? { limit: HISTORY_PAGE_SIZE + 1, cursor: scanCursor, direction: "after" }
+    : { limit: HISTORY_PAGE_SIZE + 1, direction: "after" }
+    const rows = await client.historyList(request)
+    for (const row of rows) {
+      const timestamp = row.lastActiveAtMs
+      if (!Number.isSafeInteger(timestamp)) {
+        throw new HavenError({ code: "INVALID_HISTORY_CURSOR", userMessage: "浏览记录时间无效，无法安全继续翻页。", retryable: false })
+      }
+      lastScannedCursor = { lastActiveAt: timestamp, historyEntryId: row.historyEntryId }
+      if (seen.has(row.historyEntryId)) continue
+      seen.add(row.historyEntryId)
+      uniqueRows.push(row)
+      if (uniqueRows.length > HISTORY_PAGE_SIZE) break
+    }
+    if (uniqueRows.length > HISTORY_PAGE_SIZE) break
+    if (rows.length < HISTORY_PAGE_SIZE + 1) {
+      exhausted = true
+      break
+    }
+    if (!lastScannedCursor || (scanCursor && lastScannedCursor.historyEntryId === scanCursor.historyEntryId
+      && lastScannedCursor.lastActiveAt === scanCursor.lastActiveAt)) {
+      throw new HavenError({ code: "HISTORY_PAGINATION_STALLED", userMessage: "浏览记录分页没有前进，请重试。", retryable: true })
+    }
+    scanCursor = lastScannedCursor
+  }
+  if (uniqueRows.length === 0 && !exhausted && lastScannedCursor) {
+    throw new HavenError({ code: "HISTORY_PAGINATION_STALLED", userMessage: "浏览记录分页没有前进，请重试。", retryable: true })
+  }
+  const hasMore = uniqueRows.length > HISTORY_PAGE_SIZE || !exhausted
+  const pageRows = uniqueRows.slice(0, HISTORY_PAGE_SIZE)
+  const metadata = await readWorkCards()
+  const index = buildMediaItemIndex(metadata.items)
+  const items = pageRows.map((entry) => historyToCard(entry, index.get(entry.workId), metadata.kind !== "complete"))
+  const last = pageRows.at(-1)
+  const lastDisplayedCursor = last ? {
+    lastActiveAt: last.lastActiveAtMs,
+    historyEntryId: last.historyEntryId,
+  } : null
+  return {
+    items,
+    hasMore,
+    nextCursor: hasMore ? (uniqueRows.length > HISTORY_PAGE_SIZE ? lastDisplayedCursor : lastScannedCursor) : null,
+  }
+}
 
 export async function getRecentActivityFootprintItems(offset = 0): Promise<HistoryCardProps[]> {
   if (getHavenClientMode() !== "tauri") return []

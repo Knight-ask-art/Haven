@@ -5,6 +5,7 @@ import { defaultCoverCategoryForMediaType } from "@/lib/default-cover"
 import { cn } from "@/lib/utils"
 import { Ellipsis, RefreshCw } from "lucide-react"
 import { useState } from "react"
+import { downloadErrorMessage } from "../lib/download-error"
 
 interface DownloadTaskItemProps {
   task: DownloadTaskDto
@@ -208,9 +209,14 @@ export function DownloadTaskItem({
                 : task.state === "completed" && !task.offlineResourceId ? "离线内容已删除" : STATE_LABELS[task.state]}
             </span>
             <span className="truncate font-mono text-[11px] text-muted-foreground">
-              {formatBytes(task.bytesDownloaded)} / {formatBytes(task.bytesTotal)} · {progress}%
+              {task.state === "cancelled" && "取消时已接收 "}
+              {formatBytes(task.bytesDownloaded)} / {formatBytes(task.bytesTotal)}
+              {task.state !== "cancelled" && ` · ${progress}%`}
             </span>
           </div>
+          {task.state === "failed" && task.failureCode && (
+            <p className="mb-2 text-xs text-muted-foreground">{downloadErrorMessage(task.failureCode, "row")}</p>
+          )}
           {missingOffline && <p className="mb-2 text-xs text-muted-foreground">
             可移除旧记录。{(task.editionId || task.workId) ?
               <button type="button" className="font-semibold text-primary underline" onClick={() => onOpen?.(task)}>查看来源并重新下载</button>
@@ -223,7 +229,7 @@ export function DownloadTaskItem({
               {task.etaSeconds !== null && <span>预计剩余 {formatDuration(task.etaSeconds)}</span>}
             </div>
           )}
-          <div className="h-[5px] w-full overflow-hidden rounded-full bg-muted">
+          {task.state !== "cancelled" && <div className="h-[5px] w-full overflow-hidden rounded-full bg-muted">
             <div
               className={cn(
                 "h-full rounded-full transition-[width] duration-300",
@@ -231,7 +237,7 @@ export function DownloadTaskItem({
               )}
               style={{ width: `${progress}%` }}
             />
-          </div>
+          </div>}
         </div>
       </div>
     </article>

@@ -20,6 +20,7 @@
     "@radix-ui/react-tabs": "^1.2.1",
     "@tauri-apps/api": "^2.12.5",
     "@tauri-apps/plugin-updater": "^2.14.1",
+    "character-entities": "^2.0.2",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
     "dompurify": "^3.5.0",

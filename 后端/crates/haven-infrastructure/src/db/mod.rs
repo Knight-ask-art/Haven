@@ -8,6 +8,7 @@
 //! - 本模块不依赖 Tauri，可独立测试
 
 pub mod agent_trace;
+mod migration_backup;
 pub mod migrations;
 pub mod repos;
 pub(crate) mod storage_content;

@@ -5,6 +5,63 @@ use haven_application::services::cloud_storage::state::{
     CLOUD_CREDENTIAL_CLEANUP_BATCH, CloudStorageRepository,
 };
 
+#[tokio::test]
+async fn reconnecting_the_same_drive_account_refreshes_its_display_name_and_keeps_folders() {
+    let harness = Harness::new(vec![
+        credential("access-token-1", "refresh-token-1"),
+        credential("access-token-2", "refresh-token-2"),
+    ]);
+    let original = harness.connect_new().await;
+    let root = harness.browse.browse_root(&original.id).await.unwrap();
+    let folder_handle = find_entry(&root, FOLDER_NAME).handle.clone().unwrap();
+    let location_id = harness
+        .browse
+        .register_folder(&folder_handle, LOCATION_NAME)
+        .await
+        .unwrap();
+
+    harness.drive.rename_account("已更新的云盘名称");
+    let reconnected = harness.reconnect(&original.id).await;
+    assert_eq!(reconnected.id, original.id);
+    assert_eq!(reconnected.display_name, "已更新的云盘名称");
+    assert!(reconnected.connected);
+
+    let listed = harness.core.list_accounts().await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].display_name, "已更新的云盘名称");
+    let page = harness.browse.browse_location(location_id).await.unwrap();
+    assert!(
+        page.entries
+            .iter()
+            .any(|entry| entry.display_name == PDF_NAME)
+    );
+}
+
+#[tokio::test]
+async fn reopening_a_renamed_drive_folder_refreshes_the_same_opaque_selection() {
+    let harness = Harness::new(vec![credential("access-token", "refresh-token")]);
+    let account = harness.connect_new().await;
+    let root = harness.browse.browse_root(&account.id).await.unwrap();
+    let handle = find_entry(&root, FOLDER_NAME).handle.clone().unwrap();
+    harness.drive.rename_folder(FOLDER_ID, "改名后的文献");
+
+    let reopened = harness.browse.browse_folder(&handle).await.unwrap();
+    assert_eq!(reopened.folder_handle.as_deref(), Some(handle.as_str()));
+    assert!(
+        reopened
+            .entries
+            .iter()
+            .any(|entry| entry.display_name == PDF_NAME)
+    );
+    let location_id = harness
+        .browse
+        .register_folder(&handle, "改名后的文献")
+        .await
+        .expect("重开后同一 ID 的新名称应能完成确认");
+    let binding = harness.repo.get_folder(location_id).await.unwrap().unwrap();
+    assert_eq!(binding.provider_folder_id, FOLDER_ID);
+}
+
 struct ConfigProbe(std::sync::atomic::AtomicUsize);
 #[async_trait::async_trait]
 impl haven_application::services::cloud_storage::oauth_config::CloudOAuthConfigPort

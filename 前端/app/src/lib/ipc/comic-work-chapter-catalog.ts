@@ -4,6 +4,7 @@
 // 与语义闭合校验，绝不按章节号或标题重新推导这些事实。这里的字段集合与
 // Rust 侧的 `deny_unknown_fields` DTO 一一对应，任何多余字段都视为越界。
 
+import { isPdfLocatorData } from "./pdf-locator-wire.js";
 import type {
   ComicCatalogRefreshOutcomeStatusDto,
   ComicCatalogRefreshReceiptDto,
@@ -159,8 +160,7 @@ function isNullableTextAnchor(value: unknown): boolean {
 
 /**
  * Locator 数据体。五种 data 形状各自与生成的 `*LocatorDto` 字段集合严格相等：
- * Rust 侧这些结构体都没有 `serde(default)`，Option 字段也一律显式序列化成
- * null，所以闭集里既不允许多余字段，也不允许省略字段。
+ * 仅 PDF 的 contentVersion 允许省略。其他 Option 字段缺值时需显式传 null。
  *
  * 外层信封同样闭合：`LocatorDto` 的手写 Serialize 只写 `version` / `kind` /
  * `data` 三个键，因此键集合必须严格相等——多一个字段即越界，少一个字段也不
@@ -185,14 +185,7 @@ function isLocator(value: unknown): value is LocatorDto {
         && isNullableTextAnchor(data.textAnchor)
         && isNullableText(data.formatLocator);
     case "pdf":
-      return hasExactKeys(data, ["pageIndex", "x", "y", "zoom", "textAnchor"])
-        && typeof data.pageIndex === "number"
-        && Number.isInteger(data.pageIndex)
-        && data.pageIndex >= 0
-        && isNullableFiniteNumber(data.x)
-        && isNullableFiniteNumber(data.y)
-        && isNullableFiniteNumber(data.zoom)
-        && isNullableTextAnchor(data.textAnchor);
+      return isPdfLocatorData(data, isNullableTextAnchor);
     case "comic":
       return hasExactKeys(data, ["chapterItemId", "pageIndex", "pageProgression"])
         && isCanonicalUuid(data.chapterItemId)

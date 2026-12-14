@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-comic-page-grant-validate"
+description = "Enables the comic_page_grant_validate command without any pre-configured scope."
+commands.allow = ["comic_page_grant_validate"]
+
+[[permission]]
+identifier = "deny-comic-page-grant-validate"
+description = "Denies the comic_page_grant_validate command without any pre-configured scope."
+commands.deny = ["comic_page_grant_validate"]

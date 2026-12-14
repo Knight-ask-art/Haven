@@ -753,13 +753,24 @@ async fn run_dispatch(
         });
     }
 
-    if query.category == Some(crate::wire::QueryCategory::Video)
-        && !jobs.iter().any(|job| {
+    let report_missing_video_source = match query.category {
+        Some(crate::wire::QueryCategory::Video) => !jobs.iter().any(|job| {
             job.descriptor
                 .kinds
                 .contains(&crate::wire::SourceKindDto::OnlineRead)
-        })
-    {
+        }),
+        None | Some(crate::wire::QueryCategory::All) => !jobs.iter().any(|job| {
+            job.descriptor
+                .categories
+                .contains(&crate::wire::SourceCategoryDto::Video)
+                && job
+                    .descriptor
+                    .kinds
+                    .contains(&crate::wire::SourceKindDto::OnlineRead)
+        }),
+        Some(_) => false,
+    };
+    if report_missing_video_source {
         emitter.emit(
             SearchSourceEventKind::Warning,
             None,
@@ -1196,6 +1207,30 @@ mod tests {
         }
     }
 
+    /// An all-category search with only metadata or non-video providers
+    /// reports one capability warning before the individual source outcomes.
+    fn assert_no_video_prelude(events: &[SearchSourceEvent]) -> &[SearchSourceEvent] {
+        let (first, outcomes) = events.split_first().expect("missing capability warning");
+        assert_eq!(first.sequence, 1);
+        assert_eq!(first.kind, SearchSourceEventKind::Warning);
+        assert_eq!(first.data.code.as_deref(), Some("NO_VIDEO_PLAYBACK_SOURCE"));
+        assert!(first.data.source_id.is_none());
+        assert!(first.data.works.is_empty());
+        assert_eq!(
+            first.data.message.as_deref(),
+            Some("没有已启用且已配置的影视播放来源")
+        );
+        for (index, outcome) in outcomes.iter().enumerate() {
+            assert_eq!(outcome.sequence as usize, index + 2);
+            assert!(outcome.data.source_id.is_some());
+            assert_ne!(
+                outcome.data.code.as_deref(),
+                Some("NO_VIDEO_PLAYBACK_SOURCE")
+            );
+        }
+        outcomes
+    }
+
     #[tokio::test]
     async fn a_panicking_participant_emits_a_source_warning_and_dispatch_continues() {
         struct PanickingParticipant;
@@ -1256,6 +1291,8 @@ mod tests {
         assert_eq!(terminal, None);
         assert_eq!(healthy_calls.load(Ordering::SeqCst), 1);
         let events = sink.events.lock().unwrap();
+        assert_eq!(events.len(), 3);
+        let events = assert_no_video_prelude(&events);
         let warnings: Vec<_> = events
             .iter()
             .filter(|e| e.kind == SearchSourceEventKind::Warning)
@@ -1537,7 +1574,9 @@ mod tests {
         assert!(max.load(Ordering::SeqCst) > 1);
         assert_eq!(result, None, "should complete");
         let events = sink.events.lock().unwrap();
-        // All SourceResult, no Warning, no terminal (terminal emitted by outer start)
+        assert_eq!(events.len(), 5);
+        let events = assert_no_video_prelude(&events);
+        // Every scheduled source must succeed. Only outer start may emit a terminal.
         assert!(
             events
                 .iter()
@@ -1582,6 +1621,94 @@ mod tests {
             Some("NO_VIDEO_PLAYBACK_SOURCE")
         );
         assert!(events[0].data.source_id.is_none());
+    }
+
+    #[tokio::test]
+    async fn all_category_search_reports_when_no_video_playback_source_is_runnable() {
+        let sink = Arc::new(CaptureSink {
+            events: Mutex::new(Vec::new()),
+        });
+        let emitter = Arc::new(TaskEmitter {
+            operation_id: "empty-all".into(),
+            sink: sink.clone(),
+            emit_lock: Mutex::new(0),
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        run_dispatch(
+            Vec::new(),
+            DispatchQuery {
+                text: "fixture".into(),
+                category: None,
+                limit: 2,
+            },
+            Vec::new(),
+            emitter,
+            Arc::new(Mutex::new(vec![])),
+            no_health(),
+        )
+        .await;
+        let events = sink.events.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, SearchSourceEventKind::Warning);
+        assert_eq!(
+            events[0].data.code.as_deref(),
+            Some("NO_VIDEO_PLAYBACK_SOURCE")
+        );
+        assert!(events[0].data.source_id.is_none());
+    }
+
+    #[tokio::test]
+    async fn enabled_playable_source_never_gets_the_no_video_warning_in_all_categories() {
+        let db = Arc::new(haven_infrastructure::Db::open_in_memory().unwrap());
+        let registry = SourceRegistryService::new(Arc::new(
+            haven_infrastructure::db::repos::SqliteRepositories::new(db),
+        ));
+        registry.apply_video_preset().await.unwrap();
+        let playable = registry
+            .list()
+            .await
+            .unwrap()
+            .sources
+            .into_iter()
+            .find(|s| s.source_id == "cms10_360" && s.enabled && s.endpoint_configured)
+            .unwrap();
+        for category in [
+            None,
+            Some(crate::wire::QueryCategory::All),
+            Some(crate::wire::QueryCategory::Video),
+        ] {
+            let sink = Arc::new(CaptureSink {
+                events: Mutex::new(Vec::new()),
+            });
+            let calls = Arc::new(AtomicUsize::new(0));
+            let terminal = run_dispatch(
+                vec![Arc::new(ImmediateParticipant {
+                    id: playable.source_id.clone(),
+                    calls: calls.clone(),
+                })],
+                DispatchQuery {
+                    text: "book".into(),
+                    category,
+                    limit: 2,
+                },
+                vec![playable.clone()],
+                Arc::new(TaskEmitter {
+                    operation_id: "enabled-video".into(),
+                    sink: sink.clone(),
+                    emit_lock: Mutex::new(0),
+                    cancel: Arc::new(AtomicBool::new(false)),
+                }),
+                Arc::new(Mutex::new(vec![])),
+                no_health(),
+            )
+            .await;
+            assert_eq!(terminal, None);
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            let events = sink.events.lock().unwrap();
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].kind, SearchSourceEventKind::SourceResult);
+            assert_eq!(events[0].data.source_id.as_deref(), Some("cms10_360"));
+        }
     }
 
     #[tokio::test]
@@ -1680,6 +1807,8 @@ mod tests {
         .await;
         assert_eq!(result, None);
         let events = sink.events.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        let events = assert_no_video_prelude(&events);
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].kind, SearchSourceEventKind::SourceResult);
     }

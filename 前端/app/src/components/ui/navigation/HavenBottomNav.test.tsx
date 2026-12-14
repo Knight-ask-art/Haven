@@ -121,4 +121,15 @@ describe("floating dock accent", () => {
     expect(settings.className).toContain("text-foreground")
     expect(settings.className).toContain(DOCK_IDLE_HOVER)
   })
+
+  it("closes More with Escape, restores focus, and exposes its expanded state", () => {
+    renderNav("/library")
+    const more = itemByLabel("更多")
+    expect(more.getAttribute("aria-expanded")).toBe("false")
+    fireEvent.click(more)
+    expect(more.getAttribute("aria-expanded")).toBe("true")
+    fireEvent.keyDown(document, { key: "Escape" })
+    expect(more.getAttribute("aria-expanded")).toBe("false")
+    expect(document.activeElement).toBe(more)
+  })
 })

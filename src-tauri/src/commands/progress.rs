@@ -71,7 +71,7 @@ pub async fn run_progress_recent(
     let limit = request.limit.unwrap_or(DEFAULT_RECENT_LIMIT);
     state
         .progress
-        .recent(limit)
+        .recent_page(limit, request.offset.unwrap_or(0))
         .await
         .map_err(|e| to_error_dto(&e))
 }
@@ -310,9 +310,15 @@ mod tests {
     #[tokio::test]
     async fn progress_recent_default_limit_empty_db() {
         let state = AppState::new(Arc::new(Db::open_in_memory().unwrap()));
-        let result = run_progress_recent(&state, ProgressRecentRequest { limit: None })
-            .await
-            .unwrap();
+        let result = run_progress_recent(
+            &state,
+            ProgressRecentRequest {
+                limit: None,
+                offset: None,
+            },
+        )
+        .await
+        .unwrap();
         assert!(result.is_empty());
     }
 

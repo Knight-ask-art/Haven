@@ -8,6 +8,7 @@ import {
   getMediaItemsDownloadInfo,
   getWorkDownloadState,
   presentMediaItemDownloadAction,
+  readDownloadList,
   startDownloadFromProjection,
 } from "./download-gateway"
 
@@ -72,6 +73,43 @@ function clientWith(
   } satisfies Pick<HavenClient, "downloadList" | "resourceListByMediaItem" | "storageLocationList">
   return client as unknown as HavenClient
 }
+
+describe("download list continuation", () => {
+  function page(first: number, cursor?: string): DownloadTaskDto[] {
+    return Array.from({ length: 200 }, (_, index) => ({
+      ...BASE_TASK,
+      taskId: `task-${first + index}`,
+      ...(index === 199 && cursor !== undefined ? { pageCursor: cursor } : {}),
+    }))
+  }
+
+  it("passes the opaque anchor unchanged even if the previous page shifts or disappears", async () => {
+    const cursor = "1700000000123:018bcfe5-687b-7d56-b805-a4e72923fb8a"
+    const downloadList = vi.fn<HavenClient["downloadList"]>()
+      .mockResolvedValueOnce(page(0, cursor))
+      .mockResolvedValueOnce([{ ...BASE_TASK, taskId: "older" }])
+    const result = await readDownloadList(() => true, clientWith([], EMPTY_RESOURCES, [], downloadList))
+    expect(downloadList.mock.calls).toEqual([
+      [{ limit: 200, offset: 0 }],
+      [{ limit: 200, offset: 0, before: cursor }],
+    ])
+    expect(result.kind).toBe("complete")
+    if (result.kind !== "complete") throw new Error("Expected a complete task history")
+    expect(result.tasks).toHaveLength(201)
+    expect(result.tasks.at(-1)?.taskId).toBe("older")
+  })
+
+  it.each(["anchor", undefined, "  ", "x".repeat(65)])("stops on a broken continuation (%s) without discarding previous pages", async (next) => {
+    const downloadList = vi.fn<HavenClient["downloadList"]>()
+      .mockResolvedValueOnce(page(0, "anchor"))
+      .mockResolvedValueOnce(page(200, next))
+    const result = await readDownloadList(() => true, clientWith([], EMPTY_RESOURCES, [], downloadList))
+    expect(result.kind).toBe("partial")
+    if (result.kind !== "partial") throw new Error("Expected an incomplete task history")
+    expect(result.tasks).toHaveLength(400)
+    expect(downloadList).toHaveBeenCalledTimes(2)
+  })
+})
 
 describe("getWorkDownloadState", () => {
   it("pages through the complete task history instead of truncating at 200 rows", async () => {

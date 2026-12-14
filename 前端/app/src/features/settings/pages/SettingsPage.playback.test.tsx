@@ -110,6 +110,7 @@ describe("playback toggles", () => {
 describe("playback screenshot information", () => {
   it("states the real player shortcut and the real dialog directory", () => {
     renderPlayback(playbackValue())
+    expect(screen.getByText(/视频有可用字幕时，可在播放器中选择/)).toBeTruthy()
     expect(screen.getByText("Ctrl+Shift+S")).toBeTruthy()
     expect(screen.getByText("下载 / 栖阅 / 截图")).toBeTruthy()
   })

@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use haven_common::{AppError, ErrorKind};
+use haven_common::{AppError, ErrorKind, UtcMillis};
 use haven_domain::contracts::{
     DownloadRepository, EditionRepository, MediaItemRepository, ResourceRepository,
     StorageLocationRepository, WorkRepository,
@@ -324,6 +324,7 @@ impl DownloadService {
                 retry_count: 0,
                 not_before: None,
                 resumable: None,
+                failure_code: None,
             };
             self.ports.as_download().save(&task).await?;
             self.events.emit_task(&task, None);
@@ -352,6 +353,7 @@ impl DownloadService {
             retry_count: 0,
             not_before: None,
             resumable: None,
+            failure_code: None,
             created_at: now,
             updated_at: now,
         };
@@ -367,10 +369,28 @@ impl DownloadService {
     ) -> Result<Vec<DownloadTaskDto>, AppError> {
         let limit = request.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
         let offset = request.offset.unwrap_or(0);
-        let tasks = self.ports.as_download().list(limit, offset).await?;
+        let tasks = match request.before {
+            Some(cursor) => {
+                let (time, id) = parse_download_cursor(&cursor, offset)?;
+                self.ports
+                    .as_download()
+                    .list_before(limit, time, id)
+                    .await?
+            }
+            None => self.ports.as_download().list(limit, offset).await?,
+        };
+        // createdAt used by the UI is second-precision. The continuation retains
+        // the exact SQLite millisecond and task identity, independently of that row.
+        let cursor = tasks
+            .last()
+            .filter(|_| tasks.len() == limit as usize)
+            .map(|task| format!("{}:{}", task.created_at.0, task.id));
         let mut result = Vec::with_capacity(tasks.len());
         for task in tasks {
             result.push(self.to_dto(task).await?);
+        }
+        if let Some(last) = result.last_mut() {
+            last.page_cursor = cursor;
         }
         Ok(result)
     }
@@ -383,9 +403,18 @@ impl DownloadService {
         let mut started = 0_u32;
         // 历史终态任务也占据列表位置，必须分页才能覆盖旧的待恢复任务。
         // 状态迁移不改变仓储排序键 created_at / id。
-        let mut offset = 0_u32;
+        let mut before = None;
         loop {
-            let tasks = self.ports.as_download().list(MAX_LIMIT, offset).await?;
+            let tasks = match before {
+                Some((created_at, id)) => {
+                    self.ports
+                        .as_download()
+                        .list_before(MAX_LIMIT, created_at, id)
+                        .await?
+                }
+                None => self.ports.as_download().list(MAX_LIMIT, 0).await?,
+            };
+            before = tasks.last().map(|task| (task.created_at, task.id));
             if tasks.is_empty() {
                 break;
             }
@@ -412,7 +441,6 @@ impl DownloadService {
                     started = started.saturating_add(1);
                 }
             }
-            offset = offset.saturating_add(page_len);
             // 不满一页说明已经是最后一页（空页也在上面的 `is_empty` 处收尾）。
             if page_len < MAX_LIMIT {
                 break;
@@ -844,6 +872,7 @@ impl DownloadService {
                 None
             };
         Ok(DownloadTaskDto {
+            page_cursor: None,
             schema_version: SCHEMA_VERSION,
             task_id: task.id.to_string(),
             work_id: task.work_id.map(|id| id.to_string()),
@@ -853,6 +882,7 @@ impl DownloadService {
             target_storage_id: task.target_storage_id.to_string(),
             offline_resource_id: task.offline_resource_id.map(|id| id.to_string()),
             offline_file_state,
+            failure_code: task.failure_code,
             title,
             media_type: media_type_dto(media_type),
             category: category_dto(ContentCategory::from_media_type(media_type)),
@@ -973,6 +1003,30 @@ impl Transition {
     }
 }
 
+fn parse_download_cursor(
+    value: &str,
+    offset: u32,
+) -> Result<(UtcMillis, DownloadTaskId), AppError> {
+    let invalid = || {
+        AppError::new(
+            "INVALID_DOWNLOAD_CURSOR",
+            ErrorKind::Validation,
+            "下载列表的翻页位置无效，请刷新列表。",
+            false,
+        )
+    };
+    if offset != 0 || value.len() > 64 {
+        return Err(invalid());
+    }
+    let (millis, task) = value.split_once(':').ok_or_else(invalid)?;
+    let time = millis.parse::<i64>().map_err(|_| invalid())?;
+    let id = task.parse::<DownloadTaskId>().map_err(|_| invalid())?;
+    if format!("{time}:{id}") != value {
+        return Err(invalid());
+    }
+    Ok((UtcMillis(time), id))
+}
+
 fn parse_id<T: std::str::FromStr>(value: &str, label: &str) -> Result<T, AppError> {
     value.parse().map_err(|_| {
         AppError::new(
@@ -1053,6 +1107,25 @@ mod tests {
     use super::*;
     use haven_domain::enums::ResourceType;
     use haven_domain::ids::MediaItemId;
+
+    #[test]
+    fn download_cursor_is_lossless_and_cannot_mix_with_offsets() {
+        let id = DownloadTaskId::new();
+        let value = format!("1700000000123:{id}");
+        assert_eq!(
+            parse_download_cursor(&value, 0).unwrap(),
+            (UtcMillis(1700000000123), id)
+        );
+        for (value, offset) in [
+            (value.as_str(), 200),
+            ("bogus", 0),
+            ("1:missing-id", 0),
+            ("", 0),
+        ] {
+            let error = parse_download_cursor(value, offset).unwrap_err();
+            assert_eq!(error.code().as_str(), "INVALID_DOWNLOAD_CURSOR");
+        }
+    }
 
     #[test]
     fn state_machine_keeps_verification_atomic() {

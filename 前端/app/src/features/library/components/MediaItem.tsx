@@ -146,7 +146,7 @@ export function MediaItem({ item, onHover, density = "regular", selectionMode = 
           "flex items-center justify-between font-semibold text-neutral-400",
           isCompact ? "text-[11px]" : "text-xs"
         )}>
-          <span>{item.year} • {getTypeLabel(item.type)}</span>
+          <span>{item.year > 0 ? `${item.year} • ` : ""}{getTypeLabel(item.type)}</span>
           {item.rating && (
             <span className="flex items-center gap-1 text-amber-400">
               <Star className={cn("fill-current", isCompact ? "h-[12px] w-[12px]" : "w-3.5 h-3.5")} />

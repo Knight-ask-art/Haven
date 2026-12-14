@@ -459,6 +459,14 @@ pub trait ProgressRepository {
     async fn mark_completed(&self, progress: &Progress) -> Result<String, AppError>;
     /// 最近活跃的进度列表（首页 Continue 数据源）。
     async fn recent(&self, limit: u32) -> Result<Vec<Progress>, AppError>;
+    /// 按活跃顺序分页读取进度；默认实现用于兼容仅提供 `recent` 的端口。
+    async fn recent_page(&self, limit: u32, offset: u32) -> Result<Vec<Progress>, AppError> {
+        if offset == 0 {
+            return self.recent(limit).await;
+        }
+        let mut items = self.recent(limit.saturating_add(offset)).await?;
+        Ok(items.drain(..).skip(offset as usize).collect())
+    }
 
     /// 批量：一次取回多个 MediaItem 的进度（键为 MediaItemId，仅含存在的记录；
     /// 消除 list 组装 N+1）。默认实现逐条调用；Sqlite 实现用 IN 子句覆盖。
@@ -557,9 +565,23 @@ pub trait HistoryRepository: Send + Sync {
             false,
         ))
     }
+    /// Stable keyset page ordered by `(last_active_at DESC, id DESC)`.
+    async fn recent_cursor(
+        &self,
+        limit: u32,
+        last_active_at: haven_common::UtcMillis,
+        id: HistoryEntryId,
+        direction: HistoryPageDirection,
+    ) -> Result<Vec<HistoryEntry>, AppError>;
     /// 清空全部历史（`history_clear`；单条 DELETE 语句原子，无 10k 上限问题）。
     async fn clear_all(&self) -> Result<(), AppError>;
     async fn delete(&self, id: HistoryEntryId) -> Result<bool, AppError>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryPageDirection {
+    After,
+    Before,
 }
 
 /// 搜索历史契约（V02-SETTINGS-PRIVACY-DATA-007）。
@@ -597,6 +619,13 @@ pub trait DownloadRepository {
     async fn get(&self, id: DownloadTaskId) -> Result<Option<DownloadTask>, AppError>;
     async fn save(&self, task: &DownloadTask) -> Result<(), AppError>;
     async fn list(&self, limit: u32, offset: u32) -> Result<Vec<DownloadTask>, AppError>;
+    /// Continue by the immutable sort key, even when the preceding row was deleted.
+    async fn list_before(
+        &self,
+        limit: u32,
+        created_at: haven_common::UtcMillis,
+        id: DownloadTaskId,
+    ) -> Result<Vec<DownloadTask>, AppError>;
     /// 查找同一来源和目标的可复用任务；失败/取消任务允许重新创建。
     async fn find_active(
         &self,

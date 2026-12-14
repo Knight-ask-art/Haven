@@ -32,6 +32,8 @@
 
 On first launch with an empty library, Haven opens a first-run dialog. Add a local folder containing a PDF, then open a document when scanning finishes. You can dismiss the dialog and reopen it from Home or the empty Library. There is no account, sign-in, AI setup, or cloud-drive connection required. If your release does not yet show the first-run dialog, add and scan the folder from **Settings → Storage**, then open it in **Library**.
 
+Before upgrading, close Haven and back up the entire `%APPDATA%\com.haven.reader` folder and any external media. See the [Windows recovery guide (Chinese)](docs/operations/windows-library-recovery.md) for snapshot verification and restoration to a new location.
+
 To preview the interface or build from source, see [Developer preview and builds](#developer-preview-and-builds).
 
 ## Overview
@@ -71,8 +73,8 @@ contract examples, keeping the engineering structure concise and transparent.
   strip, and RTL/LTR modes, with bounded preloading and bad-page isolation.
 - Keep favorites, progress, playback/reading history, markers, and resource-
   level Reading/Comic preferences with restart recovery.
-- Search the local library and enabled built-in sources. A failed source is
-  shown as a partial, retryable result instead of failing the entire search.
+- Ctrl+K searches the local library by default. Enable online search and submit
+  to send the query to enabled sources. Partial results remain available if a source fails.
 - Queue offline downloads with restart recovery, storage admission checks, and
   a unified notice center.
 - Cache artwork through the backend, use type-specific default-cover fallbacks,

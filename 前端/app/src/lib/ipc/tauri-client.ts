@@ -8,7 +8,7 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import { TauriUpdaterClient } from "./updater-client";
 import { guardAgentTraceGetRequest } from "./agent-trace-wire";
 
-import type { HavenClient } from "./client";
+import type { ComicPageGrantValidateRequest, ComicPageGrantValidateResultDto, HavenClient } from "./client";
 import type {
   FavoriteSetRequest,
   FavoriteSetResult,
@@ -251,6 +251,7 @@ export class TauriHavenClient implements HavenClient {
   readonly cloudBrowseRoot = this.cloudStorageIpc.cloudBrowseRoot;
   readonly cloudBrowseFolder = this.cloudStorageIpc.cloudBrowseFolder;
   readonly cloudBrowseNextPage = this.cloudStorageIpc.cloudBrowseNextPage;
+  readonly cloudBrowseAbandonPage = this.cloudStorageIpc.cloudBrowseAbandonPage;
   readonly cloudBrowseLocation = this.cloudStorageIpc.cloudBrowseLocation;
   readonly cloudRegisterFolder = this.cloudStorageIpc.cloudRegisterFolder;
   readonly cloudImportPdf = this.cloudStorageIpc.cloudImportPdf;
@@ -453,6 +454,14 @@ export class TauriHavenClient implements HavenClient {
   ): Promise<ComicPageManifestDto> {
     try {
       return await invoke<ComicPageManifestDto>("comic_page_manifest_get", { request });
+    } catch (error) {
+      throw toHavenError(error);
+    }
+  }
+
+  async comicPageGrantValidate(request: ComicPageGrantValidateRequest): Promise<ComicPageGrantValidateResultDto> {
+    try {
+      return await invoke<ComicPageGrantValidateResultDto>("comic_page_grant_validate", { request });
     } catch (error) {
       throw toHavenError(error);
     }

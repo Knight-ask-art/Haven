@@ -1,9 +1,17 @@
 import { describe, expect, it } from "vitest"
-import { sourceSwitchInitialPosition, sourceSwitchNavigationState } from "./source-switch-position"
+import { canSwitchWithoutSavingProgress, sourceSwitchInitialPosition, sourceSwitchNavigationState } from "./source-switch-position"
 import { initialPositionForSession } from "@/features/progress/lib/restore-position"
 import type { SessionOpenResultDto } from "@/lib/ipc/generated/wire"
 
 describe("same-episode source switch position", () => {
+  it("only bypasses the progress barrier after session preparation has failed", () => {
+    expect(canSwitchWithoutSavingProgress("retryable_error")).toBe(true)
+    expect(canSwitchWithoutSavingProgress("terminal_error")).toBe(true)
+    expect(canSwitchWithoutSavingProgress("idle")).toBe(false)
+    expect(canSwitchWithoutSavingProgress("opening")).toBe(false)
+    expect(canSwitchWithoutSavingProgress("ready")).toBe(false)
+  })
+
   it("carries a typed explicit position without creating a bookmark or persisting progress", () => {
     const state = sourceSwitchNavigationState("target", 123.456)
     const initial = sourceSwitchInitialPosition(state, "navigation", "target")

@@ -55,6 +55,10 @@ export function useErrorReport(): ErrorReportState {
     setError(null);
     setActionResult(null);
     setConfirmed(false);
+    // A preview is a specific report snapshot. As soon as the user asks for a
+    // replacement, the previous snapshot can no longer be confirmed or used
+    // while that replacement is pending (or after it fails).
+    setPreview(null);
     try {
       const next = await errorReportGateway.preview({ level, stableErrorCodes });
       if (id !== requestId.current) return false;

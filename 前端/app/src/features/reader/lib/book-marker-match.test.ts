@@ -23,13 +23,13 @@ function bookMarker(markerId: string, progression: number, markerType: MarkerDto
 
 describe("findBookBookmark", () => {
   it("matches the closest bookmark for the publication resource and progression", () => {
-    const markers = [bookMarker("farther", 0.508), bookMarker("closer", 0.503)]
+    const markers = [bookMarker("farther", 0.5000008), bookMarker("closer", 0.5000004)]
 
     expect(findBookBookmark(markers, MEDIA_ID, 0.5)?.markerId).toBe("closer")
   })
 
   it("rejects progression outside the tolerance or a non-bookmark marker", () => {
-    const markers = [bookMarker("outside", 0.52), bookMarker("note", 0.5, "note")]
+    const markers = [bookMarker("adjacent-page", 0.5005), bookMarker("note", 0.5, "note")]
 
     expect(findBookBookmark(markers, MEDIA_ID, 0.5)).toBeNull()
   })

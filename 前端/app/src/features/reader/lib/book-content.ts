@@ -3,11 +3,24 @@ import { trackMarkdownFences } from "./markdown-fence"
 
 export const MAX_BOOK_TEXT_BYTES = 8 * 1024 * 1024
 
+export interface BookIllustration {
+  alt: string
+  /** Place after this zero-based text paragraph; -1 means before the first paragraph. */
+  afterParagraphIndex: number
+  /** Allowed local raster MIME type when the package image passed validation. */
+  mimeType: "image/png" | "image/jpeg" | "image/gif" | null
+  /** Shared immutable package bytes; React creates a short-lived object URL. */
+  bytes: Uint8Array | null
+  unavailableReason: string | null
+}
+
 export interface BookChapter {
   id: string
   kicker: string
   title: string
   paragraphs: string[]
+  /** EPUB raster images are separate from text so paragraph anchor offsets stay stable. */
+  illustrations?: BookIllustration[]
   quote?: string
   /** EPUB-only source identity retained for internal TOC/anchor resolution. */
   sourceHref?: string

@@ -7,7 +7,7 @@ use haven_common::{AppError, ErrorKind};
 use haven_domain::comic_identity::PageIdentity;
 use haven_domain::enums::{MediaType, ResourceType};
 
-use super::session::PreparedSession;
+use super::session::{LocalContentSnapshot, PreparedSession};
 use crate::wire::SessionEngineDto;
 
 /// Provider-private page locator. Never serialize this type into IPC.
@@ -19,8 +19,7 @@ pub enum PreparedComicPageSource {
         crc32: u32,
         compressed_size: u64,
         uncompressed_size: u64,
-        source_size: u64,
-        source_sha256: [u8; 32],
+        snapshot: Arc<LocalContentSnapshot>,
     },
     DirectoryFile {
         relative_name: String,

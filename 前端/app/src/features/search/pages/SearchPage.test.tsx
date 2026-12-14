@@ -71,7 +71,7 @@ function LocationProbe() {
   return <output data-testid="location">{location.pathname}{location.search}</output>
 }
 
-async function renderPage(entry = "/search?q=三体") {
+async function renderPage(entry = "/search?q=三体", authorizeOnline = true) {
   let result!: ReturnType<typeof render>
   await act(async () => {
     result = render(
@@ -84,6 +84,12 @@ async function renderPage(entry = "/search?q=三体") {
       </MemoryRouter>,
     )
   })
+  if (authorizeOnline && screen.queryByRole("checkbox", { name: "同时搜索在线来源" })) {
+    await act(async () => {
+      fireEvent.click(screen.getByRole("checkbox", { name: "同时搜索在线来源" }))
+      fireEvent.click(screen.getByRole("button", { name: /^搜索$/ }))
+    })
+  }
   return result
 }
 
@@ -97,12 +103,52 @@ it("folds incidental matches, groups video sources, and imports the selected ori
     onEvent(event("completed"))
     return { operationId: "op-test", taskId: "task-test", alreadyRunning: false }
   })
-  await renderPage()
+  await renderPage("/search?q=三体", true)
   expect(screen.queryByRole("heading", { name: "民事裁判文书" })).toBeNull()
   const sources = screen.getByRole("group", { name: "三体的可选片源" })
   fireEvent.click(within(sources).getByRole("button", { name: "爱坤影视" }))
   await act(async () => { fireEvent.click(screen.getByRole("button", { name: "导入媒体库：三体" })) })
   expect(mocks.importSourceWork).toHaveBeenCalledWith({ operationId: "op-test", index: 2 })
+})
+
+it("shows the actual scope before submission and cancels a running source search on opt-out", async () => {
+  mocks.mode = "tauri"
+  mocks.startSourceSearch.mockImplementationOnce(async (_query, onEvent) => {
+    onEvent(event("started"))
+    return { operationId: "op-test", taskId: "task-test", alreadyRunning: false }
+  })
+  await renderPage("/search", false)
+  const input = screen.getByRole("textbox", { name: "搜索媒体库" }) as HTMLInputElement
+  const online = screen.getByRole("checkbox", { name: "同时搜索在线来源" })
+  expect(input.placeholder).toBe("搜索本地媒体库")
+  expect(screen.getByText("搜索本地媒体库")).toBeTruthy()
+  fireEvent.click(online)
+  expect(input.placeholder).toBe("搜索媒体库和已启用的在线来源")
+  expect(screen.getByText("搜索媒体库和已启用的在线来源")).toBeTruthy()
+  expect(mocks.startSourceSearch).not.toHaveBeenCalled()
+  await act(async () => {
+    fireEvent.change(input, { target: { value: "三体" } })
+    fireEvent.keyDown(input, { key: "Enter" })
+  })
+  expect(mocks.startSourceSearch).toHaveBeenCalledOnce()
+  await act(async () => { fireEvent.click(online) })
+  expect(input.placeholder).toBe("搜索本地媒体库")
+  expect(mocks.cancelSourceSearch).toHaveBeenCalledWith("op-test")
+  expect(screen.queryByRole("region", { name: "来源结果" })).toBeNull()
+  fireEvent.click(online)
+  expect(mocks.startSourceSearch).toHaveBeenCalledOnce()
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "搜索" })) })
+  expect(mocks.startSourceSearch).toHaveBeenCalledTimes(2)
+})
+
+it("keeps deep links local until the user explicitly opts in and submits", async () => {
+  await renderPage("/search?q=三体", false)
+  expect(mocks.searchLocalLibrary).toHaveBeenCalledWith("三体", "all", expect.any(AbortSignal))
+  expect(mocks.startSourceSearch).not.toHaveBeenCalled()
+  fireEvent.click(screen.getByRole("checkbox", { name: "同时搜索在线来源" }))
+  expect(mocks.startSourceSearch).not.toHaveBeenCalled()
+  fireEvent.click(screen.getByRole("button", { name: /^搜索$/ }))
+  expect(mocks.startSourceSearch).toHaveBeenCalledOnce()
 })
 
 beforeEach(() => {
@@ -115,6 +161,7 @@ beforeEach(() => {
     onEvent(event("completed"))
     return { operationId: "op-test", taskId: "task-test", alreadyRunning: false }
   })
+
   mocks.cancelSourceSearch.mockReset().mockResolvedValue(undefined)
   mocks.importSourceWork.mockReset().mockResolvedValue({ workId: "imported-work" })
   mocks.recordSearchHistory.mockReset().mockResolvedValue([])
@@ -124,6 +171,23 @@ beforeEach(() => {
 })
 
 afterEach(() => cleanup())
+
+it("does not send a history selection online even when the checkbox remains checked", async () => {
+  mocks.listSearchHistory.mockResolvedValue(["旧搜索词"])
+  await renderPage("/search")
+  fireEvent.click(screen.getByRole("button", { name: "旧搜索词" }))
+  expect(mocks.searchLocalLibrary).toHaveBeenLastCalledWith("旧搜索词", "all", expect.any(AbortSignal))
+  expect(mocks.startSourceSearch).not.toHaveBeenCalled()
+})
+
+it("keeps completed local pages visible when a later page fails", async () => {
+  const laterPageFailure = Object.assign(new Error("later page failed"), { partialResults: [localItems[0]] })
+  mocks.searchLocalLibrary.mockRejectedValueOnce(laterPageFailure)
+  await renderPage()
+  const local = screen.getByRole("region", { name: "本地媒体库" })
+  expect(within(local).getByRole("button", { name: "查看作品：三体" })).toBeTruthy()
+  expect(within(local).getByText("无法加载搜索结果")).toBeTruthy()
+})
 
 it.each(["book", "comic", "video"] as const)("filters %s boards and searches with their explicit category", async (category) => {
   mocks.boards = (["book", "comic", "video"] as const).map((kind) => ({ boardId: `unrelated-${kind}`, category: kind, title: `${kind}榜`, subtitle: "官方榜单", items: [{title: `${kind}作品`, subtitle: "作者", description: "", posterUri: null, statusBadge: null}] }))
@@ -171,6 +235,19 @@ describe("SearchPage result presentation and existing actions", () => {
     expect(mocks.removeSearchHistory).toHaveBeenNthCalledWith(1, "三体")
     expect(mocks.removeSearchHistory).toHaveBeenNthCalledWith(2, "三体")
     expect(screen.queryByRole("button", { name: "删除搜索历史：三体" })).toBeNull()
+  })
+  it("reports a failed local history write and retries only that local write", async () => {
+    mocks.recordSearchHistory.mockRejectedValueOnce(new Error("disk full")).mockResolvedValueOnce(["三体"])
+    await renderPage("/search", false)
+    await act(async () => {
+      fireEvent.change(screen.getByPlaceholderText("搜索本地媒体库"), { target: { value: "三体" } })
+      fireEvent.keyDown(screen.getByPlaceholderText("搜索本地媒体库"), { key: "Enter" })
+    })
+    expect(screen.getByRole("alert").textContent).toContain("本地搜索历史未能保存")
+    expect(mocks.startSourceSearch).not.toHaveBeenCalled()
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "重试保存" })) })
+    expect(mocks.recordSearchHistory).toHaveBeenCalledTimes(2)
+    expect(mocks.startSourceSearch).not.toHaveBeenCalled()
   })
   it("does not query sources during typing pauses; explicit submit starts the search", async () => {
     vi.useFakeTimers()
@@ -274,14 +351,15 @@ describe("SearchPage result presentation and existing actions", () => {
     expect(mocks.startSourceSearch).not.toHaveBeenCalled()
   })
 
-  it("passes category selection to both searches and preserves the URL query", async () => {
+  it("keeps category changes local until another explicit online search submission", async () => {
     mocks.searchLocalLibrary.mockImplementation(async (_query, category) => localItems.filter((item) => category === "all" || item.category === category))
     await renderPage()
     await act(async () => { fireEvent.click(screen.getByRole("button", { name: "图书" })) })
     expect(screen.getByRole("button", { name: "图书" }).getAttribute("aria-pressed")).toBe("true")
     expect((screen.getByRole("combobox", { name: "搜索分类" }) as HTMLSelectElement).value).toBe("book")
     expect(mocks.searchLocalLibrary).toHaveBeenLastCalledWith("三体", "book", expect.any(AbortSignal))
-    expect(mocks.startSourceSearch).toHaveBeenLastCalledWith("三体", expect.any(Function), "book")
+    expect(mocks.startSourceSearch).toHaveBeenCalledOnce()
+    expect(mocks.startSourceSearch).toHaveBeenCalledWith("三体", expect.any(Function), undefined)
     expect(screen.getByTestId("location").textContent).toContain("category=book")
     expect(screen.queryByRole("button", { name: "查看作品：三体剧集" })).toBeNull()
   })
@@ -607,6 +685,20 @@ it("distinguishes no playable video sources from an unsuccessful title search an
   await act(async () => { fireEvent.click(screen.getByRole("button", {name:"启用未设置的内置影视源"})) })
   expect(mocks.startSourceSearch).toHaveBeenCalledTimes(2)
   expect(screen.queryByText(/没有已启用且已配置的影视播放来源/)).toBeNull()
+})
+
+it("A18 shows the actual missing-video-source recovery during an all-category search", async () => {
+  mocks.startSourceSearch.mockImplementationOnce(async (_query, emit) => {
+    emit(event("started"))
+    emit({ ...event("warning"), data: { sourceId: null, works: [], code: "NO_VIDEO_PLAYBACK_SOURCE", message: null } })
+    emit(event("completed"))
+    return { operationId: "op-all", taskId: "task-all", alreadyRunning: false }
+  })
+  await renderPage("/search?q=影片")
+  expect(screen.getByText(/没有已启用且已配置的影视播放来源/)).toBeTruthy()
+  expect(screen.getByRole("button", { name: "启用未设置的内置影视源" })).toBeTruthy()
+  expect(screen.getByRole("button", { name: "管理影视来源" })).toBeTruthy()
+  expect(screen.queryByText("如果你在找影视资源，可检查是否已启用影视来源。")).toBeNull()
 })
 
 

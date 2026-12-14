@@ -517,9 +517,6 @@ export function EpisodeDrawer({
                 <span>{isAscending ? "正序" : "倒序"}</span>
               </button>
             </div>
-            <span className="text-xs font-semibold text-muted-foreground">
-              05|周五上午
-            </span>
           </div>
 
           {/* 集数与二级标题列表/网格 */}

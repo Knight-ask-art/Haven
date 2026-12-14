@@ -41,4 +41,20 @@ describe("settings runtime boundary", () => {
     expect(result.snapshot.general).toMatchObject({ section: "general", launchPage: "home", restoreSession: false })
     expect(result.snapshot.appearance).toMatchObject({ section: "appearance", theme: "dark", density: "compact", sidebar: "collapsed", reduceMotion: true })
   })
+
+  it("does not wait for the interface font directory before returning saved startup settings", async () => {
+    let resolveFonts!: (assets: []) => void
+    const pendingFonts = new Promise<[]>(resolve => { resolveFonts = resolve })
+    const loaded = await loadSettingsRuntimeSnapshot({
+      settingsGet: async (section) => section === "general"
+        ? { value: { section: "general", launchPage: "library", restoreSession: false, language: "zh_cn", notifications: true }, revision: "general-1" }
+        : { value: { section: "appearance", theme: "dark", density: "compact", sidebar: "auto", reduceMotion: false, interfaceFontMode: "system" }, revision: "appearance-1" },
+    }, { assetList: () => pendingFonts })
+
+    expect(loaded.snapshot.general.launchPage).toBe("library")
+    expect(loaded.snapshot.appearance.theme).toBe("dark")
+    expect(loaded.degraded).toBe(false)
+    resolveFonts([])
+    await expect(loaded.fontAssets).resolves.toEqual([])
+  })
 })

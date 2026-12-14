@@ -117,6 +117,7 @@ const CATEGORY_CONFIG: Record<BrowseCategory, {
 }
 
 const DEFAULT_CATEGORY: BrowseCategory = "video"
+const PRODUCTION_FILTER_KEYS = new Set(["year", "letter"])
 
 interface ItemMeta {
   region?: string
@@ -227,6 +228,7 @@ export function LibraryBrowsePage() {
   const categoryKey = getCategoryKey(category)
   const categoryConfig = CATEGORY_CONFIG[categoryKey]
   const filterGroups = CATEGORY_FILTERS[categoryKey]
+  const desktopFilters = isTauriRuntime()
   // 数据层接线（SLICE-LIBRARY-001）：经 gateway 拉取 library_list 投影，
   // 分类过滤与筛选仍在本页客户端进行（与既有交互一致）。
   const [browseItems, setBrowseItems] = useState<LibraryMediaItemData[]>([])
@@ -345,6 +347,9 @@ export function LibraryBrowsePage() {
   const [filters, setFilters] = useState<Record<string, string>>(() => {
     const result: Record<string, string> = {}
     for (const group of filterGroups) {
+      // Old browser URLs can carry demo-only metadata filters. Do not let an
+      // invisible criterion hide real library results on desktop.
+      if (desktopFilters && !PRODUCTION_FILTER_KEYS.has(group.key)) continue
       const value = searchParams.get(group.key)
       if (value) result[group.key] = value
     }
@@ -443,6 +448,7 @@ export function LibraryBrowsePage() {
         || item.originalTitle?.toLowerCase().includes(normalizedQuery)
 
       for (const group of filterGroups) {
+        if (desktopFilters && !PRODUCTION_FILTER_KEYS.has(group.key)) continue
         const value = filters[group.key]
         if (!value || value === "全部") continue
 
@@ -563,10 +569,8 @@ export function LibraryBrowsePage() {
 
   // WorkCard exposes releaseYear and titles, but no file extension/genre/source
   // facts. Keep only filters whose predicates are backed by the production DTO.
-  const productionSupported = new Set(["year", "letter"])
-  const desktopFilters = isTauriRuntime()
   const supportedFilterGroups = desktopFilters
-    ? filterGroups.filter((group) => productionSupported.has(group.key))
+    ? filterGroups.filter((group) => PRODUCTION_FILTER_KEYS.has(group.key))
     : filterGroups
   const yearOptions = (options: string[]) => {
     const yearChoices = new Set([...options.filter(v => /^\d{4}$/.test(v)).map(Number),
@@ -767,7 +771,7 @@ export function LibraryBrowsePage() {
           <div className="flex flex-col gap-[16px] border-b border-black/5 dark:border-white/10 pb-[16px] sm:flex-row sm:items-center sm:justify-between">
             <div>
               <h2 className="text-xl sm:text-2xl font-bold tracking-tight">{categoryConfig.title.replace("库", "")}结果</h2>
-              <p className="mt-1 text-xs font-medium text-muted-foreground">{isLoading ? "正在读取作品…" : loadError && !filteredItems.length ? "无法确认查找结果" : partialError ? `结果未查完 · 已找到 ${filteredItems.length} 项` : searchingLaterPages ? `仍在查找 · 已找到 ${filteredItems.length} 项` : `找到 ${filteredItems.length} 项符合条件的作品`}</p>
+              <p className="mt-1 text-xs font-medium text-muted-foreground">{isLoading ? "正在读取作品…" : loadError && !filteredItems.length ? "无法确认查找结果" : partialError ? `结果未查完 · 当前匹配 ${filteredItems.length} 项` : searchingLaterPages ? `仍在查找 · 当前匹配 ${filteredItems.length} 项` : nextCursor !== null ? `已加载 ${browseItems.length} 项，仍有后续内容` : `找到 ${filteredItems.length} 项符合条件的作品`}</p>
             </div>
 
             <div className="flex items-center gap-1.5 bg-black/5 dark:bg-white/5 p-1 rounded-full border border-black/5 dark:border-white/5 self-start sm:self-auto">
@@ -815,15 +819,15 @@ export function LibraryBrowsePage() {
             <p className="mt-8 text-sm text-muted-foreground" role="status">正在查找剩余作品…</p>
           ) : sliceState.kind === "empty" ? (
             <div className="mt-[48px] flex min-h-[300px] flex-col items-center justify-center rounded-[2rem] border border-dashed border-border bg-black/5 dark:bg-white/5 text-center p-[32px]">
-              <p className="text-base font-bold">没有找到匹配的{categoryConfig.title.replace("库", "")}内容</p>
-              <p className="mt-[8px] text-xs text-muted-foreground max-w-sm">试试清除筛选条件，或者切换其他分类进行浏览。</p>
-              <button
+              <p className="text-base font-bold">{activeFilterCount > 0 || query ? `没有找到匹配的${categoryConfig.title.replace("库", "")}内容` : `当前${categoryConfig.title.replace("库", "")}暂无作品`}</p>
+              <p className="mt-[8px] text-xs text-muted-foreground max-w-sm">{activeFilterCount > 0 || query ? "试试清除筛选条件，或者切换其他分类进行浏览。" : "导入或添加内容后，会显示在这个分类中。"}</p>
+              {(activeFilterCount > 0 || query) && <button
                 type="button"
                 onClick={clearFilters}
                 className="mt-6 rounded-full bg-foreground px-5 py-[10px] text-xs font-bold text-background transition-transform hover:scale-105 active:scale-95"
               >
                 重置所有筛选
-              </button>
+              </button>}
               {nextCursor && (
                 <button
                   type="button"
@@ -853,7 +857,7 @@ export function LibraryBrowsePage() {
               {nextCursor && (
                 <div className="mt-8 flex flex-col items-center gap-2">
                   <p className="text-xs text-muted-foreground">
-                    已加载 {browseItems.length} 项{total !== null ? ` / 媒体库共 ${total} 项` : ""}
+                    已加载 {browseItems.length} 项{total !== null ? ` / 本次查询共 ${total} 项` : ""}
                   </p>
                   <button
                     type="button"
@@ -894,6 +898,7 @@ function FilterRow({
             <button
               key={option}
               type="button"
+              aria-pressed={isSelected}
               onClick={() => onChange(option)}
               className={cn(
                 "whitespace-nowrap rounded-full px-3.5 py-1 text-xs font-semibold transition-all duration-200 cursor-pointer select-none",

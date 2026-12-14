@@ -41,4 +41,13 @@ describe("stored source selection", () => {
     expect(onSelect).toHaveBeenCalledTimes(1)
     expect(onSelect).toHaveBeenCalledWith("media-a", "mirror", undefined)
   })
+  it("keeps the left anchored source popup within a narrow viewport width", async () => {
+    render(<StoredSourcePicker session={session} beforeSwitch={async () => undefined} onSelect={vi.fn()} />)
+    fireEvent.click(screen.getByText("切换来源"))
+    await screen.findByText("镜像来源")
+    const popup = screen.getByText("已入库来源").parentElement!
+    expect(popup.className).toContain("left-0")
+    expect(popup.className).toContain("w-[min(20rem,calc(100vw-2.5rem))]")
+    expect(popup.className).not.toContain("right-0")
+  })
 })

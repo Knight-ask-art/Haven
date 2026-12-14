@@ -5,7 +5,12 @@ import type { ProgressSummaryDto } from "./ProgressSummaryDto";
 /**
  * 历史条目投影（契约 §23：列表 Item 带目标类型与明确 ID）。
  */
-export type HistoryEntryDto = { historyEntryId: string, mediaItemId: string, workId: string, editionId: string, startedAt: string, lastActiveAt: string, completedAt: string | null, 
+export type HistoryEntryDto = { historyEntryId: string, mediaItemId: string, workId: string, editionId: string, startedAt: string, lastActiveAt: string, 
+/**
+ * Exact UTC milliseconds for stable history keyset cursors. The display
+ * field above is RFC3339 formatted to whole seconds and is not a cursor.
+ */
+lastActiveAtMs: number, completedAt: string | null, 
 /**
  * 精确指向此历史条目的消费目标；绝不能从同一 Work 的首集或当前卡片投影推断。
  */

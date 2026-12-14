@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import type { LibraryMediaItemData } from "@/features/library/components/MediaItem"
-import type { PageDto, WorkCardDto } from "@/lib/ipc/generated/wire"
+import type { PageDto, ProgressSummaryDto, WorkCardDto } from "@/lib/ipc/generated/wire"
 
 const mocks = vi.hoisted(() => ({
   getHavenClient: vi.fn(),
@@ -12,6 +12,7 @@ const mocks = vi.hoisted(() => ({
 vi.mock("@/lib/ipc/runtime", () => ({
   getHavenClient: mocks.getHavenClient,
   getHavenClientMode: mocks.getHavenClientMode,
+  isTauriRuntime: () => mocks.getHavenClientMode() === "tauri",
 }))
 
 vi.mock("@/lib/havenState", () => ({
@@ -19,7 +20,7 @@ vi.mock("@/lib/havenState", () => ({
   getStoredFavoriteIds: mocks.getStoredFavoriteIds,
 }))
 
-import { getContinueFootprintItems, getFavoriteFootprintItems, getRecentActivityFootprintItems } from "./footprints-gateway"
+import { getContinueFootprintItems, getFavoriteFootprintItems, getRecentActivityFootprintItems, getRecentActivityHistoryPage } from "./footprints-gateway"
 
 function workCard(): WorkCardDto {
   return {
@@ -29,7 +30,7 @@ function workCard(): WorkCardDto {
     description: null,
     categories: ["book"],
     availableMediaTypes: ["book"],
-    posterUri: "session://poster",
+    posterUri: "haven://artwork/poster",
     backdropUri: null,
     releaseYear: 2025,
     ratingValue: null,
@@ -74,7 +75,7 @@ describe("footprints gateway runtime boundary", () => {
         title: "真实作品",
         subtitle: "已收藏 · 图书",
         typeBadge: "图书",
-        imageUrl: "session://poster",
+        imageUrl: "haven-resource://artwork/poster",
         artworkCategory: "book",
       },
     ])
@@ -91,6 +92,122 @@ describe("footprints gateway runtime boundary", () => {
     mocks.getHavenClient.mockReturnValue({ libraryList })
     expect((await getFavoriteFootprintItems()).map((item) => item.id)).toEqual(["old-favorite"])
     expect(libraryList.mock.calls[1][0].cursor).toBe("next")
+  })
+
+  it("requests one extra history row and returns a stable time plus ID boundary", async () => {
+    mocks.getHavenClientMode.mockReturnValue("tauri")
+    const card = workCard()
+    const rows = Array.from({ length: 201 }, (_, index) => ({
+      historyEntryId: `history-${index}`,
+      mediaItemId: `media-${index}`,
+      workId: card.workId,
+      editionId: "edition-1",
+      startedAt: "2026-09-06T00:00:00.000Z",
+      lastActiveAt: "2026-09-06T00:00:00Z",
+      lastActiveAtMs: 1_788_652_800_123,
+      completedAt: null,
+      primaryAction: null,
+      progress: null,
+    }))
+    const historyList = vi.fn().mockResolvedValue(rows)
+    mocks.getHavenClient.mockReturnValue({ historyList, libraryList: vi.fn().mockResolvedValue(page([card])) })
+
+    const result = await getRecentActivityHistoryPage(null)
+
+    expect(historyList).toHaveBeenCalledExactlyOnceWith({ limit: 201, direction: "after" })
+    expect(result.items).toHaveLength(200)
+    expect(result.hasMore).toBe(true)
+    expect(result.nextCursor).toEqual({ lastActiveAt: rows[199].lastActiveAtMs, historyEntryId: "history-199" })
+  })
+
+  it("skips entries that move across the saved boundary and scans for the next distinct row", async () => {
+    mocks.getHavenClientMode.mockReturnValue("tauri")
+    const card = workCard()
+    const entry = (index: number, lastActiveAtMs = 1_788_652_800_123) => ({
+      historyEntryId: `history-${String(index).padStart(4, "0")}`,
+      mediaItemId: `media-${index}`,
+      workId: card.workId,
+      editionId: "edition-1",
+      startedAt: "2026-09-06T00:00:00.000Z",
+      lastActiveAt: "2026-09-06T00:00:00Z",
+      lastActiveAtMs,
+      completedAt: null,
+      primaryAction: null,
+      progress: null,
+    })
+    const firstRows = Array.from({ length: 201 }, (_, index) => entry(200 - index))
+    const laterRows = Array.from({ length: 200 }, (_, index) => entry(400 - index, 1_788_652_800_000))
+    const historyList = vi.fn()
+      .mockResolvedValueOnce(firstRows)
+      .mockResolvedValueOnce([...laterRows, entry(100, 1_788_652_800_000)])
+      .mockResolvedValueOnce([entry(0, 1_788_652_800_000)])
+    mocks.getHavenClient.mockReturnValue({ historyList, libraryList: vi.fn().mockResolvedValue(page([card])) })
+
+    const firstPage = await getRecentActivityHistoryPage(null)
+    const nextPage = await getRecentActivityHistoryPage(firstPage.nextCursor, firstPage.items.map((item) => item.id))
+
+    expect(nextPage.items).toHaveLength(200)
+    expect(nextPage.items.some((item) => item.id === "history-0100")).toBe(false)
+    expect(nextPage.hasMore).toBe(true)
+    expect(nextPage.nextCursor?.historyEntryId).toBe("history-0201")
+    expect(historyList).toHaveBeenCalledTimes(3)
+    expect(historyList.mock.calls[2]?.[0]).toMatchObject({ cursor: expect.objectContaining({ historyEntryId: "history-0100", lastActiveAt: 1_788_652_800_000 }) })
+  })
+
+  it("keeps the legacy offset-based historyList API available", async () => {
+    mocks.getHavenClientMode.mockReturnValue("tauri")
+    const historyList = vi.fn().mockResolvedValue([])
+    mocks.getHavenClient.mockReturnValue({ historyList, libraryList: vi.fn().mockResolvedValue(page([])) })
+    await expect(getRecentActivityFootprintItems(200)).resolves.toEqual([])
+    expect(historyList).toHaveBeenCalledExactlyOnceWith({ limit: 200, offset: 200 })
+  })
+
+  it("reads past duplicate progress rows before limiting Continue works", async () => {
+    mocks.getHavenClientMode.mockReturnValue("tauri")
+    const progress = (mediaItemId: string): ProgressSummaryDto => ({
+      mediaItemId,
+      completion: "in_progress",
+      progressRatio: 0.2,
+      revision: "rev",
+      updatedAt: "2026-01-01T00:00:00Z",
+      locator: { version: 1, kind: "book", data: { publicationResource: "chapter-1", formatLocator: null, progression: 0.2, textAnchor: null } },
+    })
+    const duplicateCard = { ...workCard(), workId: "work-many-episodes", title: "Many episodes", progress: progress("episode") }
+    const laterCard = { ...workCard(), workId: "work-after-page", title: "Later work", progress: progress("later-item") }
+    const libraryList = vi.fn().mockResolvedValue(page([duplicateCard, laterCard]))
+    const progressRecent = vi.fn()
+      .mockResolvedValueOnce(Array.from({ length: 200 }, () => progress("episode")))
+      .mockResolvedValueOnce([progress("later-item")])
+      .mockResolvedValueOnce([])
+    mocks.getHavenClient.mockReturnValue({ libraryList, progressRecent })
+
+    const result = await getContinueFootprintItems()
+
+    expect(result.map((item) => item.workId)).toEqual(["work-many-episodes", "work-after-page"])
+    expect(progressRecent).toHaveBeenNthCalledWith(1, { limit: 200, offset: 0 })
+    expect(progressRecent).toHaveBeenNthCalledWith(2, { limit: 200, offset: 200 })
+    expect(progressRecent).toHaveBeenNthCalledWith(3, { limit: 200, offset: 400 })
+  })
+
+  it("stops and reports an incomplete result when pagination repeats the same media items", async () => {
+    mocks.getHavenClientMode.mockReturnValue("tauri")
+    const progress: ProgressSummaryDto = {
+      mediaItemId: "episode",
+      completion: "in_progress",
+      progressRatio: 0.2,
+      revision: "rev",
+      updatedAt: "2026-01-01T00:00:00Z",
+      locator: { version: 1, kind: "book", data: { publicationResource: "chapter-1", formatLocator: null, progression: 0.2, textAnchor: null } },
+    }
+    const card = { ...workCard(), progress }
+    const repeatedPage = Array.from({ length: 200 }, () => progress)
+    const libraryList = vi.fn().mockResolvedValue(page([card]))
+    const progressRecent = vi.fn().mockResolvedValue(repeatedPage)
+    mocks.getHavenClient.mockReturnValue({ libraryList, progressRecent })
+
+    await expect(getContinueFootprintItems()).rejects.toThrow("分页没有前进")
+    expect(progressRecent).toHaveBeenCalledTimes(2)
+    expect(progressRecent).toHaveBeenLastCalledWith({ limit: 200, offset: 200 })
   })
 
   it("fails closed for an unavailable browser instead of reading Demo storage", async () => {
@@ -158,7 +275,7 @@ describe("footprints gateway runtime boundary", () => {
     }
     const client = {
       libraryList: vi.fn().mockResolvedValue(page([card])),
-      progressRecent: vi.fn().mockResolvedValue([card.progress]),
+      progressRecent: vi.fn().mockResolvedValueOnce([card.progress]).mockResolvedValueOnce([]),
     }
     mocks.getHavenClient.mockReturnValue(client)
 

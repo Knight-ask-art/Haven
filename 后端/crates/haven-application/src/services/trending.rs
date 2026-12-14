@@ -117,12 +117,19 @@ pub trait ArtworkCachePort: Send + Sync {
     }
 }
 
+type RefreshResult = Result<TrendingBoardsDto, AppError>;
+
 #[derive(Default)]
 struct RefreshGateState {
-    in_flight: bool,
-    completion: Option<Arc<watch::Sender<u64>>>,
-    last_result: Option<Result<TrendingBoardsDto, AppError>>,
-    cooldown_until: Option<Instant>,
+    // Only the caller doing the work owns the sender. Cancelling that caller
+    // closes the channel, wakes all waiters and makes the next request eligible.
+    in_flight: Option<watch::Receiver<Option<RefreshResult>>>,
+    cooldown: Option<(Instant, RefreshResult)>,
+}
+
+enum RefreshPermit {
+    Lead(watch::Sender<Option<RefreshResult>>),
+    Follow(watch::Receiver<Option<RefreshResult>>),
 }
 
 #[derive(Debug, Clone)]
@@ -161,73 +168,61 @@ impl TrendingService {
 
     /// 显式技术刷新：检查 TTL，单飞访问 Provider，按榜单合并并写回缓存。
     pub async fn refresh(&self) -> Result<TrendingBoardsDto, AppError> {
-        let (waiter, immediate) = {
+        let permit = {
             let mut gate = self
                 .gate
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if gate.in_flight {
-                let receiver = gate.completion.as_ref().map(|sender| sender.subscribe());
-                (receiver, None)
-            } else if gate
-                .cooldown_until
-                .is_some_and(|until| until > Instant::now())
+            if let Some((until, result)) = &gate.cooldown
+                && *until > Instant::now()
             {
-                let result = gate
-                    .last_result
-                    .clone()
-                    .unwrap_or_else(|| Err(refresh_failed("热榜刷新正在冷却，请稍后重试")));
-                (None, Some(result))
+                return result.clone();
+            }
+            if let Some(receiver) = &gate.in_flight
+                && receiver.has_changed().is_ok()
+            {
+                RefreshPermit::Follow(receiver.clone())
             } else {
-                gate.in_flight = true;
-                gate.cooldown_until = None;
-                let (sender, _receiver) = watch::channel(0_u64);
-                gate.completion = Some(Arc::new(sender));
-                (None, None)
+                let (sender, receiver) = watch::channel(None);
+                gate.cooldown = None;
+                gate.in_flight = Some(receiver);
+                RefreshPermit::Lead(sender)
             }
         };
-
-        if let Some(mut receiver) = waiter {
-            // The watch receiver is subscribed while holding the gate lock, so
-            // a fast completion cannot be lost between observing `in_flight`
-            // and awaiting the result.
-            let _ = receiver.changed().await;
-            return self
-                .gate
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .last_result
-                .clone()
-                .unwrap_or_else(|| Err(refresh_failed("热榜刷新未返回结果")));
-        }
-        if let Some(result) = immediate {
-            return result;
-        }
+        let sender = match permit {
+            RefreshPermit::Follow(mut receiver) => {
+                // Read this attempt's result, even if a later refresh has
+                // already completed by the time this waiter is scheduled.
+                receiver
+                    .changed()
+                    .await
+                    .map_err(|_| refresh_failed("热榜刷新已中断，请重试"))?;
+                return receiver
+                    .borrow()
+                    .clone()
+                    .unwrap_or_else(|| Err(refresh_failed("热榜刷新未返回结果")));
+            }
+            RefreshPermit::Lead(sender) => sender,
+        };
 
         let attempt = self.refresh_once().await;
-        let result = attempt
+        let needs_cooldown = attempt
             .as_ref()
-            .map(|outcome| outcome.dto.clone())
-            .map_err(Clone::clone);
-        let notify = {
-            let mut gate = self
-                .gate
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            gate.last_result = Some(result.clone());
-            gate.in_flight = false;
-            if attempt
-                .as_ref()
-                .map_or(true, |outcome| outcome.warning.is_some())
-            {
-                gate.cooldown_until = Some(Instant::now() + TRENDING_REFRESH_COOLDOWN);
-            }
-            gate.completion.take()
-        };
-        if let Some(sender) = notify {
-            let next = (*sender.borrow()).saturating_add(1);
-            let _ = sender.send(next);
+            .map_or(true, |outcome| outcome.warning.is_some());
+        let result = attempt.map(|mut outcome| {
+            outcome.dto.refresh_warning =
+                outcome.warning.map(|error| error.user_message().to_owned());
+            outcome.dto
+        });
+        let mut gate = self
+            .gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        gate.in_flight = None;
+        if needs_cooldown {
+            gate.cooldown = Some((Instant::now() + TRENDING_REFRESH_COOLDOWN, result.clone()));
         }
+        sender.send_replace(Some(result.clone()));
         result
     }
 
@@ -407,21 +402,22 @@ impl TrendingService {
     ) -> TrendingBoardsDto {
         let mut by_id = BTreeMap::new();
         for entry in entries {
-            if entry.refreshed_at < now - TRENDING_STALE_WINDOW_MS {
-                continue;
-            }
-            let board_id = entry.board.board_id.clone();
-            if valid_cached_board(&entry) {
-                by_id.insert(board_id, entry.board);
+            if entry.refreshed_at >= now - TRENDING_STALE_WINDOW_MS && valid_cached_board(&entry) {
+                by_id.insert(entry.board.board_id.clone(), entry);
             }
         }
+        let last_refreshed_at = by_id.values().map(|entry| entry.refreshed_at).max();
+        let stale_cache = by_id.values().any(|entry| entry.expires_at <= now);
         let boards = CANONICAL_BOARD_IDS
             .iter()
-            .filter_map(|id| by_id.remove(*id))
+            .filter_map(|id| by_id.remove(*id).map(|entry| entry.board))
             .collect();
         TrendingBoardsDto {
             schema_version: 1,
             boards,
+            stale_cache,
+            last_refreshed_at,
+            refresh_warning: None,
         }
     }
 }
@@ -641,6 +637,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancelling_the_leader_releases_waiters_and_allows_a_fresh_attempt() {
+        let provider = Arc::new(FakeProvider {
+            calls: AtomicUsize::new(0),
+            delay: Duration::from_millis(20),
+        });
+        let service = TrendingService::new(
+            provider.clone(),
+            Arc::new(FakeCache::default()),
+            Arc::new(FakeArtwork),
+        );
+        let mut leader = Box::pin(service.refresh());
+        let mut follower = Box::pin(service.refresh());
+        // Poll each future exactly once without relying on scheduler timing.
+        for attempt in [&mut leader, &mut follower] {
+            tokio::select! {
+                biased;
+                _ = attempt => panic!("refresh completed before the provider"),
+                _ = std::future::ready(()) => {}
+            }
+        }
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+        drop(leader);
+        let error = tokio::time::timeout(Duration::from_secs(1), follower)
+            .await
+            .expect("waiter stuck after leader cancellation")
+            .unwrap_err();
+        assert!(error.user_message().contains("中断"));
+        let fresh = tokio::time::timeout(Duration::from_secs(1), service.refresh())
+            .await
+            .expect("refresh gate stuck")
+            .unwrap();
+        assert_eq!(fresh.boards.len(), 6);
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+        assert!(!fresh.stale_cache);
+        assert!(fresh.last_refreshed_at.is_some());
+        assert!(fresh.refresh_warning.is_none());
+    }
+
+    #[tokio::test]
     async fn invalid_remote_artwork_only_removes_poster() {
         struct FailingArtwork;
         #[async_trait]
@@ -741,10 +776,14 @@ mod tests {
         });
         let service = TrendingService::new(provider.clone(), cache, Arc::new(FakeArtwork));
 
-        assert_eq!(service.refresh().await.unwrap().boards.len(), 1);
+        let stale = service.refresh().await.unwrap();
+        assert_eq!(stale.boards.len(), 1);
+        assert!(stale.stale_cache);
+        assert_eq!(stale.last_refreshed_at, Some(now - 1_000));
+        assert_eq!(stale.refresh_warning.as_deref(), Some("unavailable"));
         // The stale fallback is an intentional successful response, but the
         // failed attempt still enters the 60-second single-flight cooldown.
-        assert_eq!(service.refresh().await.unwrap().boards.len(), 1);
+        assert_eq!(service.refresh().await.unwrap(), stale);
         assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
     }
 
@@ -791,8 +830,15 @@ mod tests {
         });
         let service = TrendingService::new(provider.clone(), cache, Arc::new(FakeArtwork));
 
-        assert_eq!(service.refresh().await.unwrap().boards.len(), 1);
-        assert_eq!(service.refresh().await.unwrap().boards.len(), 1);
+        let stale = service.refresh().await.unwrap();
+        assert_eq!(stale.boards.len(), 1);
+        assert!(stale.stale_cache);
+        assert_eq!(stale.last_refreshed_at, Some(now - 1_000));
+        assert_eq!(
+            stale.refresh_warning.as_deref(),
+            Some("热榜来源暂时没有可用数据")
+        );
+        assert_eq!(service.refresh().await.unwrap(), stale);
         assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
     }
 }

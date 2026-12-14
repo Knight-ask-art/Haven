@@ -18,7 +18,7 @@ export function LibraryTVHeroInfo({ item }: LibraryTVHeroInfoProps) {
               {item.badge}
             </span>
           )}
-          <span>{item.year}</span>
+          {item.year > 0 && <span>{item.year}</span>}
           {item.rating && (
             <span className="flex items-center gap-1.5 text-amber-400">
               <Star className="w-5 h-5 fill-current" />

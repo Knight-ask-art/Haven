@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import type { ComicPageModel } from "./comic-reader-model"
 import { ComicPageResourcePool } from "./comic-page-resource-pool"
 
@@ -18,6 +18,201 @@ function pages(count: number): ComicPageModel[] {
 }
 
 describe("comic-page-resource-pool", () => {
+  it("makes a real controlled preload and validates the exact page before reusing its node", async () => {
+    const originalImage = globalThis.Image
+    const created: FakeImage[] = []
+    class FakeImage {
+      onload: (() => void) | null = null
+      onerror: (() => void) | null = null
+      naturalWidth = 100
+      naturalHeight = 100
+      src = ""
+      className = ""
+      alt = ""
+      style = {} as CSSStyleDeclaration
+      parentElement: Element | null = null
+      removeAttribute(name: string) { if (name === "src") this.src = "" }
+      constructor() { created.push(this) }
+    }
+    vi.stubGlobal("Image", FakeImage)
+    try {
+      const validate = vi.fn(async () => ({ width: 100, height: 100 }))
+      const pool = new ComicPageResourcePool(pages(4), { sessionId: "session-x", canPreloadLocally: true, validateGrant: validate })
+      pool.retain([1, 2])
+      pool.prefetch([2])
+      expect(created).toHaveLength(1)
+      expect(created[0].src).toBe(`${pageUri(2)}?preload=1`)
+      created[0].onload?.()
+
+      const result = await pool.load(2)
+      expect(result.status).toBe("loaded")
+      if (result.status !== "loaded") throw new Error("expected preloaded image")
+      expect(validate).toHaveBeenCalledWith({ sessionId: "session-x", pageId: "page-1", grantId: "00000002-0000-0000-0000-000000000000" })
+      expect(result.resource.imageElement).toBe(created[0])
+      expect(created).toHaveLength(1)
+      result.resource.release()
+      pool.dispose()
+    } finally {
+      vi.stubGlobal("Image", originalImage)
+    }
+  })
+
+  it("cancels an out-of-window preload and does not start it when the window is empty", () => {
+    const originalImage = globalThis.Image
+    const created: FakeImage[] = []
+    class FakeImage {
+      onload: (() => void) | null = null
+      onerror: (() => void) | null = null
+      naturalWidth = 1
+      naturalHeight = 1
+      src = ""
+      removeAttribute(name: string) { if (name === "src") this.src = "" }
+      constructor() { created.push(this) }
+    }
+    vi.stubGlobal("Image", FakeImage)
+    try {
+      const pool = new ComicPageResourcePool(pages(3), { sessionId: "session-x", canPreloadLocally: true, validateGrant: async () => ({ width: 1, height: 1 }) })
+      pool.retain([1, 2])
+      pool.prefetch([2])
+      pool.retain([1])
+      expect(created[0].src).toBe("")
+      pool.prefetch([])
+      expect(created).toHaveLength(1)
+      pool.dispose()
+    } finally {
+      vi.stubGlobal("Image", originalImage)
+    }
+  })
+
+  it("does not issue preload requests when the manifest capability is absent", () => {
+    const originalImage = globalThis.Image
+    const created: unknown[] = []
+    class FakeImage { constructor() { created.push(this) } }
+    vi.stubGlobal("Image", FakeImage)
+    try {
+      const pool = new ComicPageResourcePool(pages(2), { sessionId: "session-x", validateGrant: async () => ({ width: 1, height: 1 }) })
+      pool.retain([1, 2])
+      pool.prefetch([2])
+      expect(created).toHaveLength(0)
+      pool.dispose()
+    } finally {
+      vi.stubGlobal("Image", originalImage)
+    }
+  })
+
+  it("does not move one validated image node between concurrent consumers", async () => {
+    const originalImage = globalThis.Image
+    let image: { onload: (() => void) | null } | undefined
+    class FakeImage {
+      onload: (() => void) | null = null
+      onerror: (() => void) | null = null
+      naturalWidth = 10
+      naturalHeight = 10
+      src = ""
+      className = ""
+      alt = ""
+      style = {} as CSSStyleDeclaration
+      parentElement: Element | null = null
+      removeAttribute(name: string) { if (name === "src") this.src = "" }
+      constructor() { image = this }
+    }
+    vi.stubGlobal("Image", FakeImage)
+    try {
+      const pool = new ComicPageResourcePool(pages(3), {
+        sessionId: "session-x",
+        canPreloadLocally: true,
+        validateGrant: async () => ({ width: 10, height: 10 }),
+      })
+      pool.retain([1, 2])
+      pool.prefetch([2])
+      image!.onload?.()
+      const firstRequest = pool.load(2)
+      const secondRequest = pool.load(2)
+      const [first, second] = await Promise.all([firstRequest, secondRequest])
+      expect(first.status).toBe("loaded")
+      expect(second.status).toBe("loaded")
+      if (first.status !== "loaded" || second.status !== "loaded") throw new Error("expected both consumers")
+      expect(first.resource.imageElement).toBe(image)
+      expect(second.resource.imageElement).toBeUndefined()
+      first.resource.release()
+      second.resource.release()
+      pool.dispose()
+    } finally {
+      vi.stubGlobal("Image", originalImage)
+    }
+  })
+  class ControlledImage {
+    onload: (() => void) | null = null
+    onerror: (() => void) | null = null
+    naturalWidth = 200
+    naturalHeight = 200
+    src = ""
+    removeAttribute(name: string) { if (name === "src") this.src = "" }
+  }
+
+  it("does not let a stalled preload block a visible sibling and restores the normal grant on timeout", async () => {
+    vi.useFakeTimers()
+    const created: ControlledImage[] = []
+    const ImageConstructor = globalThis.Image
+    vi.stubGlobal("Image", class extends ControlledImage {
+      constructor() { super(); created.push(this) }
+    })
+    const pool = new ComicPageResourcePool(pages(4), {
+      sessionId: "session", canPreloadLocally: true, validateGrant: vi.fn(),
+    })
+    try {
+      pool.retain([1, 2, 4])
+      pool.prefetch([1, 4])
+      const stalled = pool.load(1)
+      const sibling = pool.load(2)
+      expect(pool.activeCount).toBe(1)
+      expect((await sibling).resource?.src).toBe(pageUri(2))
+      await vi.advanceTimersByTimeAsync(10_000)
+      expect(created[0].src).toBe("")
+      expect(created[1].src).toBe(pageUri(4) + "?preload=1")
+      expect((await stalled).resource?.src).toBe(pageUri(1))
+      expect((await stalled).resource?.imageElement).toBeUndefined()
+      pool.dispose()
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      pool.dispose()
+      vi.stubGlobal("Image", ImageConstructor)
+      vi.useRealTimers()
+    }
+  })
+
+  it("never reuses a cached image after validation times out or a delayed success arrives", async () => {
+    vi.useFakeTimers()
+    const image = new ControlledImage()
+    const ImageConstructor = globalThis.Image
+    vi.stubGlobal("Image", function () { return image })
+    let late!: (size: { width: number; height: number }) => void
+    const pool = new ComicPageResourcePool(pages(2), {
+      sessionId: "session", canPreloadLocally: true,
+      validateGrant: () => new Promise((resolve) => { late = resolve }),
+    })
+    try {
+      pool.retain([2])
+      pool.prefetch([2])
+      image.onload?.()
+      const request = pool.load(2)
+      await vi.advanceTimersByTimeAsync(10_000)
+      expect(image.src).toBe("")
+      const result = await request
+      expect(result.resource?.imageElement).toBeUndefined()
+      expect(result.resource?.src).toBe(pageUri(2))
+      late({ width: 200, height: 200 })
+      await Promise.resolve()
+      expect((await pool.load(2)).resource?.imageElement).toBeUndefined()
+      pool.dispose()
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      pool.dispose()
+      vi.stubGlobal("Image", ImageConstructor)
+      vi.useRealTimers()
+    }
+  })
+
   it("grants at most four DOM permits and advances the queue after release", async () => {
     const pool = new ComicPageResourcePool(pages(10), { maxConcurrent: 4 })
     const loads = [1, 2, 3, 4, 5, 6].map((page) => pool.load(page))

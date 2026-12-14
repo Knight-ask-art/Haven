@@ -16,6 +16,13 @@ describe("book reader header context", () => {
     })).toBe("Chapter 10")
   })
 
+  it("never suggests that PDF, untitled, empty or failed content is still being prepared", () => {
+    expect(resolveBookReaderHeaderContext({ contentStatus: "pdf_ready" })).toBe("PDF 文档")
+    expect(resolveBookReaderHeaderContext({ contentStatus: "ready", currentChapterTitle: "  " })).toBe("正文")
+    expect(resolveBookReaderHeaderContext({ contentStatus: "empty" })).toBe("暂无可读内容")
+    expect(resolveBookReaderHeaderContext({ contentStatus: "terminal_error" })).toBe("读取失败")
+  })
+
   it("distinguishes loading from an empty chapter label", () => {
     expect(resolveBookReaderHeaderContext({ contentStatus: "loading" })).toBe("正在读取文本…")
     expect(resolveBookReaderHeaderContext({ contentStatus: "idle" })).toBe("正在准备内容")

@@ -117,10 +117,15 @@ function text(value: string): Uint8Array {
   return new TextEncoder().encode(value)
 }
 
+function tinyPng(): Uint8Array {
+  return Uint8Array.from(atob("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="), (character) => character.charCodeAt(0))
+}
+
 interface EpubFixtureOptions {
   firstMethod?: 0 | 8
   firstReportedUncompressedSize?: number
   mimetypeFirst?: boolean
+  extraEntries?: ZipFixtureEntry[]
 }
 
 function validEpub(overrides: Partial<Record<string, string>> = {}, options: EpubFixtureOptions = {}): ArrayBuffer {
@@ -132,6 +137,7 @@ function validEpub(overrides: Partial<Record<string, string>> = {}, options: Epu
     { name: "OPS/package.opf", bytes: text(overrides.opf ?? "<package><metadata><dc:title>真实 EPUB</dc:title></metadata><manifest><item id=\"c1\" href=\"chapter-one.xhtml\" media-type=\"application/xhtml+xml\"/><item id=\"c2\" href=\"chapter-two.xhtml\" media-type=\"text/html\"/></manifest><spine><itemref idref=\"c1\"/><itemref idref=\"c2\"/></spine></package>") },
     { name: "OPS/chapter-one.xhtml", bytes: text(overrides.first ?? "<html><head><title>第一章</title></head><body><h1>第一章</h1><p>第一段 &amp; 内容。</p><p>第二段。</p><script>alert('blocked')</script><iframe>blocked</iframe></body></html>"), method: options.firstMethod, reportedUncompressedSize: options.firstReportedUncompressedSize },
     { name: "OPS/chapter-two.xhtml", bytes: text(overrides.second ?? "<html><body><h2>第二章</h2><p>后续正文。</p></body></html>") },
+    ...(options.extraEntries ?? []),
   ]
   if (options.mimetypeFirst === false) {
     const mimetype = entries.shift()
@@ -261,6 +267,14 @@ describe("epub-content", () => {
     expect(publication.chapters[0].title).toBe("章节")
   })
 
+  it("accepts a dot-relative reference within the current EPUB directory", async () => {
+    const publication = await parseEpubBook(validEpub({
+      opf: "<package><manifest><item id=\"c1\" href=\"./chapter-one.xhtml\" media-type=\"application/xhtml+xml\"/></manifest><spine><itemref idref=\"c1\"/></spine></package>",
+    }))
+    expect(publication.chapters).toHaveLength(1)
+    expect(publication.chapters[0].title).toBe("第一章")
+  })
+
   it("rejects encoded traversal after percent-decoding", async () => {
     await expect(parseEpubBook(minimalEpub("%2e%2e%2foutside.xhtml", [
       { name: "chapter.xhtml", bytes: text("<html><body><p>x</p></body></html>") },
@@ -320,6 +334,65 @@ describe("epub-content", () => {
     await expect(parseEpubBook(validEpub(), controller.signal)).rejects.toMatchObject({ code: "OPERATION_CANCELLED" })
   })
 
+  it("keeps an image-only EPUB spine chapter and validates its local raster asset", async () => {
+    const png = tinyPng()
+    const publication = await parseEpubBook(validEpub({
+      opf: "<package><metadata><dc:title>图版</dc:title></metadata><manifest>"
+        + "<item id=\"c1\" href=\"chapter-one.xhtml\" media-type=\"application/xhtml+xml\"/>"
+        + "<item id=\"c2\" href=\"chapter-two.xhtml\" media-type=\"application/xhtml+xml\"/>"
+        + "<item id=\"page\" href=\"images/page.png\" media-type=\"image/png\"/>"
+        + "</manifest><spine><itemref idref=\"c1\"/><itemref idref=\"c2\"/></spine></package>",
+      first: "<html><head><title>图版章节</title></head><body><h1>图版章节</h1><img src=\"images/page.png\" alt=\"扫描页\"/><img alt=\"空图\"/></body></html>",
+    }, { extraEntries: [{ name: "OPS/images/page.png", bytes: png }] }))
+    const chapter = publication.chapters[0]
+    expect(chapter.title).toBe("图版章节")
+    expect(chapter.paragraphs).toEqual([])
+    expect(chapter.illustrations).toHaveLength(2)
+    expect(chapter.illustrations?.[0]).toMatchObject({ alt: "扫描页", mimeType: "image/png", unavailableReason: null })
+    expect(chapter.illustrations?.[1]).toMatchObject({ alt: "空图", mimeType: null, unavailableReason: "插图没有包内图片地址" })
+    expect([...chapter.illustrations![0].bytes!]).toEqual([...png])
+  })
+
+  it("keeps mixed chapter text and anchor positions unchanged around package images", async () => {
+    const publication = await parseEpubBook(validEpub({
+      opf: "<package><manifest><item id=\"c1\" href=\"chapter-one.xhtml\" media-type=\"application/xhtml+xml\"/>"
+        + "<item id=\"c2\" href=\"chapter-two.xhtml\" media-type=\"application/xhtml+xml\"/>"
+        + "<item id=\"page\" href=\"images/page.png\" media-type=\"image/png\"/></manifest>"
+        + "<spine><itemref idref=\"c1\"/><itemref idref=\"c2\"/></spine></package>",
+      first: "<html><body><h1>章节</h1><p id=\"before\">前文</p><img src=\"images/page.png\" alt=\"中间插图\"/><p id=\"after\">后文</p></body></html>",
+    }, { extraEntries: [{ name: "OPS/images/page.png", bytes: tinyPng() }] }))
+    expect(publication.chapters[0].paragraphs).toEqual(["前文", "后文"])
+    expect(publication.chapters[0].anchorMap).toEqual({ before: 0, after: 1 })
+    expect(publication.chapters[0].illustrations).toHaveLength(1)
+    expect(publication.chapters[0].illustrations?.[0].afterParagraphIndex).toBe(0)
+  })
+
+  it("does not load external, unlisted, unsupported, or excessive-pixel image references", async () => {
+    const oversizedPixels = tinyPng()
+    oversizedPixels.set([0, 0, 0x13, 0x88, 0, 0, 0x0b, 0xb8], 16) // 5000 x 3000
+    const publication = await parseEpubBook(validEpub({
+      opf: "<package><manifest><item id=\"c1\" href=\"chapter-one.xhtml\" media-type=\"application/xhtml+xml\"/>"
+        + "<item id=\"c2\" href=\"chapter-two.xhtml\" media-type=\"application/xhtml+xml\"/>"
+        + "<item id=\"large\" href=\"images/large.png\" media-type=\"image/png\"/>"
+        + "<item id=\"svg\" href=\"images/active.svg\" media-type=\"image/svg+xml\"/></manifest>"
+        + "<spine><itemref idref=\"c1\"/><itemref idref=\"c2\"/></spine></package>",
+      first: "<html><body><h1>插图</h1><img src=\"https://outside.invalid/p.png\" alt=\"远程\"/>"
+        + "<img src=\"unlisted.png\" alt=\"未清单\"/><img src=\"images/active.svg\" alt=\"SVG\"/>"
+        + "<img src=\"images/large.png\" alt=\"超像素图\"/></body></html>",
+    }, {
+      extraEntries: [
+        { name: "OPS/images/large.png", bytes: oversizedPixels },
+        { name: "OPS/images/active.svg", bytes: text("<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>") },
+      ],
+    }))
+    const illustrations = publication.chapters[0].illustrations ?? []
+    expect(illustrations).toHaveLength(4)
+    expect(illustrations.every((image) => image.bytes === null && image.unavailableReason)).toBe(true)
+    expect(illustrations[0].unavailableReason).toContain("包内")
+    expect(illustrations[2].unavailableReason).toContain("PNG")
+    expect(illustrations[3].unavailableReason).toContain("像素")
+  })
+
   it("cuts Gutenberg license boilerplate appended after the END marker", async () => {
     const publication = await parseEpubBook(validEpub({
       second: "<html><body><h2>第二章</h2>"
@@ -358,6 +431,11 @@ describe("epub-content", () => {
   it("removes active tags and decodes safe text entities", () => {
     expect(htmlToPlainText("<p>A&nbsp;&amp; B</p><script>bad</script><p>C</p>")).toBe("A & B\n\nC")
     expect(htmlToPlainText("<iframe src=\"https://evil\">bad</iframe><p>safe</p>")).toBe("safe")
+  })
+
+  it("decodes named punctuation entities in EPUB prose", () => {
+    expect(htmlToPlainText("<p>Wait&hellip; &lsquo;quoted&rsquo; caf&eacute; &notin;</p>"))
+      .toBe("Wait… ‘quoted’ café ∉")
   })
 
   it("rejects numeric entities outside Unicode scalar values", async () => {

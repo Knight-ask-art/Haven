@@ -1,3 +1,4 @@
+import { isTrustedPdfContentVersion } from "@/lib/ipc/pdf-locator-wire"
 import { HavenError } from "@/lib/ipc/errors"
 import { isTauriRuntime } from "@/lib/ipc/runtime.js"
 import { SESSION_URI_PATTERN, SUBTITLE_URI_PATTERN } from "./session-gateway"
@@ -30,6 +31,8 @@ export interface SessionResourcePayload {
   totalBytes: number | null
   /** Inclusive range represented by this response, when present. */
   contentRange: { start: number; end: number; total: number } | null
+  /** Trusted local PDF byte-version supplied by the authorized session endpoint. */
+  contentVersion?: string
 }
 
 /** Successful settled states; callers map thrown HavenError retryability into the shared six-state model. */
@@ -137,12 +140,14 @@ export async function fetchSessionResource(
 
   const rawContentRange = response.headers.get("Content-Range")
   const contentRange = parseContentRange(rawContentRange)
+  const contentVersion = response.headers.get("X-Haven-Content-Version")
   const payload: SessionResourcePayload = {
     bytes,
     contentType,
     partial: response.status === 206,
     totalBytes: contentRange?.total ?? parseContentLength(response.headers.get("Content-Length")),
     contentRange,
+    ...(isTrustedPdfContentVersion(contentVersion) ? { contentVersion } : {}),
   }
   return bytes.byteLength === 0
     ? { kind: "empty", ...payload }

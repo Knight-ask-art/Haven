@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest"
-import type { ProgressSaveRequest, ProgressSaveResult, SessionOpenResultDto } from "@/lib/ipc/generated/wire"
+import type { LocatorDto, ProgressSaveRequest, ProgressSaveResult, SessionOpenResultDto } from "@/lib/ipc/generated/wire"
+import type { InitialPosition } from "@/features/progress/lib/restore-position"
 import { createComicProgressController, restoreComicProgress } from "./comic-progress-controller"
 
 function fakeSession(mediaItemId = "0196f0d2-0000-7000-8000-000000000001"): SessionOpenResultDto {
@@ -72,6 +73,22 @@ describe("comic-progress-controller", () => {
     expect(saved.map((request) => request.completion)).toEqual(["completed", "completed", "completed"])
   })
 
+  it("does not mark the final page complete until its image has been displayed", async () => {
+    const saved: ProgressSaveRequest[] = []
+    const save = vi.fn(async (request: ProgressSaveRequest): Promise<ProgressSaveResult> => {
+      saved.push(request)
+      return { revision: `rev-${saved.length}` }
+    })
+    const controller = createComicProgressController({ session: fakeSession(), totalPages: 3, save })
+    controller.pageChange(3, undefined, false)
+    await controller.flush()
+    expect(saved[0].completion).toBe("in_progress")
+
+    controller.pageChange(3, undefined, true)
+    await controller.flush()
+    expect(saved[1].completion).toBe("completed")
+  })
+
   it("stops on REVISION_CONFLICT and notifies retry", async () => {
     const { HavenError } = await import("@/lib/ipc/errors")
     const save = vi.fn(async (): Promise<ProgressSaveResult> => {
@@ -135,7 +152,7 @@ describe("comic-progress-controller", () => {
     expect(restored.current).toBe(`${session.sessionId}:${session.mediaItemId}:${session.contentUri}`)
   })
 
-  it("restoreComicProgress rejects out-of-range pageIndex", () => {
+  it("resets an out-of-range saved page when a chapter loses pages", () => {
     const session = fakeSession()
     session.progress = {
       mediaItemId: session.mediaItemId,
@@ -145,6 +162,27 @@ describe("comic-progress-controller", () => {
       updatedAt: "2026-08-18T00:00:00.000Z",
       locator: { version: 1, kind: "comic", data: { chapterItemId: session.mediaItemId, pageIndex: 100, pageProgression: null } } as never,
     }
-    expect(restoreComicProgress(45, session)).toBeNull()
+    const restored = { current: null as string | null }
+    expect(restoreComicProgress(45, session, restored)).toEqual({ pageIndex: 1, pageProgression: null })
+    expect(restored.current).toBe(`${session.sessionId}:${session.mediaItemId}:${session.contentUri}`)
+  })
+
+  it("keeps saved progress when an explicit bookmark belongs to another chapter", () => {
+    const session = fakeSession()
+    session.progress = {
+      mediaItemId: session.mediaItemId,
+      completion: "in_progress",
+      progressRatio: 0.2,
+      revision: "progress-rev-5",
+      updatedAt: "2026-08-18T00:00:00.000Z",
+      locator: { version: 1, kind: "comic", data: { chapterItemId: session.mediaItemId, pageIndex: 8, pageProgression: null } },
+    }
+    const initial: InitialPosition = {
+      key: "bookmark-other-chapter",
+      mediaItemId: session.mediaItemId,
+      locator: { version: 1, kind: "comic", data: { chapterItemId: "other-chapter", pageIndex: 30, pageProgression: null } } as LocatorDto,
+    }
+
+    expect(restoreComicProgress(45, session, undefined, initial)).toEqual({ pageIndex: 9, pageProgression: null })
   })
 })

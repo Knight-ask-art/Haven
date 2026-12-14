@@ -20,6 +20,13 @@ export function clampPdfPage(pageNumber: number, pageCount: number): number {
   return Math.min(pageCount, Math.max(1, page))
 }
 
+/** Percentage of pages reached, with the current one-based page included. */
+export function pdfPageProgressPercent(pageIndex: number, pageCount: number): number {
+  if (!Number.isInteger(pageIndex) || !Number.isInteger(pageCount) || pageCount <= 0) return 0
+  const currentPage = Math.min(pageCount, Math.max(0, pageIndex) + 1)
+  return Math.round((currentPage / pageCount) * 100)
+}
+
 export function clampPdfZoom(zoom: number): number {
   if (!Number.isFinite(zoom)) return 1
   return Math.min(MAX_PDF_ZOOM, Math.max(MIN_PDF_ZOOM, zoom))
@@ -29,16 +36,19 @@ export interface PdfInitialLocator {
   /** Zero-based PDF page index. */
   pageIndex: number
   zoom: number | null
+  /** Normalized horizontal/vertical scroll position, only after version matching. */
+  x?: number
+  y?: number
 }
 
 /** Resolve a persisted locator only after PDF.js has provided the real page count. */
 export function resolvePdfInitialView(
   pageCount: number,
   locator?: PdfInitialLocator | null,
-): { page: number; zoom: number } | null {
+): { page: number; zoom: number; x?: number; y?: number } | null {
   if (!Number.isInteger(pageCount) || pageCount <= 0) return null
   const pageIndex = locator?.pageIndex ?? 0
   const page = clampPdfPage(pageIndex + 1, pageCount)
   const zoom = clampPdfZoom(locator?.zoom ?? 1)
-  return { page, zoom }
+  return { page, zoom, ...(locator?.x != null && locator?.y != null ? { x: locator.x, y: locator.y } : {}) }
 }

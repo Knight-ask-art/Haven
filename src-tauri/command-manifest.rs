@@ -111,6 +111,16 @@ define_commands!(
         commands::storage_location::storage_location_rebind_local_directory
     ),
     (
+        "storage_location_verify_local_directory",
+        "allow-storage-location-verify-local-directory",
+        commands::storage_location::storage_location_verify_local_directory
+    ),
+    (
+        "storage_location_rename",
+        "allow-storage-location-rename",
+        commands::storage_location::storage_location_rename
+    ),
+    (
         "storage_location_disconnect",
         "allow-storage-location-disconnect",
         commands::storage_location::storage_location_disconnect
@@ -287,6 +297,11 @@ define_commands!(
         "comic_page_manifest_get",
         "allow-comic-page-manifest-get",
         commands::comic::comic_page_manifest_get
+    ),
+    (
+        "comic_page_grant_validate",
+        "allow-comic-page-grant-validate",
+        commands::comic::comic_page_grant_validate
     ),
     (
         "comic_work_chapter_catalog_get",
@@ -748,6 +763,7 @@ define_commands!(
     ("cloud_browse_root", "allow-cloud-browse-root", commands::cloud_storage::cloud_browse_root),
     ("cloud_browse_folder", "allow-cloud-browse-folder", commands::cloud_storage::cloud_browse_folder),
     ("cloud_browse_next_page", "allow-cloud-browse-next-page", commands::cloud_storage::cloud_browse_next_page),
+    ("cloud_browse_abandon_page", "allow-cloud-browse-abandon-page", commands::cloud_storage::cloud_browse_abandon_page),
     ("cloud_browse_location", "allow-cloud-browse-location", commands::cloud_storage::cloud_browse_location),
     ("cloud_register_folder", "allow-cloud-register-folder", commands::cloud_storage::cloud_register_folder),
     ("cloud_import_pdf", "allow-cloud-import-pdf", commands::cloud_storage::cloud_import_pdf)

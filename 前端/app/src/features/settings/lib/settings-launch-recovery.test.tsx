@@ -79,4 +79,21 @@ describe("startup recovery failure", () => {
     expect(runtime.homeGet).not.toHaveBeenCalled()
   })
 
+  it("does not let eight ineligible candidates hide the next usable recovery item", async () => {
+    runtime.native = true
+    runtime.homeContinue.mockResolvedValue([
+      ...Array.from({ length: 8 }, (_, index) => ({ mediaItemId: `unsupported-${index}`, primaryAction: null })),
+      { mediaItemId: "usable-ninth", primaryAction: { kind: "reader", mediaItemId: "usable-ninth" } },
+    ])
+    runtime.resources.mockResolvedValue({ items: [{ availability: "available", canOnlineRead: true }] })
+
+    renderHook(() => useSettingsRuntime())
+
+    await waitFor(() => expect(runtime.navigate).toHaveBeenCalledWith("/reader/usable-ninth", {
+      replace: true,
+      state: { startupReturnPath: "/library" },
+    }))
+    expect(runtime.resources).toHaveBeenCalledExactlyOnceWith({ mediaItemId: "usable-ninth" })
+  })
+
 })

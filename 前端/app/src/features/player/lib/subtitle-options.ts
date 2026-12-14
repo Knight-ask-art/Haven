@@ -53,3 +53,29 @@ export function hlsSubtitleOptions(
     }
   })
 }
+
+/** A loaded HLS track can be selected again without triggering a fresh load. */
+export function shouldReuseReadyHlsSubtitle(
+  selectedId: string | null,
+  nextId: string,
+  status: "idle" | "loading" | "ready" | "failed",
+): boolean {
+  return selectedId === nextId && nextId.startsWith("hls:") && status === "ready"
+}
+
+export function retainHlsSubtitleSelection(
+  identity: Pick<PlayerSubtitleOption, "label" | "language">,
+  options: readonly PlayerSubtitleOption[],
+): PlayerSubtitleOption | null {
+  const matches = options.filter((option) => option.source === "hls"
+    && option.label === identity.label && option.language === identity.language)
+  return matches.length === 1 ? matches[0] : null
+}
+
+export function loadedHlsTrackMatchesSelection(
+  selectedId: string | null,
+  selectedIndex: number | undefined,
+  loadedIndex: number,
+): boolean {
+  return selectedId?.startsWith("hls:") === true && selectedIndex === loadedIndex
+}

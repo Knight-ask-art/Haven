@@ -384,6 +384,11 @@ impl StorageLocationService {
             if local_paths_equivalent(&existing.root_ref, &normalized_str)? {
                 return existing_id(existing.id);
             }
+            if local_paths_overlap(&existing.root_ref, &normalized_str) {
+                return Err(validation(
+                    "该目录与已有本地位置存在父子目录重叠；请只登记其中一个目录，避免同一文件重复入库",
+                ));
+            }
         }
 
         let now = haven_common::UtcMillis::now();
@@ -413,6 +418,18 @@ impl StorageLocationService {
             updated_at: now,
         };
         match self.uow.run(&|tx| {
+            // Repeat the overlap check inside the write transaction so two
+            // concurrent registrations cannot create a parent/child pair.
+            for existing in tx.load_all()? {
+                if existing.provider_type == StorageProviderType::Local
+                    && !local_paths_equivalent(&existing.root_ref, &normalized_str)?
+                    && local_paths_overlap(&existing.root_ref, &normalized_str)
+                {
+                    return Err(validation(
+                        "该目录与已有本地位置存在父子目录重叠；请只登记其中一个目录，避免同一文件重复入库",
+                    ));
+                }
+            }
             tx.save_location(&location)?;
             if series {
                 tx.mark_series_location(location.id)?;
@@ -461,10 +478,15 @@ impl StorageLocationService {
             if existing.id == id {
                 continue;
             }
-            if existing.provider_type == StorageProviderType::Local
-                && local_paths_equivalent(&existing.root_ref, &normalized_str)?
-            {
-                return Err(validation("目标目录已属于另一个存储位置"));
+            if existing.provider_type == StorageProviderType::Local {
+                if local_paths_equivalent(&existing.root_ref, &normalized_str)? {
+                    return Err(validation("目标目录已属于另一个存储位置"));
+                }
+                if local_paths_overlap(&existing.root_ref, &normalized_str) {
+                    return Err(validation(
+                        "目标目录与另一个本地位置存在父子目录重叠；请先解除重叠绑定",
+                    ));
+                }
             }
         }
 
@@ -474,6 +496,18 @@ impl StorageLocationService {
             };
             if location.provider_type != StorageProviderType::Local {
                 return Err(validation("仅支持重新绑定本地存储位置"));
+            }
+
+            // Recheck under the same transaction as the rebase and root update.
+            for existing in tx.load_all()? {
+                if existing.id != id
+                    && existing.provider_type == StorageProviderType::Local
+                    && local_paths_overlap(&existing.root_ref, &normalized_str)
+                {
+                    return Err(validation(
+                        "目标目录与另一个本地位置存在父子目录重叠；请先解除重叠绑定",
+                    ));
+                }
             }
 
             // 同路径：Connected 才幂等；Missing/Disconnected → 重新连接，资源保持 overlay。
@@ -492,15 +526,24 @@ impl StorageLocationService {
             let new_root = &normalized;
             for mut resource in tx.load_resources(id)? {
                 if let ResourceLocator::LocalPath { path } = &resource.locator {
-                    let relative = rebase_relative(&old_root, Path::new(path)).ok_or_else(|| {
+                    let is_root_image_sequence = resource.resource_type
+                        == haven_domain::enums::ResourceType::ImageSequence
+                        && local_paths_equivalent(path, &location.root_ref)?;
+                    let rebased = if is_root_image_sequence {
+                        normalize_path(new_root)
+                    } else {
+                        let relative = rebase_relative(&old_root, Path::new(path)).ok_or_else(|| {
                         // C-06：错误文案不携带本地绝对路径（VERIFY-SEC-IPC-001 §C/缺陷2）。
                         validation(
                             "资源路径不在旧根内或无法安全 rebase（越界/空/含 ParentDir 等）；已回滚",
                         )
-                    })?;
-                    let rebased = normalize_path(&new_root.join(relative));
+                        })?;
+                        normalize_path(&new_root.join(relative))
+                    };
                     // 组件级 containment 防御校验（不靠字符串 starts_with；失败 → 内部错误回滚）。
-                    assert_rebased_within(new_root, &rebased)?;
+                    if !is_root_image_sequence {
+                        assert_rebased_within(new_root, &rebased)?;
+                    }
                     resource.locator = ResourceLocator::LocalPath { path: rebased };
                     resource.updated_at = haven_common::UtcMillis::now();
                     tx.save_resource(&resource)?;
@@ -514,6 +557,52 @@ impl StorageLocationService {
             // 旧索引无效化（覆盖规则 a/b 由 SQL 承担）；逐项恢复由 Scanner 完成。
             tx.set_resources_availability(id, Availability::Missing, AvailabilitySource::Storage)
         })
+    }
+
+    /// Rename a local binding by its opaque ID. This does not change the root
+    /// path or any content identity and gives same-named folders a safe UI label.
+    pub async fn rename_local(
+        &self,
+        id: StorageLocationId,
+        display_name: &str,
+    ) -> Result<(), AppError> {
+        let display_name = display_name.trim();
+        if display_name.is_empty() || display_name.chars().count() > 100 {
+            return Err(validation("目录名称不能为空且不得超过 100 个字符"));
+        }
+        self.uow.run(&|tx| {
+            let Some(mut location) = tx.load_location(id)? else {
+                return Err(not_found());
+            };
+            if location.provider_type != StorageProviderType::Local {
+                return Err(validation("仅支持修改本地目录名称"));
+            }
+            if location.display_name == display_name {
+                return Ok(());
+            }
+            location.display_name = display_name.to_owned();
+            location.updated_at = haven_common::UtcMillis::now();
+            tx.save_location(&location)
+        })
+    }
+
+    /// Confirm a local binding against a path selected in a native folder
+    /// picker. The path never crosses the WebView boundary.
+    pub async fn verify_local_binding(
+        &self,
+        id: StorageLocationId,
+        selected_path: &Path,
+    ) -> Result<(), AppError> {
+        let normalized = validate_local_path(selected_path)?;
+        let location = self.uow.read_location(id)?.ok_or_else(not_found)?;
+        if location.provider_type != StorageProviderType::Local {
+            return Err(validation("仅支持核对本地目录绑定"));
+        }
+        let selected = normalized.to_string_lossy();
+        if !local_paths_equivalent(&location.root_ref, &selected)? {
+            return Err(validation("所选目录与此绑定不一致，请重新核对"));
+        }
+        Ok(())
     }
 
     /// 断开位置（幂等）：位置 `Disconnected` + 相关 Resource 标记不可用，**同一事务**（P0-5）；
@@ -555,9 +644,111 @@ impl StorageLocationService {
             let Some(location) = tx.load_location(id)? else {
                 return Err(not_found());
             };
+            if location.provider_type == StorageProviderType::Local
+                && same_named_local_locations(&location, &tx.load_all()?).len() > 1
+            {
+                return Err(duplicate_local_name_error());
+            }
             let forget =
                 forget_legacy_hls_records && location.provider_type == StorageProviderType::Local;
             tx.purge_location_content(id, forget)?;
+            tx.delete_location(id)?;
+            Ok(())
+        })
+    }
+
+    /// Remove a local binding only if the native picker selection still matches
+    /// its current root in the same transaction that deletes the binding.
+    pub async fn remove_local_after_picker_confirmation(
+        &self,
+        id: StorageLocationId,
+        selected_path: &Path,
+        forget_legacy_hls_records: bool,
+    ) -> Result<(), AppError> {
+        let normalized = validate_local_path(selected_path)?;
+        let selected = normalized.to_string_lossy().into_owned();
+        self.uow.run(&|tx| {
+            let Some(location) = tx.load_location(id)? else {
+                return Err(not_found());
+            };
+            if location.provider_type != StorageProviderType::Local {
+                return Err(validation("仅支持核对本地目录绑定"));
+            }
+            if !local_paths_equivalent(&location.root_ref, &selected)? {
+                return Err(validation("所选目录与此绑定不一致，请重新核对"));
+            }
+            tx.purge_location_content(id, forget_legacy_hls_records)?;
+            tx.delete_location(id)?;
+            Ok(())
+        })
+    }
+
+    /// Explicit ID-based fallback for an unavailable local binding. Confirm
+    /// both the unavailable snapshot and the filesystem probe before deleting;
+    /// a recovered or concurrently reconnected root must go through the picker.
+    pub async fn remove_local_if_still_unavailable(
+        &self,
+        id: StorageLocationId,
+        identity_code: Option<&str>,
+        forget_legacy_hls_records: bool,
+    ) -> Result<(), AppError> {
+        let Some(snapshot) = self.uow.read_location(id)? else {
+            return Err(not_found());
+        };
+        if snapshot.provider_type != StorageProviderType::Local {
+            return Err(validation("仅支持移除本地目录绑定"));
+        }
+        if !matches!(
+            snapshot.status,
+            StorageStatus::Missing | StorageStatus::Disconnected
+        ) {
+            return Err(validation(
+                "绑定状态已恢复，请通过系统目录选择器核对后再移除",
+            ));
+        }
+        match self.probe.probe(&snapshot.root_ref) {
+            ProbeOutcome::Unreachable => {}
+            ProbeOutcome::Reachable(_) => {
+                return Err(validation(
+                    "目录当前可访问，请通过系统目录选择器核对后再移除",
+                ));
+            }
+            ProbeOutcome::PolicyDenied => {
+                return Err(AppError::new(
+                    "SECURITY_POLICY_DENIED",
+                    haven_common::ErrorKind::Security,
+                    "无法安全确认此目录仍不可访问，请通过系统目录选择器核对",
+                    false,
+                ));
+            }
+        }
+
+        self.uow.run(&|tx| {
+            let Some(current) = tx.load_location(id)? else {
+                return Err(not_found());
+            };
+            if current.provider_type != StorageProviderType::Local
+                || current.root_ref != snapshot.root_ref
+                || current.status != snapshot.status
+                || !matches!(
+                    current.status,
+                    StorageStatus::Missing | StorageStatus::Disconnected
+                )
+            {
+                return Err(validation(
+                    "绑定状态已变化，请刷新并通过系统目录选择器重新核对",
+                ));
+            }
+            let all_locations = tx.load_all()?;
+            let same_name = same_named_local_locations(&current, &all_locations);
+            if same_name.len() < 2 {
+                return Err(duplicate_local_name_error());
+            }
+            let expected_code = stable_local_binding_code(id, &same_name);
+            if identity_code.is_none_or(|code| !code.trim().eq_ignore_ascii_case(&expected_code)) {
+                return Err(binding_code_mismatch_error());
+            }
+            tx.purge_location_content(id, forget_legacy_hls_records)?;
             tx.delete_location(id)?;
             Ok(())
         })
@@ -779,8 +970,44 @@ fn local_paths_equivalent(a: &str, b: &str) -> Result<bool, AppError> {
     }
 }
 
+/// Bound local roots must not overlap: scanning both a parent and child would
+/// assign every file below the child two different storage identities.
+/// Compare path components (not string prefixes) and fold ASCII case only on
+/// Windows, where filesystem path identity is case insensitive.
+fn local_paths_overlap(a: &str, b: &str) -> bool {
+    fn contains(parent: &Path, child: &Path) -> bool {
+        let parent: Vec<String> = parent
+            .components()
+            .map(|part| part.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        let child: Vec<String> = child
+            .components()
+            .map(|part| part.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        parent.len() <= child.len()
+            && parent
+                .iter()
+                .zip(&child)
+                .all(|(a, b)| path_component_eq(a, b))
+    }
+    contains(Path::new(a), Path::new(b)) || contains(Path::new(b), Path::new(a))
+}
+
+// Resource locators store "/" on Windows, while storage roots use the
+// platform spelling. Keep the disk root separator: "C:" is drive-relative.
 fn normalize_for_compare(path: &str) -> String {
-    path.trim_end_matches(['/', '\\']).to_lowercase()
+    let normalized = path.replace('\\', "/");
+    let absolute_drive =
+        |s: &str| matches!(s.as_bytes(), [drive, b':', b'/', ..] if drive.is_ascii_alphabetic());
+    let value = normalized
+        .strip_prefix("//?/")
+        .filter(|s| absolute_drive(s))
+        .unwrap_or(&normalized);
+    let trimmed = value.trim_end_matches('/');
+    if absolute_drive(value) && trimmed.len() == 2 {
+        return value[..3].to_ascii_lowercase();
+    }
+    trimmed.to_lowercase()
 }
 
 /// 统一路径分隔符（与 Scanner 存储格式一致：Windows 用 `\` 输入，存 `/`）。
@@ -851,10 +1078,63 @@ fn assert_rebased_within(new_root: &Path, rebased: &str) -> Result<(), AppError>
 
 fn path_component_eq(a: &str, b: &str) -> bool {
     if cfg!(windows) {
-        a.eq_ignore_ascii_case(b)
+        a.to_lowercase() == b.to_lowercase()
     } else {
         a == b
     }
+}
+
+fn same_named_local_locations<'a>(
+    target: &StorageLocation,
+    locations: &'a [StorageLocation],
+) -> Vec<&'a StorageLocation> {
+    locations
+        .iter()
+        .filter(|location| {
+            location.provider_type == StorageProviderType::Local
+                && location.display_name == target.display_name
+        })
+        .collect()
+}
+
+fn stable_local_binding_code(id: StorageLocationId, same_name: &[&StorageLocation]) -> String {
+    let full = id.to_string().replace('-', "").to_ascii_uppercase();
+    let suffix = &full[full.len() - 8..];
+    let suffix_collides = same_name
+        .iter()
+        .filter(|location| {
+            location
+                .id
+                .to_string()
+                .replace('-', "")
+                .to_ascii_uppercase()
+                .ends_with(suffix)
+        })
+        .count()
+        > 1;
+    if suffix_collides {
+        full
+    } else {
+        suffix.to_owned()
+    }
+}
+
+fn duplicate_local_name_error() -> AppError {
+    AppError::new(
+        "STORAGE_LOCATION_NAME_COLLISION",
+        haven_common::ErrorKind::Conflict,
+        "存在同名本地目录，不能直接移除此绑定。请使用系统目录选择器核对，或在离线确认中输入本行绑定编号。",
+        false,
+    )
+}
+
+fn binding_code_mismatch_error() -> AppError {
+    AppError::new(
+        "STORAGE_LOCATION_ID_MISMATCH",
+        haven_common::ErrorKind::Validation,
+        "绑定编号不匹配，请按当前行和确认区显示的编号重新输入。",
+        false,
+    )
 }
 
 fn not_found() -> AppError {
@@ -897,6 +1177,49 @@ fn validation(msg: impl Into<String>) -> AppError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_root_matches_scanner_spelling_without_collapsing_drive_relative_paths() {
+        assert_eq!(
+            normalize_for_compare(r"D:\栖阅\My Comics"),
+            normalize_for_compare("d:/栖阅/My Comics/")
+        );
+        assert_eq!(
+            normalize_for_compare(r"\\?\D:\栖阅\My Comics"),
+            normalize_for_compare("d:/栖阅/My Comics")
+        );
+        for other in ["D:", "D:book", "E:/", "//?/UNC/server/share", "//./D:/"] {
+            assert_ne!(normalize_for_compare(r"D:\"), normalize_for_compare(other));
+        }
+        assert_ne!(
+            normalize_for_compare("D:/books"),
+            normalize_for_compare("D:/books/../outside")
+        );
+    }
+
+    #[test]
+    fn local_overlap_uses_components_instead_of_string_prefixes() {
+        assert!(local_paths_overlap(
+            "/media/library",
+            "/media/library/comic"
+        ));
+        assert!(local_paths_overlap(
+            "/media/library/comic",
+            "/media/library"
+        ));
+        assert!(!local_paths_overlap(
+            "/media/library",
+            "/media/library-copy"
+        ));
+        assert!(!local_paths_overlap("/media/library", "/media/other"));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn windows_local_overlap_folds_path_case_and_separators() {
+        assert!(local_paths_overlap(r"C:\Media", r"c:/media/Comic"));
+        assert!(!local_paths_overlap(r"C:\Media", r"C:\Media-copy"));
+    }
 
     /// R-MAIN-09A1 阻塞 2：UNC 词法分类覆盖反斜杠/正斜杠/混合分隔符/verbatim/大小写变体；
     /// verbatim 本地盘符不误拒。

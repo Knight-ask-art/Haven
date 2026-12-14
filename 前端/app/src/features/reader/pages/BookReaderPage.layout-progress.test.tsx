@@ -4,7 +4,8 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { MemoryRouter, Route, Routes } from "react-router"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { HavenClient } from "@/lib/ipc/client"
-import type { EditionDetailDto, EditionSummaryDto, ProgressSummaryDto } from "@/lib/ipc/generated/wire"
+import type { EditionDetailDto, EditionSummaryDto, MarkerDto, ProgressSummaryDto } from "@/lib/ipc/generated/wire"
+import { DEFAULT_READING_SETTINGS } from "../ipc/reading-settings-gateway"
 import { bookMarkerLocator } from "@/features/markers/ipc/marker-gateway"
 import { BookReaderPage } from "./BookReaderPage"
 
@@ -14,6 +15,7 @@ const ipc = vi.hoisted(() => ({
   settingsGet: vi.fn<HavenClient["settingsGet"]>(),
   preferenceGet: vi.fn<HavenClient["preferenceGet"]>(),
   markerList: vi.fn<HavenClient["markerList"]>(),
+  markerCreate: vi.fn<HavenClient["markerCreate"]>(),
   progressSave: vi.fn<HavenClient["progressSave"]>(),
   resourceListByMediaItem: vi.fn<HavenClient["resourceListByMediaItem"]>(),
   editionListByWork: vi.fn<HavenClient["editionListByWork"]>(),
@@ -34,6 +36,13 @@ const uri = (session: typeof old) => "haven-resource://session/" + session.sid
 function progress(session: typeof old): ProgressSummaryDto {
   return { mediaItemId: session.item, locator: bookMarkerLocator(session.item, session.progression),
     completion: "in_progress", progressRatio: null, revision: session.revision, updatedAt: "2026-12-10T00:00:00Z" }
+}
+function savedBookmark(): MarkerDto {
+  return {
+    markerId: id("9"), mediaItemId: old.item, workId, editionId: old.edition,
+    locator: bookMarkerLocator(old.item, old.progression), markerType: "bookmark", title: old.title,
+    excerpt: null, note: null, createdAt: "2026-12-10T00:00:00Z", updatedAt: "2026-12-10T00:00:00Z",
+  }
 }
 const second: EditionSummaryDto = { editionId: next.edition, workId, title: "合成第二版", subtitle: null,
   mediaType: "book", releaseDate: null, language: null, region: null, mediaItemCount: 1,
@@ -93,6 +102,10 @@ beforeEach(() => {
   ipc.settingsGet.mockRejectedValue(storageError)
   ipc.preferenceGet.mockRejectedValue(storageError)
   ipc.markerList.mockResolvedValue([])
+  ipc.markerCreate.mockImplementation(async ({ mediaItemId, locator, markerType, title, excerpt, note }) => ({
+    markerId: id("8"), mediaItemId, workId, editionId: old.edition, locator, markerType, title, excerpt, note,
+    createdAt: "2026-12-10T00:00:00Z", updatedAt: "2026-12-10T00:00:00Z",
+  }))
   ipc.resourceListByMediaItem.mockResolvedValue({ schemaVersion: 1, items: [] })
   ipc.editionListByWork.mockResolvedValue({ schemaVersion: 1, items: [second], total: 1, nextCursor: null, revision: null })
   ipc.editionGet.mockResolvedValue(detail)
@@ -177,6 +190,44 @@ async function chooseEdition() {
 }
 
 describe("book layout transition must not persist an unmeasured axis", () => {
+  it("C10 follows OS color changes while the saved Reading theme is system", async () => {
+    const listeners = new Set<(event: MediaQueryListEvent) => void>()
+    const media = {
+      matches: false,
+      addEventListener: (_type: string, listener: (event: MediaQueryListEvent) => void) => listeners.add(listener),
+      removeEventListener: (_type: string, listener: (event: MediaQueryListEvent) => void) => listeners.delete(listener),
+    }
+    vi.stubGlobal("matchMedia", vi.fn(() => media))
+    ipc.preferenceGet.mockResolvedValue({
+      schemaVersion: 1, mediaItemId: old.item, editionId: old.edition,
+      readingPatch: null, comicPatch: null, editionReadingPatch: null, editionComicPatch: null,
+      mediaItemReadingPatch: null, mediaItemComicPatch: null,
+      effectiveReading: { ...DEFAULT_READING_SETTINGS, theme: "system", pagination: "scroll" },
+      effectiveComic: { section: "comic", viewMode: "single", direction: "rtl", pageGap: "twelve", preloadPages: "three" },
+      mediaItemRevision: "media-rev-system", editionRevision: "edition-rev-system",
+    })
+    await visit()
+    const readerRoot = [...document.querySelectorAll<HTMLDivElement>("div")]
+      .find((element) => element.className.includes("bg-[#f5efe3]"))
+    expect(readerRoot).toBeTruthy()
+    await waitFor(() => expect(listeners.size).toBe(1))
+    media.matches = true
+    act(() => listeners.forEach((listener) => listener(new Event("change") as MediaQueryListEvent)))
+    await waitFor(() => expect(readerRoot?.className).toContain("bg-[#0f0f11]"))
+  })
+
+  it("C15 keeps bookmark writes disabled after a failed read until retry succeeds", async () => {
+    ipc.markerList.mockRejectedValueOnce(storageError).mockResolvedValueOnce([savedBookmark()])
+    await visit()
+    fireEvent.click(screen.getByRole("button", { name: "打开章节目录与书签" }))
+    expect((await screen.findByRole("alert")).textContent).toContain("读取书签失败")
+    expect((screen.getByRole("button", { name: "添加书签" }) as HTMLButtonElement).disabled).toBe(true)
+    fireEvent.click(screen.getByRole("button", { name: "重试" }))
+    await waitFor(() => expect((screen.getByRole("button", { name: "取消书签" }) as HTMLButtonElement).disabled).toBe(false))
+    expect(ipc.markerCreate).not.toHaveBeenCalled()
+    expect(ipc.markerList).toHaveBeenCalledTimes(2)
+  })
+
   it("keeps the last measured book locator when leaving before the new columns are laid out", async () => {
     const viewport = await visit()
     await readAt(viewport)

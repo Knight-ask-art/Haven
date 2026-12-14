@@ -27,6 +27,9 @@ export function StorageSettings({ showNotice }: { showNotice: (message: string) 
     return () => { alive.current = false }
   }, [])
   const available = cloud.snapshot?.oauthAvailable === true
+  const failedCloudLocations = cloud.failedBindingLocationIds
+    .map(id => local.locations.find(location => location.locationId === id))
+    .filter((location): location is NonNullable<typeof location> => location !== undefined)
   const refresh = async () => { await local.reload(); await cloud.reload() }
 
   const removeFolder = async (id: string) => {
@@ -59,6 +62,20 @@ export function StorageSettings({ showNotice }: { showNotice: (message: string) 
       {cloud.snapshot?.oauthAvailable === false && !cloud.loading && !cloud.error && <p className="storage-message">当前应用未配置 Google 授权。可查看连接流程，暂不能发起授权。</p>}
       <table className="storage-table"><thead><tr><th scope="col">名称</th><th scope="col">类型</th><th scope="col">状态</th><th scope="col">操作</th></tr></thead><tbody>
         {cloud.snapshot?.accounts.length === 0 && <tr><td><strong>Google Drive</strong><span className="storage-detail">授权后添加目录，只读导入 PDF。</span></td><td>云盘</td><td>{available ? "未连接" : "未配置"}</td><td><button type="button" className="storage-action" onClick={() => setView({ kind: "connect" })}>{available ? "连接流程" : "查看连接流程"}</button></td></tr>}
+        {failedCloudLocations.map(location => <tr key={`unconfirmed-${location.locationId}`}>
+          <td><strong>{location.displayName}</strong><span className="storage-detail">Google Drive · 账户未确认</span></td>
+          <td>云盘目录</td>
+          <td>绑定读取失败</td>
+          <td><div className="storage-actions">
+            <button type="button" className="storage-action" disabled={cloud.loading || cloud.busy} onClick={() => void cloud.reloadBinding(location.locationId)}>重试目录读取</button>
+            <button type="button" className="storage-action storage-action-danger" disabled={cloud.loading || cloud.busy || removing} onClick={() => setConfirmFolder(location.locationId)}>移除</button>
+          </div>
+          {confirmFolder === location.locationId && <div className="storage-actions" role="group" aria-label={`确认移除${location.displayName}`}>
+            <span className="storage-detail">只清理 Haven 中由此目录派生的记录；云盘原文件和账户授权保留。</span>
+            <button type="button" className="storage-action" onClick={() => setConfirmFolder(null)}>取消</button>
+            <button type="button" className="storage-action storage-action-danger" disabled={cloud.loading || cloud.busy || removing} onClick={() => void removeFolder(location.locationId)}>确认移除</button>
+          </div>}</td>
+        </tr>)}
         {cloud.snapshot?.accounts.map(account => <tr key={account.id}><td><strong>{account.displayName}</strong><span className="storage-detail">Google Drive · {cloud.failedBindingCount > 0 ? "已读取 " : ""}{cloud.folders.filter(folder => folder.accountId === account.id).length} 个媒体目录</span>
           {cloud.folders.filter(folder => folder.accountId === account.id).map(folder => {
             const location = local.locations.find(item => item.locationId === folder.locationId)

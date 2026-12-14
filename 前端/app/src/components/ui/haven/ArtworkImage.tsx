@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useState } from "react"
 
-import { artworkRequestUri, controlledResourceUri } from "@/lib/artwork-url"
+import { artworkRequestUri, artworkSrcSet, isControlledArtworkRequest, isLocalArtworkUri } from "@/lib/artwork-url"
+import { isTauriRuntime } from "@/lib/ipc/runtime"
 import { defaultCoverPath, type DefaultCoverCategory } from "@/lib/default-cover"
 import { cn } from "@/lib/utils"
 
 export interface ArtworkImageProps {
-  /** `haven://artwork/<opaque>`、受控 resource URI 或显式允许的兼容本地/外链地址。 */
+  /** `haven://artwork/<opaque>`、受控 resource URI 或浏览器演示用显式外链。 */
   src?: string | null
   alt: string
   className?: string
@@ -47,6 +48,14 @@ export function ArtworkImage({
     () => normalizeArtworkSource(src, allowExternal),
     [allowExternal, src],
   )
+  const normalizedSrcSet = useMemo(() => {
+    if (!srcSet || !isTauriRuntime()) return srcSet
+    // Do not let an independent srcSet bypass the desktop src policy. The
+    // supported variants are generated only from the same controlled artwork.
+    return isControlledArtworkRequest(normalizedSrc ?? "") && srcSet === artworkSrcSet(normalizedSrc)
+      ? srcSet
+      : undefined
+  }, [normalizedSrc, srcSet])
   const fallbackSrc = fallbackCategory ? defaultCoverPath(fallbackCategory, fallbackSeed ?? "") : null
   const [fallbackActive, setFallbackActive] = useState(!normalizedSrc)
   const [status, setStatus] = useState<ArtworkStatus>(normalizedSrc || fallbackSrc ? "loading" : "failed")
@@ -75,7 +84,7 @@ export function ArtworkImage({
       {displaySrc && (
         <img
           src={displaySrc}
-          srcSet={fallbackActive ? undefined : srcSet}
+          srcSet={fallbackActive ? undefined : normalizedSrcSet}
           sizes={sizes}
           alt={alt}
           loading={loading}
@@ -103,15 +112,10 @@ export function ArtworkImage({
 
 function normalizeArtworkSource(value: string | null | undefined, allowExternal: boolean): string | null {
   if (!value) return null
-  if (value.startsWith("haven://artwork/")) {
+  if (value.startsWith("haven://artwork/") || isControlledArtworkRequest(value)) {
     return artworkRequestUri(value) || null
   }
-  if (value.startsWith("haven-resource://artwork/")) {
-    const id = value.slice("haven-resource://artwork/".length)
-    if (!/^[A-Za-z0-9_-]+$/.test(id)) return null
-    return controlledResourceUri(value)
-  }
-  if (value.startsWith("data:image/") || value.startsWith("/")) return value
-  if (allowExternal && /^https?:\/\//i.test(value)) return value
+  if (isLocalArtworkUri(value)) return value
+  if (!isTauriRuntime() && allowExternal && /^https?:\/\//i.test(value)) return value
   return null
 }

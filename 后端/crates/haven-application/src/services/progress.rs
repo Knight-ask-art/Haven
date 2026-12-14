@@ -313,6 +313,18 @@ impl ProgressService {
         Ok(summaries)
     }
 
+    /// 最近活跃进度分页。偏移只作用于候选进度顺序，便于消费端先读取足够多的
+    /// 不同作品，再截取展示页；每页保留原始 media-item 候选，不在分页前按漫画章节折叠，
+    /// 让消费端可以按 work 权威去重；每页仍受现有单页上限保护。
+    pub async fn recent_page(
+        &self,
+        limit: u32,
+        offset: u32,
+    ) -> Result<Vec<ProgressSummaryDto>, AppError> {
+        let items = self.ports.recent_page(limit.min(MAX_LIMIT), offset).await?;
+        items.iter().map(progress_summary).collect()
+    }
+
     /// `progress_reset`（契约 §23.2）：业务操作，不删除任何实体。
     /// completion → NotStarted，percentage 清空；Locator 保留（恢复起点）；
     /// **last_active_at 保留原值**（reset 不是新的观看/阅读活动，不得被 recent/LastActive
@@ -493,13 +505,45 @@ pub(crate) fn wire_locator_to_domain(
             text_anchor: b.text_anchor.map(&map_anchor),
             format_locator: b.format_locator,
         }),
-        crate::wire::LocatorDto::Pdf(p) => Locator::Pdf(haven_domain::locator::PdfLocator {
-            page_index: p.page_index,
-            x: p.x.map(|v| v as f32),
-            y: p.y.map(|v| v as f32),
-            zoom: p.zoom.map(|v| v as f32),
-            text_anchor: p.text_anchor.map(&map_anchor),
-        }),
+        crate::wire::LocatorDto::Pdf(p) => {
+            if let Some(version) = p.content_version.as_deref() {
+                let valid = version.strip_prefix("pdfv1-").is_some_and(|hex| {
+                    hex.len() == 64
+                        && hex
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                });
+                let offset = |n: Option<f64>| n.is_some_and(|n| (0.0..=1.0).contains(&n));
+                if !valid || !offset(p.x) || !offset(p.y) {
+                    return Err(AppError::new(
+                        "INVALID_ARGUMENT",
+                        haven_common::ErrorKind::Validation,
+                        "PDF 视口需提供有效的内容版本和完整的滚动位置",
+                        false,
+                    ));
+                }
+            }
+            if [p.x, p.y, p.zoom]
+                .into_iter()
+                .flatten()
+                .any(|n| !(n as f32).is_finite())
+            {
+                return Err(AppError::new(
+                    "INVALID_ARGUMENT",
+                    haven_common::ErrorKind::Validation,
+                    "PDF 定位数据超出范围",
+                    false,
+                ));
+            }
+            Locator::Pdf(haven_domain::locator::PdfLocator {
+                content_version: p.content_version,
+                page_index: p.page_index,
+                x: p.x.map(|v| v as f32),
+                y: p.y.map(|v| v as f32),
+                zoom: p.zoom.map(|v| v as f32),
+                text_anchor: p.text_anchor.map(&map_anchor),
+            })
+        }
         crate::wire::LocatorDto::Comic(c) => {
             if c.chapter_item_id != media_item_id.to_string() {
                 return Err(AppError::new(
@@ -715,6 +759,67 @@ mod tests {
         }
         async fn recent(&self, _limit: u32) -> Result<Vec<Progress>, AppError> {
             Ok(self.saved.lock().unwrap().clone().into_iter().collect())
+        }
+    }
+
+    #[test]
+    fn pdf_viewport_round_trips_without_rewriting_legacy_locators() {
+        use crate::mapper::locator::locator_to_dto;
+        use crate::wire::{LocatorDto, PdfLocatorDto};
+        let legacy = serde_json::json!({"version":1,"kind":"pdf","data":{
+            "page_index":1,"x":null,"y":null,"zoom":1.0,"text_anchor":null
+        }});
+        let locator: Locator = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&locator).unwrap(), legacy);
+        let old_wire = serde_json::to_value(locator_to_dto(&locator).unwrap()).unwrap();
+        assert!(old_wire["data"].get("contentVersion").is_none());
+
+        let viewport = PdfLocatorDto {
+            page_index: 9,
+            zoom: Some(3.5),
+            x: Some(0.25),
+            y: Some(1.0),
+            text_anchor: None,
+            content_version: Some(format!("pdfv1-{}", "ab".repeat(32))),
+        };
+        let item = MediaItemId::new();
+        let wire = LocatorDto::Pdf(viewport.clone());
+        let domain = wire_locator_to_domain(wire.clone(), item).unwrap();
+        let bytes = serde_json::to_vec(&domain).unwrap();
+        let stored: Locator = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(locator_to_dto(&stored).unwrap(), wire);
+        for bad in [
+            PdfLocatorDto {
+                x: None,
+                ..viewport.clone()
+            },
+            PdfLocatorDto {
+                y: Some(-0.1),
+                ..viewport.clone()
+            },
+            PdfLocatorDto {
+                x: Some(1.01),
+                ..viewport.clone()
+            },
+            PdfLocatorDto {
+                y: Some(f64::NAN),
+                ..viewport.clone()
+            },
+            PdfLocatorDto {
+                zoom: Some(f64::INFINITY),
+                ..viewport.clone()
+            },
+            PdfLocatorDto {
+                content_version: Some("pdfv1-example".into()),
+                ..viewport.clone()
+            },
+            PdfLocatorDto {
+                content_version: Some(format!("pdfv1-{}", "AB".repeat(32))),
+                ..viewport.clone()
+            },
+        ] {
+            let error = wire_locator_to_domain(LocatorDto::Pdf(bad), item).unwrap_err();
+            assert_eq!(error.code().as_str(), "INVALID_ARGUMENT");
         }
     }
 

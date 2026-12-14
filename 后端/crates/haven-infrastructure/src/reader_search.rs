@@ -32,14 +32,14 @@ impl ReaderSearchProvider for LocalReaderSearchProvider {
                 false,
                 "阅读资源路径校验失败",
             )?;
-            extract_epub_content(&source)
+            extract_epub_content(crate::comic::open_revalidated_file(session, &source)?)
         } else if mime == "text/plain" || mime == "text/markdown" || mime.is_empty() {
             let source = crate::comic::revalidate_source_with_message(
                 session,
                 false,
                 "阅读资源路径校验失败",
             )?;
-            extract_text_content(&source, mime)
+            extract_text_content(crate::comic::open_revalidated_file(session, &source)?, mime)
         } else {
             Err(AppError::new(
                 "FORMAT_UNSUPPORTED",
@@ -51,9 +51,13 @@ impl ReaderSearchProvider for LocalReaderSearchProvider {
     }
 }
 
-fn extract_text_content(path: &Path, mime: &str) -> Result<RawBookContent, AppError> {
-    let bytes = std::fs::read(path).map_err(|_| resource_unavailable())?;
-    if bytes.len() > 8 * 1024 * 1024 {
+fn extract_text_content(file: File, mime: &str) -> Result<RawBookContent, AppError> {
+    const LIMIT: usize = 8 * 1024 * 1024;
+    let mut bytes = Vec::new();
+    file.take(LIMIT as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| resource_unavailable())?;
+    if bytes.len() > LIMIT {
         return Err(AppError::new(
             "FORMAT_UNSUPPORTED",
             ErrorKind::Unsupported,
@@ -182,8 +186,7 @@ fn chapter_title(line: &str) -> Option<String> {
     None
 }
 
-fn extract_epub_content(path: &Path) -> Result<RawBookContent, AppError> {
-    let file = File::open(path).map_err(|_| resource_unavailable())?;
+fn extract_epub_content(file: File) -> Result<RawBookContent, AppError> {
     let mut archive = ZipArchive::new(file).map_err(|_| format_unsupported())?;
     if archive.is_empty() || archive.len() > MAX_EPUB_ENTRIES {
         return Err(policy_denied("EPUB 归档条目数超过安全限制"));

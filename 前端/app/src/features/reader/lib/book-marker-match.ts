@@ -1,6 +1,6 @@
 import type { MarkerDto } from "@/lib/ipc/generated/wire"
 
-const BOOKMARK_PROGRESSION_TOLERANCE = 0.01
+export const BOOKMARK_PROGRESSION_TOLERANCE = 0.000001
 
 export function findBookBookmark(
   markers: readonly MarkerDto[],

@@ -395,7 +395,7 @@ export function LibraryPage() {
           3. 陈列栏横排 (Horizontal Scrolling Shelves)
           ====================================================
         */}
-        <main className="flex flex-col gap-10 px-[32px] pt-[16px]">
+        <div className="flex flex-col gap-10 px-[32px] pt-[16px]">
           {batchOperationAvailable && (
             <div className="flex items-center justify-end gap-3">
               {batchMessage && <span role="status" className="text-xs text-white/80">{batchMessage}</span>}
@@ -493,7 +493,7 @@ export function LibraryPage() {
             </div>
           )}
 
-        </main>
+        </div>
       </div>
     </div>
   )

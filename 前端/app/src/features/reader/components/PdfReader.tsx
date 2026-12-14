@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { ChevronLeft, ChevronRight, Minus, Plus, Search, X } from "lucide-react"
+import { isTrustedPdfContentVersion } from "@/lib/ipc/pdf-locator-wire"
 import { cn } from "@/lib/utils"
 import { PdfNavigation } from "./PdfNavigation"
 import type { TextAnchorDto } from "@/lib/ipc/generated/wire"
@@ -13,11 +14,13 @@ import type {
   TextLayer as PdfTextLayer,
 } from "pdfjs-dist/legacy/build/pdf.mjs"
 import type { PdfOutlinePoint } from "../lib/pdf-outline"
+import { readPdfViewportPosition, restorePdfViewportPosition } from "../lib/pdf-viewport"
 type TextContent = Awaited<ReturnType<PDFPageProxy["getTextContent"]>>
 import { destroyPdfDocument, loadPdfDocument, PdfReaderError, type PdfDocumentSource } from "../lib/pdf-document"
 import {
   clampPdfPage,
   clampPdfZoom,
+  pdfPageProgressPercent,
   MAX_PDF_ZOOM,
   MIN_PDF_ZOOM,
   PDF_ZOOM_STEP,
@@ -40,6 +43,8 @@ export interface PdfReaderLocator {
   pageIndex: number
   pageCount: number
   zoom: number
+  x?: number | null
+  y?: number | null
   /** Content-identity anchor derived from the rendered text layer. */
   textAnchor?: TextAnchorDto | null
 }
@@ -184,19 +189,25 @@ function sourceTextOffset(text: string, foldedOffset: number): number {
 
 function readablePdfError(error: unknown, fallback: string): HavenErrorType {
   if (!(error instanceof PdfReaderError)) return toHavenError(error)
-  const userMessage = error.code === "PDF_TOO_LARGE"
-    ? "PDF 文件超过当前版本的大小限制"
-    : error.code === "PDF_CANCELLED"
-      ? "PDF 读取已取消"
-      : error.code === "PDF_RANGE_UNSUPPORTED"
-        ? "该 PDF 来源不支持分段读取，请先下载到本地"
-        : error.code === "PDF_RANGE_FAILED"
-          ? "PDF 分段读取失败，请重试或下载到本地"
-      : fallback
+  const userMessage = error.code === "PDF_PASSWORD_REQUIRED"
+    ? "此 PDF 受密码保护，当前阅读器无法解锁。请使用已解密的 PDF 副本。"
+    : error.code === "PDF_INVALID_FILE"
+      ? "PDF 文件已损坏或格式不受支持。"
+      : error.code === "PDF_TOO_LARGE"
+        ? "PDF 文件超过当前版本的大小限制"
+        : error.code === "PDF_CANCELLED"
+          ? "PDF 读取已取消"
+          : error.code === "PDF_RANGE_UNSUPPORTED"
+            ? "该 PDF 来源不支持分段读取，请先下载到本地"
+            : error.code === "PDF_RANGE_FAILED"
+              ? "PDF 分段读取失败，可能是网络或资源暂不可用；请检查连接后重试。"
+              : error.code === "PDF_LOAD_FAILED"
+                ? "无法读取 PDF，请重试或确认文件格式受支持。"
+                : fallback
   return new HavenError({
     code: "FORMAT_UNSUPPORTED",
     userMessage,
-    retryable: false,
+    retryable: error.code === "PDF_RANGE_FAILED" || error.code === "PDF_LOAD_FAILED",
   })
 }
 
@@ -233,12 +244,15 @@ export function PdfReader({ bytes, source, mediaItemId, restoreLocator, onLocato
   const searchAbortRef = useRef<AbortController | null>(null)
   const [zoom, setZoom] = useState(1)
   const [state, setState] = useState<PdfState>({ status: "loading" })
+  const [loadAttempt, setLoadAttempt] = useState(0)
   const [pageDraft, setPageDraft] = useState("1")
   const [searchOpen, setSearchOpen] = useState(false)
   const [searchQuery, setSearchQuery] = useState("")
   const [searchState, setSearchState] = useState<PdfSearchUiState>({ status: "idle" })
   const [textLayerVersion, setTextLayerVersion] = useState(0)
   const [searchRects, setSearchRects] = useState<Array<{ left: number; top: number; width: number; height: number }>>([])
+  const restoredViewportRef = useRef<{ page: number; x: number; y: number } | null>(null)
+  const trackViewport = !!source && !(source instanceof ArrayBuffer) && isTrustedPdfContentVersion(source.contentVersion)
 
   const applyOutlinePlacement = useCallback(() => {
     const target = outlinePlacementRef.current
@@ -316,6 +330,8 @@ export function PdfReader({ bytes, source, mediaItemId, restoreLocator, onLocato
           document.numPages,
           restoreLocatorRef.current?.(document.numPages),
         )
+        restoredViewportRef.current = initialView?.x != null && initialView?.y != null
+          ? { page: initialView.page, x: initialView.x, y: initialView.y } : null
         const view = { page: initialView?.page ?? 1, zoom: initialView?.zoom ?? 1 }
         requestedViewRef.current = view
         setZoom(view.zoom)
@@ -323,7 +339,7 @@ export function PdfReader({ bytes, source, mediaItemId, restoreLocator, onLocato
       })
       .catch((error: unknown) => {
         if (!active || requestRef.current !== requestId) return
-        setState({ status: "error", error: readablePdfError(error, "PDF 已损坏或格式不受支持") })
+        setState({ status: "error", error: readablePdfError(error, "无法读取 PDF，请重试或确认文件格式受支持。") })
       })
 
     return () => {
@@ -340,7 +356,7 @@ export function PdfReader({ bytes, source, mediaItemId, restoreLocator, onLocato
       abortController.abort()
       void destroyPdfDocument(document)
     }
-  }, [bytes, source, mediaItemId])
+  }, [bytes, source, mediaItemId, loadAttempt])
 
   useEffect(() => {
     if (state.status !== "ready") return
@@ -357,6 +373,17 @@ export function PdfReader({ bytes, source, mediaItemId, restoreLocator, onLocato
     // 所有权凭证——旧一轮的 finally 跑得比新一轮晚时，会把新一轮的取消句柄抹掉。
     let ownedRenderTask: RenderTask | null = null
     let ownedTextLayer: PdfTextLayer | null = null
+    let stopTracking: (() => void) | undefined
+    let textAnchor: TextAnchorDto | null = null
+    let position: { x: number; y: number } | undefined
+
+    const reportPosition = () => {
+      if (cancelled || requestRef.current !== requestId || requestedViewRef.current !== requestedView
+        || requestedView?.page !== state.page || requestedView.zoom !== zoom) return
+      locatorChangeRef.current?.({
+        pageIndex: state.page - 1, pageCount: state.numPages, zoom, ...position, textAnchor,
+      })
+    }
 
     renderTaskRef.current?.cancel()
     renderTaskRef.current = null
@@ -439,6 +466,33 @@ export function PdfReader({ bytes, source, mediaItemId, restoreLocator, onLocato
         if (!cancelled && requestRef.current === requestId && requestedViewRef.current === requestedView
           && requestedView?.page === state.page && requestedView.zoom === zoom) {
           renderedLayoutRef.current = { requestId, document: state.document, view: requestedView, stage, viewport }
+          const horizontal = pageScrollRef.current
+          const pendingViewport = restoredViewportRef.current
+          restoredViewportRef.current = null
+          if (trackViewport && horizontal) {
+            const vertical = pdfScrollContainer(stage)
+            if (pendingViewport?.page === state.page) {
+              restorePdfViewportPosition(vertical, horizontal, pendingViewport)
+            }
+            position = readPdfViewportPosition(vertical, horizontal)
+            // The progress controller already throttles database writes and
+            // flushes on close. Keep its in-memory position current even for
+            // a scroll immediately followed by navigation or a window close.
+            const scrolled = () => {
+              const next = readPdfViewportPosition(vertical, horizontal)
+              if (position?.x === next.x && position.y === next.y) return
+              position = next
+              reportPosition()
+            }
+            const verticalTarget = vertical === document.scrollingElement || vertical === document.documentElement
+              ? document : vertical
+            verticalTarget.addEventListener("scroll", scrolled, { passive: true })
+            horizontal.addEventListener("scroll", scrolled, { passive: true })
+            stopTracking = () => {
+              verticalTarget.removeEventListener("scroll", scrolled)
+              horizontal.removeEventListener("scroll", scrolled)
+            }
+          }
           applyOutlinePlacement()
         }
         // The page is already readable. Text extraction/selection is optional:
@@ -449,22 +503,18 @@ export function PdfReader({ bytes, source, mediaItemId, restoreLocator, onLocato
           const textContent = await page.getTextContent()
           if (cancelled || requestRef.current !== requestId) return
           pageText = await buildTextLayer(viewport, textContent)
-        } catch {
-          // Keep the canvas and report a locator without a text anchor.
+        } catch (error: unknown) {
+          if (!cancelled && requestRef.current === requestId
+            && error instanceof PdfReaderError && error.code === "PDF_RANGE_FAILED") {
+            setState({ status: "error", error: readablePdfError(error, "PDF 分段读取失败，请重试。") })
+            return
+          }
+          // Keep the canvas and report a locator without a text anchor for optional text failures.
         }
-        let textAnchor: TextAnchorDto | null = null
         if (pageText && pageText.length >= 12) {
           textAnchor = { exact: pageText.slice(0, 200), prefix: null, suffix: null }
         }
-        if (!cancelled && requestRef.current === requestId && requestedViewRef.current === requestedView
-          && requestedView?.page === state.page && requestedView.zoom === zoom) {
-          locatorChangeRef.current?.({
-            pageIndex: state.page - 1,
-            pageCount: state.numPages,
-            zoom,
-            textAnchor,
-          })
-        }
+        reportPosition()
       } catch (error: unknown) {
         if (cancelled || requestRef.current !== requestId) return
         if (error instanceof Error && error.name === "RenderingCancelledException") return
@@ -483,6 +533,7 @@ export function PdfReader({ bytes, source, mediaItemId, restoreLocator, onLocato
     void render()
     return () => {
       cancelled = true
+      stopTracking?.()
       // 清理只动本轮持有的任务，别的一概不碰。
       ownedRenderTask?.cancel()
       if (renderTaskRef.current === ownedRenderTask) renderTaskRef.current = null
@@ -492,7 +543,7 @@ export function PdfReader({ bytes, source, mediaItemId, restoreLocator, onLocato
       ownedTextLayer = null
       page = null
     }
-  }, [applyOutlinePlacement, state, zoom])
+  }, [applyOutlinePlacement, state, trackViewport, zoom])
 
   useEffect(() => {
     setSearchRects([])
@@ -544,12 +595,22 @@ export function PdfReader({ bytes, source, mediaItemId, restoreLocator, onLocato
     return <div className={cn("flex min-h-[240px] items-center justify-center text-sm opacity-60", className)}>正在解析 PDF…</div>
   }
   if (state.status === "error") {
-    return <div className={cn("flex min-h-[240px] items-center justify-center px-6 text-center text-sm", className)}>{state.error.message}</div>
+    return (
+      <div className={cn("flex min-h-[240px] flex-col items-center justify-center gap-3 px-6 text-center text-sm", className)}>
+        <p role="alert">{state.error.message}</p>
+        {state.error.retryable && (
+          <button type="button" className="rounded border px-3 py-1.5" onClick={() => setLoadAttempt((attempt) => attempt + 1)}>
+            重新加载 PDF
+          </button>
+        )}
+      </div>
+    )
   }
 
   const requestLocatorView = (page: number, zoom: number) => {
     const previous = requestedViewRef.current
     if (previous?.page === page && previous.zoom === zoom) return
+    restoredViewportRef.current = null
     requestedViewRef.current = { page, zoom }
     locatorInvalidatedRef.current?.()
   }
@@ -649,9 +710,13 @@ export function PdfReader({ bytes, source, mediaItemId, restoreLocator, onLocato
       const flat = flattenPdfSearchHits(hits)
       setSearchState({ status: "done", query: normalizePdfQuery(query), hits, flat, totalMatches: flat.length, activeIndex: 0, outlineIntent })
       if (flat[0] && outlineIntentRef.current === outlineIntent) setPage(flat[0].pageNumber)
-    } catch {
+    } catch (error: unknown) {
       if (isCurrentSearch()) {
-        setSearchState({ status: "error", message: "页面文本读取失败，请重新搜索。" })
+        if (error instanceof PdfReaderError && error.code === "PDF_RANGE_FAILED") {
+          setState({ status: "error", error: readablePdfError(error, "PDF 分段读取失败，请重试。") })
+        } else {
+          setSearchState({ status: "error", message: "页面文本读取失败，请重新搜索。" })
+        }
       }
     }
   }
@@ -705,6 +770,9 @@ export function PdfReader({ bytes, source, mediaItemId, restoreLocator, onLocato
           className="w-[54px] rounded-md border border-current/15 bg-transparent px-1 py-0.5 text-center tabular-nums outline-none focus:border-primary/50"
         />
         <span className="opacity-60">/ {state.numPages} 页</span>
+        <span aria-label="PDF 阅读进度" className="ml-1 rounded-full bg-primary/10 px-2 py-1 font-medium tabular-nums text-primary">
+          {pdfPageProgressPercent(state.page - 1, state.numPages)}%
+        </span>
         <button type="button" onClick={() => setPage(Math.min(state.numPages, state.page + 1))} disabled={state.page >= state.numPages} aria-label="下一页" className="rounded-full p-1.5 transition-colors hover:bg-current/10 disabled:opacity-30"><ChevronRight className="h-4 w-4" /></button>
         <span className="mx-1 h-4 w-px bg-current/15" aria-hidden="true" />
         <button type="button" onClick={() => adjustZoom(-PDF_ZOOM_STEP)} disabled={zoom <= MIN_PDF_ZOOM} aria-label="缩小 PDF" className="rounded-full p-1.5 transition-colors hover:bg-current/10 disabled:opacity-30"><Minus className="h-4 w-4" /></button>

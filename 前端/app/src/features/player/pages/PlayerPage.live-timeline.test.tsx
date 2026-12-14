@@ -388,3 +388,28 @@ it("drops a retry offer when validated VOD becomes live and then retained ended 
   await act(async () => { fireEvent.ended(video) })
   expect(fixtures.save).toHaveBeenCalledTimes(1)
 })
+
+it("ignores a late HLS subtitle-loaded event for the previously selected track", async () => {
+  fixtures.session.streamKind = "hls"
+  const { video } = await open(Infinity, 25, [[0, 90]])
+  const tracksUpdated = fixtures.hlsHandlers.get("subtitleTracksUpdated")
+  expect(tracksUpdated).toBeDefined()
+  await act(async () => tracksUpdated?.("subtitleTracksUpdated", { subtitleTracks: [
+    { id: 0, name: "English", lang: "en" },
+    { id: 1, name: "简体中文", lang: "zh-CN" },
+  ] }))
+
+  fireEvent.click(screen.getByRole("button", { name: "字幕" }))
+  fireEvent.click(screen.getByRole("menuitemradio", { name: "English" }))
+  fireEvent.click(screen.getByRole("button", { name: "字幕" }))
+  fireEvent.click(screen.getByRole("menuitemradio", { name: "简体中文" }))
+  expect(screen.getByRole("button", { name: "字幕" }).getAttribute("title")).toBe("正在加载字幕")
+
+  const trackLoaded = fixtures.hlsHandlers.get("subtitleTrackLoaded")
+  await act(async () => trackLoaded?.("subtitleTrackLoaded", { id: 0 }))
+  expect(screen.getByRole("button", { name: "字幕" }).getAttribute("title")).toBe("正在加载字幕")
+
+  await act(async () => trackLoaded?.("subtitleTrackLoaded", { id: 1 }))
+  expect(screen.getByRole("button", { name: "字幕" }).getAttribute("title")).toBe("字幕")
+  expect(video.currentTime).toBe(25)
+})

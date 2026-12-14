@@ -38,7 +38,7 @@ export interface SubtitleTrackAsset {
 }
 
 export type SubtitleTrackLoadResult =
-  | { status: "ready"; asset: SubtitleTrackAsset; warnings: SubtitleDiagnostic[] }
+  | { status: "ready"; asset: SubtitleTrackAsset; partial: boolean; warnings: SubtitleDiagnostic[] }
   | { status: "rejected"; warnings: SubtitleDiagnostic[] }
   | { status: "failed"; warnings: SubtitleDiagnostic[] }
   | { status: "stale" }
@@ -109,6 +109,7 @@ export class SubtitleTrackRuntime {
     this.activeRequest = null
     return {
       status: "ready",
+      partial: normalized.status === "partial",
       asset: {
         trackId: track.trackId,
         label: track.label,

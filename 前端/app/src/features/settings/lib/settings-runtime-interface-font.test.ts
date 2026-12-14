@@ -151,7 +151,8 @@ describe("运行时投影", () => {
     expect(getSettingsRuntimeSnapshot().interfaceFontAssets.map((entry) => entry.id)).toEqual([ASSET_ID])
   })
 
-  it("loadSettingsRuntimeSnapshot 一并读取导入资产", async () => {
+  it("loadSettingsRuntimeSnapshot returns before a slow font directory read", async () => {
+    publishInterfaceFontAssets([])
     const general = defaultSettingsValue("general")
     const appearanceValue = appearance({ interfaceFontMode: "custom", interfaceFontAssetId: ASSET_ID })
     const gateway = {
@@ -160,15 +161,20 @@ describe("运行时投影", () => {
         return { value: appearanceValue, revision: "set-1" }
       }),
     }
-    const fonts = { assetList: vi.fn(async () => [asset]) }
+    let resolveFonts!: (assets: InterfaceFontAsset[]) => void
+    const pendingFonts = new Promise<InterfaceFontAsset[]>((resolve) => { resolveFonts = resolve })
+    const fonts = { assetList: vi.fn(() => pendingFonts) }
 
     const loaded = await loadSettingsRuntimeSnapshot(gateway, fonts)
     expect(loaded.degraded).toBe(false)
     expect(loaded.snapshot.appearance.interfaceFontAssetId).toBe(ASSET_ID)
-    expect(loaded.snapshot.interfaceFontAssets.map((entry) => entry.id)).toEqual([ASSET_ID])
+    expect(loaded.snapshot.interfaceFontAssets).toEqual([])
+    resolveFonts([asset])
+    await expect(loaded.fontAssets).resolves.toEqual([asset])
   })
 
   it("资产读取失败按空列表处理，且不把整个 Shell 判成 degraded", async () => {
+    publishInterfaceFontAssets([])
     const general = defaultSettingsValue("general")
     const gateway = {
       settingsGet: vi.fn(async (section: string): Promise<SettingsSnapshot> => ({
@@ -183,7 +189,7 @@ describe("运行时投影", () => {
     }
     const loaded = await loadSettingsRuntimeSnapshot(gateway, fonts)
     expect(loaded.degraded).toBe(false)
-    expect(loaded.snapshot.interfaceFontAssets).toEqual([])
+    await expect(loaded.fontAssets).resolves.toBeNull()
   })
 
   it("设置读取失败回退默认值并标记 degraded", async () => {

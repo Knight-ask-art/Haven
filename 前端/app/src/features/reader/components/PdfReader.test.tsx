@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react"
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { PdfReader } from "./PdfReader"
 import { HavenError } from "@/lib/ipc/errors"
@@ -121,6 +121,86 @@ describe("PdfReader canvas rendering", () => {
     vi.unstubAllGlobals()
   })
 
+  it("shows a protected PDF message without claiming the document is damaged", async () => {
+    pdfDocument.loadPdfDocument.mockRejectedValue(
+      new pdfDocument.PdfReaderError("PDF_PASSWORD_REQUIRED", "PDF requires a password"),
+    )
+    const view = render(<PdfReader bytes={new ArrayBuffer(8)} />)
+    expect(await view.findByText("此 PDF 受密码保护，当前阅读器无法解锁。请使用已解密的 PDF 副本。")).toBeTruthy()
+    expect(view.queryByText(/损坏/)).toBeNull()
+  })
+
+  it("shows a retryable resource message for network range failures", async () => {
+    pdfDocument.loadPdfDocument.mockRejectedValue(
+      new pdfDocument.PdfReaderError("PDF_RANGE_FAILED", "range failed"),
+    )
+    const view = render(<PdfReader bytes={new ArrayBuffer(8)} />)
+    expect(await view.findByText(/可能是网络或资源暂不可用/)).toBeTruthy()
+    expect(view.queryByText(/损坏/)).toBeNull()
+  })
+
+  it("reloads the PDF after a retryable range failure", async () => {
+    const renderCalls: RenderParams[] = []
+    const page = createFakePage(renderCalls)
+    pdfDocument.loadPdfDocument
+      .mockRejectedValueOnce(new pdfDocument.PdfReaderError("PDF_RANGE_FAILED", "range failed"))
+      .mockResolvedValueOnce({ numPages: 1, getPage: async () => page })
+    const view = render(<PdfReader bytes={new ArrayBuffer(8)} />)
+    fireEvent.click(await view.findByRole("button", { name: "重新加载 PDF" }))
+    await waitFor(() => expect(pdfDocument.loadPdfDocument).toHaveBeenCalledTimes(2))
+    await waitFor(() => expect(renderCalls).toHaveLength(1))
+  })
+
+  it("offers reload when a later page text range fails after the page rendered", async () => {
+    const renderCalls: RenderParams[] = []
+    const page = createFakePage(renderCalls)
+    page.getTextContent = vi.fn(async () => {
+      throw new pdfDocument.PdfReaderError("PDF_RANGE_FAILED", "range failed")
+    })
+    pdfDocument.loadPdfDocument.mockResolvedValue({ numPages: 1, getPage: async () => page })
+    const view = render(<PdfReader bytes={new ArrayBuffer(8)} />)
+    expect(await view.findByRole("button", { name: "重新加载 PDF" })).toBeTruthy()
+    expect(renderCalls).toHaveLength(1)
+  })
+
+  it("restores both scroll axes before text arrives, tracks the latest scroll and detaches the old session", async () => {
+    const rendered = deferred<void>()
+    const text = deferred<ReturnType<typeof pdfText>>()
+    const page = { ...createFakePage([], rendered.promise), getTextContent: () => text.promise }
+    pdfDocument.loadPdfDocument.mockResolvedValue({ numPages: 6, getPage: async () => page })
+    const onLocatorChange = vi.fn()
+    const source = {
+      contentUri: "haven-resource://session/0196f0d2-0000-7000-8000-000000000012",
+      totalBytes: 200000, contentVersion: `pdfv1-${"ab".repeat(32)}`,
+    }
+    const view = render(<PdfReader source={source} onLocatorChange={onLocatorChange}
+      restoreLocator={() => ({ pageIndex: 2, zoom: 3, x: 0.25, y: 0.75 })} />)
+    const vertical = await view.findByLabelText("PDF 阅读器")
+    const horizontal = view.getByLabelText("PDF 第 3 页").parentElement!.parentElement!
+    vertical.style.overflowY = "auto"
+    Object.defineProperties(vertical, { scrollHeight: { value: 2250 }, clientHeight: { value: 650 } })
+    Object.defineProperties(horizontal, { scrollWidth: { value: 1800 }, clientWidth: { value: 1000 } })
+    await act(async () => { rendered.resolve() })
+    expect(horizontal.scrollLeft).toBe(200)
+    expect(vertical.scrollTop).toBe(1200)
+    vertical.scrollTop = 400
+    fireEvent.scroll(vertical)
+    expect(onLocatorChange).toHaveBeenLastCalledWith(expect.objectContaining({ pageIndex: 2, x: 0.25, y: 0.25 }))
+    await act(async () => { text.resolve(pdfText("A stable anchor from this page")) })
+    expect(vertical.scrollTop).toBe(400)
+    horizontal.scrollLeft = 600
+    fireEvent.scroll(horizontal)
+    expect(onLocatorChange).toHaveBeenLastCalledWith(expect.objectContaining({
+      pageIndex: 2, zoom: 3, x: 0.75, y: 0.25,
+      textAnchor: expect.objectContaining({ exact: "A stable anchor from this page" }),
+    }))
+    const count = onLocatorChange.mock.calls.length
+    view.unmount()
+    fireEvent.scroll(vertical)
+    fireEvent.scroll(horizontal)
+    expect(onLocatorChange).toHaveBeenCalledTimes(count)
+  })
+
   it("renders through the canvas 2D context rather than the canvas element", async () => {
     const renderCalls: RenderParams[] = []
     const onLocatorChange = vi.fn()
@@ -130,6 +210,7 @@ describe("PdfReader canvas rendering", () => {
 
     await waitFor(() => expect(onLocatorChange).toHaveBeenCalled())
     expect(onLocatorChange.mock.calls[0][0]).toMatchObject({ pageIndex: 0, pageCount: 1, zoom: 1 })
+    expect(screen.getByLabelText("PDF 阅读进度").textContent).toBe("100%")
 
     const canvas = container.querySelector("canvas")
     expect(canvas).not.toBeNull()

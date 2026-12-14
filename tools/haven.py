@@ -3,15 +3,22 @@
 from __future__ import annotations
 
 import argparse
+import errno
+import hashlib
 import json
 import os
 import re
+import sqlite3
 import shutil
 import signal
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
+from urllib.parse import quote
+from contextlib import closing, contextmanager
 
 ROOT = Path(__file__).resolve().parents[1]
 APP = "前端/app"
@@ -53,6 +60,328 @@ def pins(root: Path) -> dict:
 
 SCHEMA = 2
 STATES = ("passed", "failed", "blocked", "interrupted", "not-run")
+
+
+def migration_registry(root: Path) -> list[tuple[str, str]]:
+    """Read the ordered Rust migration registry and hash its exact SQL bytes."""
+    source = (root / "后端/crates/haven-infrastructure/src/db/migrations.rs").read_text("utf-8")
+    entries = re.findall(r'"([0-9]{3}_[a-z0-9_]+)"\s*,\s*include_str!\("../../../../migrations/([0-9]{3}_[a-z0-9_]+)\.sql"\)', source)
+    if not entries or any(name != file for name, file in entries):
+        raise ValueError("migration registry is malformed")
+    return [(name, hashlib.sha256((root / "后端/migrations" / f"{file}.sql").read_bytes().replace(b"\r\n", b"\n")).hexdigest())
+            for name, file in entries]
+
+
+def _sidecars(path: Path) -> list[Path]:
+    return [Path(str(path) + suffix) for suffix in ("-wal", "-shm", "-journal")]
+
+
+def _assert_no_sidecars(path: Path) -> None:
+    found = [str(p) for p in _sidecars(path) if os.path.lexists(p)]
+    if found:
+        raise ValueError("SQLite sidecar exists for requested path")
+
+
+def _canonical_database(conn: sqlite3.Connection, root: Path) -> dict:
+    integrity = [row[0] for row in conn.execute("PRAGMA integrity_check")]
+    if integrity != ["ok"]:
+        raise ValueError("SQLite integrity_check failed")
+    foreign_keys = list(conn.execute("PRAGMA foreign_key_check"))
+    if foreign_keys:
+        raise ValueError("SQLite foreign_key_check failed")
+    names = migration_registry(root)
+    migration_table = conn.execute(
+        "SELECT type FROM sqlite_schema WHERE name='schema_migrations'").fetchone()
+    if not migration_table or migration_table[0] != "table":
+        raise ValueError("schema_migrations must be a table")
+    migration_columns = [(r[1], r[2].upper(), r[3], r[5])
+                         for r in conn.execute("PRAGMA table_info(schema_migrations)")]
+    if migration_columns != [
+            ("version", "TEXT", 0, 1), ("applied_at", "INTEGER", 1, 0),
+            ("checksum", "TEXT", 0, 0)]:
+        raise ValueError("schema_migrations has an incompatible structure")
+    applied = list(conn.execute("SELECT version, checksum FROM schema_migrations ORDER BY rowid"))
+    if not applied or len(applied) > len(names):
+        raise ValueError("migration history is not a canonical prefix")
+    expected = names[:len(applied)]
+    if [(version, checksum) for version, checksum in applied] != expected:
+        raise ValueError("migration version/checksum history is not canonical")
+    # Rebuild the trusted migration prefix in memory; never execute SQL from the
+    # snapshot.  This catches missing/replaced migration-owned objects while
+    # allowing application tables and columns added by local extensions.
+    reference = sqlite3.connect(":memory:")
+    try:
+        for version, _ in expected:
+            sql = (root / "后端/migrations" / f"{version}.sql").read_text("utf-8")
+            reference.executescript(sql)
+
+        def tables(database):
+            return {row[0]: row[1] for row in database.execute(
+                "SELECT name, sql FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'")}
+
+        actual_tables, expected_tables = tables(conn), tables(reference)
+        for table, create_sql in expected_tables.items():
+            if table not in actual_tables:
+                raise ValueError("required Haven table missing: " + table)
+            # Every migration-owned column (including its declared type,
+            # nullability, default and PK ordinal) must match. Extra columns
+            # are harmless extensions and therefore permitted.
+            actual_info = {r[1]: (r[2].upper(), r[3], r[4], r[5]) for r in conn.execute(f'PRAGMA table_info("{table}")')}
+            expected_info = {r[1]: (r[2].upper(), r[3], r[4], r[5]) for r in reference.execute(f'PRAGMA table_info("{table}")')}
+            missing = sorted(set(expected_info) - set(actual_info))
+            if missing:
+                raise ValueError(f"required Haven columns missing: {table}." + ", ".join(missing))
+            changed = sorted(name for name, spec in expected_info.items() if actual_info[name] != spec)
+            if changed:
+                raise ValueError(f"Haven table definition mismatch: {table}." + ", ".join(changed))
+            expected_fks = sorted(tuple(r) for r in reference.execute(f'PRAGMA foreign_key_list("{table}")'))
+            actual_fks = sorted(tuple(r) for r in conn.execute(f'PRAGMA foreign_key_list("{table}")'))
+            if actual_fks != expected_fks:
+                raise ValueError("Haven foreign-key definition mismatch: " + table)
+            if create_sql.lstrip().upper().startswith("CREATE VIRTUAL TABLE"):
+                actual_sql = next((r[0] for r in conn.execute(
+                    "SELECT sql FROM sqlite_schema WHERE type='table' AND name=?", (table,))), None)
+                if " ".join((actual_sql or "").split()) != " ".join(create_sql.split()):
+                    raise ValueError("Haven virtual table definition mismatch: " + table)
+        # Explicit migration indexes/triggers and virtual table definitions
+        # are part of the trusted schema. Autoindexes are covered by table
+        # primary keys and are intentionally not named here.
+        def named_objects(database):
+            return {(r[0], r[1]): " ".join((r[2] or "").split()) for r in database.execute(
+                "SELECT type, name, sql FROM sqlite_schema WHERE type IN ('index','trigger','view') AND sql IS NOT NULL")}
+        expected_objects, actual_objects = named_objects(reference), named_objects(conn)
+        for key, definition in expected_objects.items():
+            if actual_objects.get(key) != definition:
+                raise ValueError("required Haven schema object missing or changed: " + key[1])
+        trusted_triggers = {name for kind, name in expected_objects if kind == "trigger"}
+        protected_tables = {table.casefold() for table in expected_tables} | {"schema_migrations"}
+        for name, table in conn.execute(
+                "SELECT name, tbl_name FROM sqlite_schema WHERE type='trigger'"):
+            if table.casefold() in protected_tables and name not in trusted_triggers:
+                raise ValueError("untrusted trigger on migration-owned table: " + name)
+        # Ensure unique/ordinary index column order and uniqueness agree,
+        # including automatically named indexes created by UNIQUE clauses.
+        def indexes(database, table):
+            # Index names in imported snapshots are data, not SQL identifiers.
+            # Keep key order, direction and collation (including UNIQUE indexes).
+            return {name: (unique, tuple(database.execute(
+                'SELECT name, "desc", coll FROM pragma_index_xinfo(?) WHERE "key" ORDER BY seqno',
+                (name,)))) for name, unique in database.execute(
+                    'SELECT name, "unique" FROM pragma_index_list(?)', (table,))}
+
+        for table in expected_tables:
+            expected_indexes = indexes(reference, table)
+            actual_indexes = indexes(conn, table)
+            if any(actual_indexes.get(name) != spec for name, spec in expected_indexes.items()):
+                raise ValueError("required Haven index missing or changed: " + table)
+    finally:
+        reference.close()
+    return {"integrity": "ok", "foreignKeys": "ok", "migrationVersion": expected[-1][0],
+            "migrationCount": len(expected), "migrationSha256": expected[-1][1]}
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _readonly_connection(path: Path) -> sqlite3.Connection:
+    uri_path = quote(path.resolve().as_posix(), safe="/:")
+    return sqlite3.connect(f"file:{uri_path}?mode=ro", uri=True)
+
+
+def _open_regular(path: Path):
+    # Reject special files before open; opening a FIFO read-only can block
+    # until a writer appears. NONBLOCK also closes the lstat/open race on Unix.
+    try:
+        named = path.lstat()
+    except FileNotFoundError:
+        raise ValueError("snapshot must be an existing regular non-symlink file") from None
+    if not stat.S_ISREG(named.st_mode):
+        raise ValueError("snapshot must be an existing regular non-symlink file")
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    if os.name != "nt":
+        flags |= getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags)
+    try:
+        opened = os.fstat(fd)
+        named = path.lstat()
+        if not stat.S_ISREG(opened.st_mode) or not stat.S_ISREG(named.st_mode) or \
+                (opened.st_dev, opened.st_ino) != (named.st_dev, named.st_ino):
+            raise ValueError("snapshot must be an existing regular non-symlink file")
+        return os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _copy_and_hash(source, destination) -> str:
+    digest = hashlib.sha256()
+    for block in iter(lambda: source.read(1024 * 1024), b""):
+        destination.write(block)
+        digest.update(block)
+    destination.flush()
+    os.fsync(destination.fileno())
+    return digest.hexdigest()
+
+
+@contextmanager
+def _stage_snapshot_copy(snapshot: Path, expected_sha256: str | None,
+                         temp_parent: Path | None = None):
+    """Copy one pinned source inode to private storage and hash those exact bytes."""
+    if not os.path.lexists(snapshot):
+        raise ValueError("snapshot must be an existing regular file")
+    _assert_no_sidecars(snapshot)
+    with tempfile.TemporaryDirectory(prefix=".haven-verify-", dir=temp_parent) as folder:
+        staged = Path(folder) / "snapshot.sqlite3"
+        with _open_regular(snapshot) as source, staged.open("xb") as target:
+            actual = _copy_and_hash(source, target)
+        _assert_no_sidecars(snapshot)
+        if expected_sha256 and actual != expected_sha256:
+            raise ValueError("snapshot SHA-256 mismatch")
+        yield staged, actual
+
+
+def _verify_database_file(staged: Path, root: Path) -> dict:
+    _assert_no_sidecars(staged)
+    conn = _readonly_connection(staged)
+    try:
+        facts = _canonical_database(conn, root)
+    finally:
+        conn.close()
+    _assert_no_sidecars(staged)
+    return facts
+
+
+def _sync_directory(path: Path) -> None:
+    if os.name == "nt":
+        return
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _publish_noclobber(staged: Path, destination: Path) -> None:
+    """Atomically add a verified inode at destination without replacing anything."""
+    try:
+        os.link(staged, destination)
+    except OSError as error:
+        unsupported = {errno.EXDEV, errno.EPERM, getattr(errno, "EOPNOTSUPP", -1),
+                       getattr(errno, "ENOTSUP", -1), getattr(errno, "ENOSYS", -1)}
+        if error.errno in unsupported or getattr(error, "winerror", None) in (1, 50):
+            raise ValueError("目标文件系统不支持原子硬链接发布，未创建快照；请改用支持硬链接的文件系统（例如 NTFS）") from error
+        raise
+    try:
+        _assert_no_sidecars(destination)
+        staged_stat = staged.stat()
+        published_stat = destination.lstat()
+        if (staged_stat.st_dev, staged_stat.st_ino) != (published_stat.st_dev, published_stat.st_ino):
+            raise ValueError("目标文件在原子发布期间被替换")
+        _sync_directory(destination.parent)
+    except BaseException:
+        try:
+            staged_stat = staged.stat()
+            published_stat = destination.lstat()
+            if (staged_stat.st_dev, staged_stat.st_ino) == (published_stat.st_dev, published_stat.st_ino):
+                destination.unlink()
+                _sync_directory(destination.parent)
+        except OSError:
+            pass
+        raise
+
+
+def _secure_file(path: Path) -> None:
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        if os.name != "nt":
+            raise
+
+
+def _sync_file(path: Path) -> None:
+    # This is the private staging file, never the source database. Windows
+    # requires write access for _commit; r+b retains the existing bytes.
+    with path.open("r+b") as stream:
+        os.fsync(stream.fileno())
+
+
+def _online_backup(source: sqlite3.Connection, target: sqlite3.Connection) -> None:
+    started = time.monotonic()
+    busy_since = None
+
+    def progress(status, _remaining, _total):
+        nonlocal busy_since
+        now = time.monotonic()
+        if now - started > 1800:
+            raise TimeoutError("SQLite online backup exceeded the 30 minute limit")
+        if status in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            if busy_since is None:
+                busy_since = now
+            elif now - busy_since > 30:
+                raise TimeoutError("SQLite online backup remained busy for 30 seconds")
+        else:
+            busy_since = None
+
+    source.backup(target, pages=256, progress=progress, sleep=0.05)
+
+
+def library_verify(snapshot: Path, expected_sha256: str | None, root: Path) -> dict:
+    with _stage_snapshot_copy(snapshot, expected_sha256) as (staged, actual):
+        facts = _verify_database_file(staged, root)
+        return {"snapshot": str(snapshot), "sha256": actual, **facts}
+
+
+def library_backup(database: Path, output: Path, root: Path) -> dict:
+    if not os.path.lexists(database):
+        raise ValueError("database must be an existing regular file")
+    with _open_regular(database):
+        pass
+    output.parent.mkdir(parents=True, exist_ok=True)
+    if os.path.lexists(output):
+        raise ValueError("snapshot already exists")
+    _assert_no_sidecars(output)
+    if database.resolve() == output.resolve():
+        raise ValueError("snapshot path must differ from source database")
+    with tempfile.TemporaryDirectory(prefix=".haven-backup-", dir=output.parent) as folder:
+        staged = Path(folder) / "snapshot.sqlite3"
+        _assert_no_sidecars(output)
+        with closing(_readonly_connection(database)) as source, closing(sqlite3.connect(staged)) as target:
+            _online_backup(source, target)
+            # A source configured for WAL transfers that setting with its DB
+            # header. Force the snapshot to a self-contained rollback journal.
+            target.execute("PRAGMA journal_mode=DELETE")
+            target.commit()
+        _secure_file(staged)
+        _sync_file(staged)
+        facts = _verify_database_file(staged, root)
+        digest = _sha256_file(staged)
+        _assert_no_sidecars(staged)
+        _assert_no_sidecars(output)
+        _publish_noclobber(staged, output)
+        return {"database": str(database), "snapshot": str(output), "sha256": digest, **facts}
+
+
+def library_restore(snapshot: Path, database: Path, expected_sha256: str, root: Path) -> dict:
+    database.parent.mkdir(parents=True, exist_ok=True)
+    if os.path.lexists(database):
+        raise ValueError("restore destination already exists")
+    _assert_no_sidecars(database)
+    if database.resolve() == snapshot.resolve():
+        raise ValueError("restore destination must differ from snapshot")
+    with _stage_snapshot_copy(snapshot, expected_sha256, database.parent) as (staged, actual):
+        _secure_file(staged)
+        _sync_file(staged)
+        facts = _verify_database_file(staged, root)
+        _assert_no_sidecars(database)
+        if os.path.lexists(database):
+            raise ValueError("restore destination already exists")
+        _publish_noclobber(staged, database)
+        return {"database": str(database), "snapshot": str(snapshot), "sha256": actual, **facts}
 def child_env(limits=None) -> dict:
     # Only ordinary toolchain/cache and OS settings. Never copy the user's whole
     # environment (tokens, provider keys, bridge URLs, npm credentials, preloads).
@@ -367,11 +696,121 @@ class CliParser(argparse.ArgumentParser):
         raise ParseFailure(message)
 
 
+def add_library_parser(subparsers):
+    """Register the shared v2 library command tree on an argparse subparser set."""
+    library = subparsers.add_parser("library", help="SQLite 媒体库快照操作", allow_abbrev=False)
+    library_sub = library.add_subparsers(dest="library_cmd", required=True)
+    backup = library_sub.add_parser("backup", help="创建在线 SQLite 单文件快照", allow_abbrev=False)
+    backup.add_argument("--database", required=True, type=Path)
+    backup.add_argument("--output", required=True, type=Path)
+    backup.add_argument("--json", action="store_true")
+    verify = library_sub.add_parser("verify", help="验证快照完整性与迁移记录", allow_abbrev=False)
+    verify.add_argument("--snapshot", required=True, type=Path)
+    verify.add_argument("--sha256", help="期望的 SHA-256")
+    verify.add_argument("--json", action="store_true")
+    restore = library_sub.add_parser("restore", help="校验并恢复到新的 SQLite 路径", allow_abbrev=False)
+    restore.add_argument("--snapshot", required=True, type=Path)
+    restore.add_argument("--database", required=True, type=Path)
+    restore.add_argument("--sha256", required=True, help="必须匹配快照 SHA-256")
+    restore.add_argument("--json", action="store_true")
+    return library
+
+
+def library_result(args, root: Path) -> dict:
+    """Execute one parsed library command and return the public CLI v2 result."""
+    data = {"schemaVersion": SCHEMA, "cliVersion": 2, "command": "library",
+            "operation": args.library_cmd, "status": "failed", "exitCode": 1}
+    try:
+        if args.library_cmd == "backup":
+            facts = library_backup(args.database, args.output, root)
+        elif args.library_cmd == "verify":
+            if args.sha256 and not re.fullmatch(r"[0-9a-fA-F]{64}", args.sha256):
+                raise ValueError("SHA-256 must contain 64 hexadecimal characters")
+            facts = library_verify(args.snapshot, args.sha256.lower() if args.sha256 else None, root)
+        elif args.library_cmd == "restore":
+            if not re.fullmatch(r"[0-9a-fA-F]{64}", args.sha256):
+                raise ValueError("SHA-256 must contain 64 hexadecimal characters")
+            facts = library_restore(args.snapshot, args.database, args.sha256.lower(), root)
+        else:
+            raise ValueError("unsupported library operation")
+        data.update(status="passed", exitCode=0, **facts)
+    except (OSError, sqlite3.Error, ValueError, re.error) as error:
+        data["error"] = str(error)
+    return data
+
+
+def emit_library_result(data: dict, as_json: bool) -> int:
+    if as_json:
+        print(json.dumps(data, ensure_ascii=True))
+    elif data["status"] == "passed":
+        print(f"{data['operation']}: {data['status']} SHA-256 {data['sha256']}")
+    else:
+        print(f"{data['operation']}: {data['status']}: {data['error']}", file=sys.stderr)
+    return data["exitCode"]
+
+
+def invalid_arguments(parser, tokens, program: str, error: Exception) -> int:
+    if "--json" in tokens:
+        print(json.dumps({"schemaVersion": SCHEMA, "cliVersion": 2, "command": "usage", "status": "invalid",
+                          "phase": "arguments", "error": "invalid-arguments", "exitCode": 2}))
+    else:
+        parser.print_usage(file=sys.stderr)
+        print(f"{program}: {error}", file=sys.stderr)
+    return 2
+
+
+def library_package_failure(tokens, error: Exception) -> int:
+    """Report a damaged standalone package with the CLI v2 error envelope."""
+    message = "standalone library package invalid: " + str(error)
+    if "--json" in tokens:
+        print(json.dumps({"schemaVersion": SCHEMA, "cliVersion": 2, "command": "library",
+                          "operation": "package", "status": "failed", "phase": "package",
+                          "error": message, "exitCode": 1}, ensure_ascii=True))
+    else:
+        print("资料库 CLI 包校验失败：" + message, file=sys.stderr)
+    return 1
+
+
+def library_cli_main(argv=None, *, root: Path = ROOT, packaged_version: str | None = None) -> int:
+    """Dedicated library-only entrypoint using the same parser and v2 dispatch."""
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    parser = CliParser(
+        prog="haven-library",
+        description="Haven standalone local SQLite library snapshot tool. It only backs up, verifies, and restores library database files; it does not run Haven development suites or upgrade a database.",
+        epilog="Requires Python 3.11+. Example: python -I haven-library.pyz library backup --database LIBRARY.db --output LIBRARY.snapshot.db",
+        allow_abbrev=False,
+    )
+    parser.add_argument("--version", action="store_true", help="show the packaged Haven version")
+    sub = parser.add_subparsers(dest="cmd")
+    add_library_parser(sub)
+    try:
+        args = parser.parse_args(tokens)
+        if args.cmd and args.version:
+            raise ParseFailure("--version 不能与子命令同时使用")
+    except ParseFailure as error:
+        return invalid_arguments(parser, tokens, "haven-library", error)
+    if args.cmd is None:
+        if args.version:
+            version = packaged_version
+            if version is None:
+                try:
+                    version = pins(root)["haven"]
+                except (OSError, KeyError, TypeError, ValueError):
+                    print("无法读取源码版本。", file=sys.stderr)
+                    return 3
+            print(f"Haven library CLI {version}")
+            return 0
+        parser.print_help()
+        return 0
+    return emit_library_result(library_result(args, root), args.json)
+
+
 def main(argv=None, *, root=ROOT):
     tokens = list(sys.argv[1:] if argv is None else argv)
     parser=CliParser(prog="haven",description=__doc__,allow_abbrev=False)
     parser.add_argument("--version",action="store_true",help="测试 CLI 与源码中的 Haven 版本")
     sub=parser.add_subparsers(dest="cmd")
+    add_library_parser(sub)
     for cmd,help_text in (("list","列出套件"),("doctor","检查所选套件的先决条件"),("test","运行所选套件（默认 smoke）")):
         sp=sub.add_parser(cmd,help=help_text,allow_abbrev=False)
         sp.add_argument("--json",action="store_true",help="stdout 仅输出一份 JSON；子进程日志在 stderr")
@@ -388,13 +827,7 @@ def main(argv=None, *, root=ROOT):
         if args.cmd and args.version:
             raise ParseFailure("--version 不能与子命令同时使用")
     except ParseFailure as error:
-        if "--json" in tokens:
-            print(json.dumps({"schemaVersion": SCHEMA, "cliVersion":2, "command":"usage", "status":"invalid",
-                              "phase":"arguments","error":"invalid-arguments","exitCode":2}))
-        else:
-            parser.print_usage(file=sys.stderr)
-            print(f"haven: {error}",file=sys.stderr)
-        return 2
+        return invalid_arguments(parser, tokens, "haven", error)
     if args.cmd is None:
         if args.version:
             try: v=pins(root)["haven"]
@@ -403,6 +836,8 @@ def main(argv=None, *, root=ROOT):
             print(f"Haven {v} (source CLI v2)");return 0
         parser.print_help();return 0
     common={"schemaVersion":SCHEMA,"cliVersion":2,"command":args.cmd}
+    if args.cmd == "library":
+        return emit_library_result(library_result(args, root), args.json)
     if args.cmd=="list":
         emit({**common,"suites":[{"name":s,"description":d} for s,(d,_) in SUITES.items()]},args.json)
         return 0

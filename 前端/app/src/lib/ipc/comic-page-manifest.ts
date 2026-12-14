@@ -4,6 +4,7 @@ const CANONICAL_UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}
 const COMIC_PAGE_URI_PATTERN = /^haven-resource:\/\/comic-page\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/;
 const MAX_COMIC_PAGES = 5_000;
 const MANIFEST_FIELDS = new Set(["schemaVersion", "sessionId", "mediaItemId", "pageCount", "pages"]);
+const MANIFEST_FIELDS_WITH_PRELOAD = new Set([...MANIFEST_FIELDS, "canPreloadLocally"]);
 const PAGE_FIELDS = new Set(["pageId", "pageIndex", "availability", "contentUri"]);
 
 export interface ComicPageManifestExpectation {
@@ -37,7 +38,9 @@ export function isComicPageManifestDto(
   value: unknown,
   expected?: ComicPageManifestExpectation,
 ): value is ComicPageManifestDto {
-  if (!isRecord(value) || !hasExactFields(value, MANIFEST_FIELDS)) return false;
+  if (!isRecord(value)
+    || !(hasExactFields(value, MANIFEST_FIELDS) || hasExactFields(value, MANIFEST_FIELDS_WITH_PRELOAD))
+    || ("canPreloadLocally" in value && typeof value.canPreloadLocally !== "boolean")) return false;
   if (
     value.schemaVersion !== 1
     || !isCanonicalUuid(value.sessionId)

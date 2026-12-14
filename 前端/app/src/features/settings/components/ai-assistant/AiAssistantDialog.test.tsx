@@ -896,7 +896,10 @@ describe("设置页智能功能分区的模型空态", () => {
   it("默认模型只显示「无可用模型」，对应选择控件禁用", async () => {
     renderAiSettings()
 
-    const trigger = (await screen.findByRole("button", { name: "默认模型" })) as HTMLButtonElement
+    const trigger = (await screen.findByRole("combobox", { name: "默认模型" })) as HTMLButtonElement
+    expect(trigger).toBeInstanceOf(HTMLButtonElement)
+    expect(trigger.getAttribute("aria-haspopup")).toBe("listbox")
+    expect(trigger.getAttribute("aria-expanded")).toBe("false")
     await waitFor(() => expect(trigger.textContent).toContain("无可用模型"))
     expect(trigger.disabled).toBe(true)
     // 默认模型与识图模型两处空态都必须显示，而不是只留一个空白控件。
@@ -906,10 +909,16 @@ describe("设置页智能功能分区的模型空态", () => {
   it("禁用的模型选择打不开菜单，示例模型名不会变成可选项", async () => {
     renderAiSettings()
 
-    const trigger = (await screen.findByRole("button", { name: "默认模型" })) as HTMLButtonElement
+    const trigger = (await screen.findByRole("combobox", { name: "默认模型" })) as HTMLButtonElement
+    expect(trigger).toBeInstanceOf(HTMLButtonElement)
+    expect(trigger.getAttribute("aria-haspopup")).toBe("listbox")
+    expect(trigger.getAttribute("aria-expanded")).toBe("false")
     await waitFor(() => expect(trigger.disabled).toBe(true))
 
     fireEvent.click(trigger)
+    expect(screen.queryByRole("listbox")).toBeNull()
+    fireEvent.keyDown(trigger, { key: "ArrowDown" })
+    expect(trigger.getAttribute("aria-expanded")).toBe("false")
     expect(screen.queryByRole("listbox")).toBeNull()
   })
 

@@ -2,7 +2,9 @@
 
 use tauri::State;
 
-use haven_application::wire::{ErrorDto, HistoryEntryDto, HistoryListRequest};
+use haven_application::wire::{
+    ErrorDto, HistoryEntryDto, HistoryListRequest, HistoryPageDirectionDto,
+};
 
 use crate::ipc::{run_blocking, to_error_dto};
 use crate::state::AppState;
@@ -15,7 +17,47 @@ pub async fn run_history_list(
     state: &AppState,
     request: HistoryListRequest,
 ) -> Result<Vec<HistoryEntryDto>, ErrorDto> {
+    if (request.offset.unwrap_or_default() > 0
+        && (request.cursor.is_some() || request.direction.is_some()))
+        || (request.cursor.is_none() && request.direction == Some(HistoryPageDirectionDto::Before))
+        || request
+            .cursor
+            .as_ref()
+            .is_some_and(|cursor| cursor.last_active_at.unsigned_abs() > 9_007_199_254_740_991)
+    {
+        return Err(ErrorDto {
+            code: "INVALID_HISTORY_CURSOR".into(),
+            user_message: "浏览记录分页参数无效，请从第一页重新打开。".into(),
+            retryable: false,
+        });
+    }
     let limit = request.limit.unwrap_or(DEFAULT_LIMIT);
+    if let Some(cursor) = request.cursor {
+        let id = parse_canonical_history_id(&cursor.history_entry_id)?;
+        let direction = match request.direction.unwrap_or(HistoryPageDirectionDto::After) {
+            HistoryPageDirectionDto::After => haven_domain::contracts::HistoryPageDirection::After,
+            HistoryPageDirectionDto::Before => {
+                haven_domain::contracts::HistoryPageDirection::Before
+            }
+        };
+        return state
+            .history
+            .recent_cursor(
+                limit,
+                haven_common::UtcMillis(cursor.last_active_at),
+                id,
+                direction,
+            )
+            .await
+            .map_err(|e| to_error_dto(&e));
+    }
+    if request.direction == Some(HistoryPageDirectionDto::After) {
+        return state
+            .history
+            .recent_cursor_start(limit)
+            .await
+            .map_err(|e| to_error_dto(&e));
+    }
     state
         .history
         .recent_page(limit, request.offset.unwrap_or_default())
@@ -87,11 +129,55 @@ mod tests {
             HistoryListRequest {
                 limit: None,
                 offset: None,
+                cursor: None,
+                direction: None,
             },
         )
         .await
         .unwrap();
         assert!(result.is_empty());
+    }
+
+    #[tokio::test]
+    async fn history_cursor_uses_production_repository_and_rejects_ambiguous_positions() {
+        let state = AppState::new(Arc::new(
+            haven_infrastructure::Db::open_in_memory().unwrap(),
+        ));
+        let cursor = haven_application::wire::HistoryPageCursorDto {
+            history_entry_id: "0196f0d2-0000-7000-8000-000000000001".into(),
+            last_active_at: 1_700_000_000_123,
+        };
+        let page = HistoryListRequest {
+            limit: Some(201),
+            offset: None,
+            cursor: Some(cursor.clone()),
+            direction: Some(HistoryPageDirectionDto::After),
+        };
+        assert!(run_history_list(&state, page.clone())
+            .await
+            .unwrap()
+            .is_empty());
+        for invalid in [
+            HistoryListRequest {
+                offset: Some(200),
+                ..page.clone()
+            },
+            HistoryListRequest {
+                cursor: None,
+                direction: Some(HistoryPageDirectionDto::Before),
+                ..page.clone()
+            },
+            HistoryListRequest {
+                cursor: Some(haven_application::wire::HistoryPageCursorDto {
+                    last_active_at: i64::MIN,
+                    ..cursor
+                }),
+                ..page
+            },
+        ] {
+            let error = run_history_list(&state, invalid).await.unwrap_err();
+            assert_eq!(error.code, "INVALID_HISTORY_CURSOR");
+        }
     }
 
     #[tokio::test]

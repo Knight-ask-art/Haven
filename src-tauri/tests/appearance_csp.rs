@@ -18,8 +18,8 @@ use serde_json::Value;
 
 const TAURI_CONFIG_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tauri.conf.json");
 
-/// 自定义协议 scheme 来源：覆盖非 Windows WebView 的 `haven-resource://appearance/<uuid>`。
-const APPEARANCE_SCHEME_SOURCE: &str = "haven-resource:";
+/// 自定义协议 authority 来源：只允许 appearance 受控资源，而不是任意 protocol authority。
+const APPEARANCE_SCHEME_SOURCE: &str = "haven-resource://appearance";
 /// Windows WebView 兼容形态的 host 来源：覆盖 `http://haven-resource.appearance/<uuid>`。
 const APPEARANCE_WINDOWS_AUTHORITY_SOURCE: &str = "http://haven-resource.appearance";
 
@@ -81,8 +81,13 @@ fn appearance_assets_are_allowed_on_every_boundary_they_use() {
         ("connect-src", "防御性对齐"),
     ] {
         let sources = directive_sources(&csp, directive_name);
+        let native_source = if directive_name == "img-src" {
+            APPEARANCE_SCHEME_SOURCE
+        } else {
+            "haven-resource:"
+        };
         assert!(
-            sources.contains(&APPEARANCE_SCHEME_SOURCE),
+            sources.contains(&native_source),
             "{directive_name} 必须保留 haven-resource scheme 来源（{consumer}）"
         );
         assert!(
@@ -126,7 +131,34 @@ fn csp_keeps_existing_directives_and_grants_nothing_broader() {
     assert!(csp.contains("object-src 'none'"));
     assert!(directive_sources(&csp, "connect-src").contains(&"ipc:"));
     assert!(directive_sources(&csp, "connect-src").contains(&"http://ipc.localhost"));
-    // 外观收口只新增来源，不引入通配或 https origin。
     assert!(!csp.contains('*'), "CSP 不得使用 wildcard");
     assert!(!csp.contains("https://"), "CSP 不得允许 remote origin");
+    // 图片只接受应用包、本地 blob/data 与明确登记的资源 authority。
+    let image_sources = directive_sources(&csp, "img-src");
+    let mut actual = image_sources.clone();
+    let mut expected = vec![
+        "'self'",
+        "data:",
+        "blob:",
+        "haven-resource://session",
+        "haven-resource://comic-page",
+        "haven-resource://artwork",
+        "haven-resource://appearance",
+        "http://haven-resource.session",
+        "http://haven-resource.comic-page",
+        "http://haven-resource.artwork",
+        "http://haven-resource.appearance",
+    ];
+    actual.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(actual, expected, "img-src 仅包含授权的本地/受控资源来源");
+    assert!(
+        !image_sources.contains(&"https:"),
+        "img-src 不得允许 https scheme"
+    );
+    assert!(
+        !image_sources.contains(&"http:"),
+        "img-src 不得允许任意 http scheme"
+    );
+    assert!(!image_sources.contains(&"*"), "img-src 不得使用 wildcard");
 }

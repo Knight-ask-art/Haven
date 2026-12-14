@@ -34,7 +34,8 @@ export function CloudBrowsePanel({ account, locationId, onBack, onRegistered, on
       </tbody></table>}
       {!browse.busy && browse.page?.entries.length === 0 && <p className="storage-message">这个目录暂时没有可列出的内容。</p>}
       <div className="storage-browse-footer"><span className="storage-detail">只读访问，不会改动云盘原始文件。</span><div className="storage-actions">
-        {browse.page?.nextCursor && <button type="button" className="storage-action" disabled={browse.busy} onClick={() => void browse.next()}>下一页</button>}
+        {browse.hasPreviousPage && <button type="button" className="storage-action" disabled={browse.busy} onClick={browse.previous}>上一页</button>}
+        {browse.hasNextPage && <button type="button" className="storage-action" disabled={browse.busy} onClick={() => void browse.next()}>下一页</button>}
         {!locationId && <button type="button" className="storage-action storage-action-primary" disabled={browse.busy || browse.expiredHandle || !browse.page?.folderHandle || !browse.displayName.trim()} onClick={() => void browse.register()}>确认当前文件夹</button>}
       </div></div>
     </ManagementSection>

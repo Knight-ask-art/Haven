@@ -88,6 +88,15 @@ function navItem(label: string): HTMLButtonElement {
 }
 
 describe("settings section navigation keeps editor state alive", () => {
+  it("does not read appearance assets from unrelated settings sections", async () => {
+    renderSettings("reading")
+    await waitFor(() => expect(reads.overviewLayoutGet).toBe(1))
+    expect(reads.assetsList).toBe(0)
+
+    fireEvent.click(navItem("外观"))
+    await waitFor(() => expect(reads.assetsList).toBe(1))
+  })
+
   it("keeps the asset list and overview draft alive without loading retired home layout", async () => {
     renderSettings("appearance")
     await waitFor(() => expect(reads.overviewLayoutGet).toBe(1))

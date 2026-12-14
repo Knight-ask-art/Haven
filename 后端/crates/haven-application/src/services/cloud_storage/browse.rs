@@ -21,7 +21,9 @@ use super::ports::{
     CLOUD_DRIVE_ROOT_ID, CloudDriveFileMetadata, validate_drive_object_id,
     validate_drive_page_token,
 };
-use super::selection_handles::{BrowseHandleRegistry, CursorLease, FileLease, FolderLease};
+use super::selection_handles::{
+    BrowseHandleRegistry, CursorLease, Entry, FileLease, FolderLease, PageLease,
+};
 use super::service::CloudStorageService;
 use super::state::{
     CLOUD_OBJECT_MAX_BYTES, CloudAccount, CloudCasOutcome, CloudFolderBinding, CloudFolderRequest,
@@ -48,10 +50,11 @@ pub struct CloudBrowseEntryView {
     pub size_bytes: Option<u64>,
 }
 
-/// 一页浏览结果：条目 + 下一页光标句柄 + 本页所属目录句柄。
+/// 一页浏览结果：本页回收句柄、条目、一次性光标与所属目录 scope。
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CloudBrowsePage {
+    pub page_handle: String,
     pub folder_handle: Option<String>,
     pub entries: Vec<CloudBrowseEntryView>,
     pub next_cursor: Option<String>,
@@ -112,8 +115,16 @@ impl CloudBrowseService {
             },
             now,
         )?;
-        self.list_page(&credential, &anchor, handle, None, now)
+        match self
+            .list_page(&credential, &anchor, handle.clone(), None, now)
             .await
+        {
+            Ok(page) => Ok(page),
+            Err(error) => {
+                self.handles.retire(&handle);
+                Err(error)
+            }
+        }
     }
 
     /// 列出句柄指向的目录（未登记子目录或根）。
@@ -144,6 +155,10 @@ impl CloudBrowseService {
             return Err(cloud_binding_stale());
         }
         self.core.credentials.recheck_current(&credential).await?;
+        self.assert_account_unchanged(&account.id, account.generation)
+            .await?;
+        self.handles
+            .refresh_folder_name(folder_handle, &meta.name, UtcMillis::now())?;
         let anchor = ListingAnchor {
             account_id: lease.account_id.clone(),
             generation: lease.generation,
@@ -180,6 +195,17 @@ impl CloudBrowseService {
             now,
         )
         .await
+    }
+
+    /// Retire a page abandoned by navigation. A selected child directory can be preserved as
+    /// the new active scope; the registry verifies it belongs to this exact page/context.
+    pub fn abandon_page(
+        &self,
+        page_handle: &str,
+        preserve_folder_handle: Option<&str>,
+    ) -> Result<(), AppError> {
+        self.handles
+            .abandon_page(page_handle, preserve_folder_handle, UtcMillis::now())
     }
 
     /// 登记目录：重新 stat 确认仍是同一授权层级下的同一目录（按父关系与名称，不看 URL）。
@@ -279,8 +305,16 @@ impl CloudBrowseService {
             },
             now,
         )?;
-        self.list_page(&credential, &anchor, handle, None, now)
+        match self
+            .list_page(&credential, &anchor, handle.clone(), None, now)
             .await
+        {
+            Ok(page) => Ok(page),
+            Err(error) => {
+                self.handles.retire(&handle);
+                Err(error)
+            }
+        }
     }
 
     /// 导入 PDF：重新 stat 真实 MIME / 大小 / 成员关系，再走仓储 CAS 写入统一内容。
@@ -391,34 +425,55 @@ impl CloudBrowseService {
             self.assert_binding_unchanged(binding).await?;
         }
         let mut entries = Vec::with_capacity(page.entries.len());
-        let mut owned_handles = Vec::with_capacity(page.entries.len());
+        let mut leases = Vec::with_capacity(page.entries.len());
+        let mut lease_indices = Vec::with_capacity(page.entries.len());
         for entry in &page.entries {
-            let projected = self.project_entry(anchor, entry, now)?;
-            if let Some(handle) = &projected.handle {
-                owned_handles.push(handle.clone());
+            let (projected, lease) = self.project_entry(anchor, entry)?;
+            if let Some(lease) = lease {
+                lease_indices.push(Some(leases.len()));
+                leases.push(lease);
+            } else {
+                lease_indices.push(None);
             }
             entries.push(projected);
         }
-        let next_cursor = match page.next_page_token {
+        let cursor = match page.next_page_token {
             Some(token) => {
                 validate_drive_page_token(&token)?;
-                Some(self.handles.insert_cursor(
-                    CursorLease {
-                        account_id: anchor.account_id.clone(),
-                        generation: anchor.generation,
-                        folder_id: anchor.folder_id.clone(),
-                        folder_handle: folder_handle.clone(),
-                        registered: anchor.registered.clone(),
-                        page_token: token,
-                        // 本页签发的条目句柄由光标持有；光标被消费时只退休这些句柄。
-                        owned_handles,
-                    },
-                    now,
-                )?)
+                Some(CursorLease {
+                    account_id: anchor.account_id.clone(),
+                    generation: anchor.generation,
+                    folder_id: anchor.folder_id.clone(),
+                    folder_handle: folder_handle.clone(),
+                    page_handle: String::new(),
+                    registered: anchor.registered.clone(),
+                    page_token: token,
+                    owned_handles: Vec::new(),
+                })
             }
             None => None,
         };
+        let (handles, page_handle, next_cursor) = self.handles.insert_page(
+            leases,
+            PageLease {
+                account_id: anchor.account_id.clone(),
+                generation: anchor.generation,
+                folder_id: anchor.folder_id.clone(),
+                folder_handle: folder_handle.clone(),
+                registered: anchor.registered.clone(),
+                owned_handles: Vec::new(),
+                cursor_handle: None,
+            },
+            cursor,
+            now,
+        )?;
+        for (entry, index) in entries.iter_mut().zip(lease_indices) {
+            if let Some(index) = index {
+                entry.handle = Some(handles[index].clone());
+            }
+        }
         Ok(CloudBrowsePage {
+            page_handle,
             folder_handle: Some(folder_handle),
             entries,
             next_cursor,
@@ -430,8 +485,7 @@ impl CloudBrowseService {
         &self,
         anchor: &ListingAnchor,
         entry: &CloudDriveFileMetadata,
-        now: UtcMillis,
-    ) -> Result<CloudBrowseEntryView, AppError> {
+    ) -> Result<(CloudBrowseEntryView, Option<Entry>), AppError> {
         let unsupported = || CloudBrowseEntryView {
             handle: None,
             display_name: entry.name.clone(),
@@ -442,56 +496,56 @@ impl CloudBrowseService {
         if validate_drive_object_id(&entry.id).is_err()
             || !entry.parents.iter().any(|value| value == &anchor.folder_id)
         {
-            return Ok(unsupported());
+            return Ok((unsupported(), None));
         }
         if entry.is_folder {
             if entry.trashed {
-                return Ok(unsupported());
+                return Ok((unsupported(), None));
             }
-            let handle = self.handles.insert_folder(
-                FolderLease {
-                    account_id: anchor.account_id.clone(),
-                    generation: anchor.generation,
-                    folder_id: entry.id.clone(),
-                    parent_id: Some(anchor.folder_id.clone()),
-                    display_name: entry.name.clone(),
-                    registered: None,
-                },
-                now,
-            )?;
-            return Ok(CloudBrowseEntryView {
-                handle: Some(handle),
+            let lease = Entry::Folder(FolderLease {
+                account_id: anchor.account_id.clone(),
+                generation: anchor.generation,
+                folder_id: entry.id.clone(),
+                parent_id: Some(anchor.folder_id.clone()),
                 display_name: entry.name.clone(),
-                is_folder: true,
-                pdf_supported: false,
-                size_bytes: entry.size_bytes,
+                registered: None,
             });
+            return Ok((
+                CloudBrowseEntryView {
+                    handle: None,
+                    display_name: entry.name.clone(),
+                    is_folder: true,
+                    pdf_supported: false,
+                    size_bytes: entry.size_bytes,
+                },
+                Some(lease),
+            ));
         }
         if !is_importable_pdf(entry) {
-            return Ok(unsupported());
+            return Ok((unsupported(), None));
         }
         // 只有已登记目录下的 PDF 才投影可导入能力并签发文件句柄；未登记目录如实展示
         // 名称 / 大小但不可选，避免 UI 把「尚未登记」误当可导入。
         let Some(registered) = anchor.registered.clone() else {
-            return Ok(unsupported());
+            return Ok((unsupported(), None));
         };
-        let handle = self.handles.insert_file(
-            FileLease {
-                account_id: anchor.account_id.clone(),
-                generation: anchor.generation,
-                folder_id: anchor.folder_id.clone(),
-                file_id: entry.id.clone(),
-                registered: Some(registered),
+        let lease = Entry::File(FileLease {
+            account_id: anchor.account_id.clone(),
+            generation: anchor.generation,
+            folder_id: anchor.folder_id.clone(),
+            file_id: entry.id.clone(),
+            registered: Some(registered),
+        });
+        Ok((
+            CloudBrowseEntryView {
+                handle: None,
+                display_name: entry.name.clone(),
+                is_folder: false,
+                pdf_supported: true,
+                size_bytes: entry.size_bytes,
             },
-            now,
-        )?;
-        Ok(CloudBrowseEntryView {
-            handle: Some(handle),
-            display_name: entry.name.clone(),
-            is_folder: false,
-            pdf_supported: true,
-            size_bytes: entry.size_bytes,
-        })
+            Some(lease),
+        ))
     }
 
     async fn load_connected_account(&self, account_id: &str) -> Result<CloudAccount, AppError> {

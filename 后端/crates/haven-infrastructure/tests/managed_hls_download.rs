@@ -165,6 +165,7 @@ async fn worker_package_can_be_deleted_without_removing_record_or_touching_origi
     let listed = f
         .service
         .list(DownloadListRequest {
+            before: None,
             limit: None,
             offset: None,
         })
@@ -241,6 +242,7 @@ async fn positively_missing_package_can_be_forgotten_without_other_file_changes(
     let listed = f
         .service
         .list(DownloadListRequest {
+            before: None,
             limit: None,
             offset: None,
         })

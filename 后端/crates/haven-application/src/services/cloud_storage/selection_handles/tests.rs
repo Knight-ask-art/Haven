@@ -32,6 +32,7 @@ fn cursor_lease() -> CursorLease {
         generation: 1,
         folder_id: "Fld-9".to_owned(),
         folder_handle: uuid::Uuid::new_v4().to_string(),
+        page_handle: uuid::Uuid::new_v4().to_string(),
         registered: None,
         page_token: "~!!~opaque-page-token".to_owned(),
         owned_handles: Vec::new(),
@@ -278,4 +279,207 @@ fn many_pages_stay_bounded_and_keep_the_live_page_selections() {
         assert!(registry.file(handle, now).is_ok(), "当前页选择必须仍然可用");
     }
     assert!(registry.folder(&parent, now).is_ok(), "父目录句柄必须保留");
+}
+
+fn page_lease(scope: &str) -> PageLease {
+    PageLease {
+        account_id: "account-a".into(),
+        generation: 1,
+        folder_id: "folder-a".into(),
+        folder_handle: scope.into(),
+        registered: None,
+        owned_handles: Vec::new(),
+        cursor_handle: None,
+    }
+}
+
+fn page_entry() -> Entry {
+    Entry::File(FileLease {
+        account_id: "account-a".into(),
+        generation: 1,
+        folder_id: "folder-a".into(),
+        file_id: "provider-file".into(),
+        registered: None,
+    })
+}
+
+fn page_cursor(scope: &str) -> CursorLease {
+    CursorLease {
+        account_id: "account-a".into(),
+        generation: 1,
+        folder_id: "folder-a".into(),
+        folder_handle: scope.into(),
+        page_handle: String::new(),
+        registered: None,
+        page_token: "opaque-token".into(),
+        owned_handles: Vec::new(),
+    }
+}
+
+#[test]
+fn near_full_thousand_entry_pages_survive_repeated_next_previous_cycles() {
+    let registry = BrowseHandleRegistry::new();
+    let now = UtcMillis(1_000);
+    let scope = registry
+        .insert_folder(
+            FolderLease {
+                account_id: "account-a".into(),
+                generation: 1,
+                folder_id: "folder-a".into(),
+                parent_id: None,
+                display_name: "folder".into(),
+                registered: None,
+            },
+            now,
+        )
+        .unwrap();
+
+    let make_page = |registry: &BrowseHandleRegistry| {
+        registry
+            .insert_page(
+                (0..1_000).map(|_| page_entry()).collect(),
+                page_lease(&scope),
+                Some(page_cursor(&scope)),
+                now,
+            )
+            .unwrap()
+    };
+
+    let (mut entries, mut page, mut cursor) = {
+        let (entries, page, cursor) = make_page(&registry);
+        (entries, page, cursor.unwrap())
+    };
+    for _ in 0..8 {
+        let cursor_lease = registry.take_cursor(&cursor, now).unwrap();
+        assert_eq!(cursor_lease.page_handle, page);
+        assert_eq!(
+            registry.inner.lock().unwrap().len(),
+            1,
+            "Next retires the whole old page"
+        );
+        let (_, next_page, _) = make_page(&registry);
+        registry
+            .abandon_page(&next_page, Some(&scope), now)
+            .unwrap();
+        assert_eq!(
+            registry.inner.lock().unwrap().len(),
+            1,
+            "Previous retires the replayed page"
+        );
+        let (replayed_entries, replayed_page, replayed_cursor) = make_page(&registry);
+        (entries, page, cursor) = (replayed_entries, replayed_page, replayed_cursor.unwrap());
+        assert!(registry.file(entries.last().unwrap(), now).is_ok());
+    }
+    assert_eq!(registry.inner.lock().unwrap().len(), 1_003);
+    assert!(registry.folder(&scope, now).is_ok());
+    assert!(registry.file(entries.first().unwrap(), now).is_ok());
+    assert!(registry.take_cursor(&cursor, now).is_ok());
+    let _ = page;
+}
+
+#[test]
+fn page_batch_capacity_failure_leaves_no_partial_entries_or_page() {
+    let registry = BrowseHandleRegistry::new();
+    let now = UtcMillis(20);
+    for _ in 0..CLOUD_BROWSE_MAX_LEASES - 2 {
+        registry.insert_file(file_lease(), now).unwrap();
+    }
+    let scope = registry
+        .insert_folder(
+            FolderLease {
+                account_id: "account-a".into(),
+                generation: 1,
+                folder_id: "folder-a".into(),
+                parent_id: None,
+                display_name: "folder".into(),
+                registered: None,
+            },
+            now,
+        )
+        .unwrap();
+    let before = registry.inner.lock().unwrap().len();
+    let error = registry
+        .insert_page(vec![page_entry()], page_lease(&scope), None, now)
+        .unwrap_err();
+    assert_eq!(error.code().as_str(), "CLOUD_BROWSE_BUSY");
+    assert_eq!(
+        registry.inner.lock().unwrap().len(),
+        before,
+        "failed page mint is atomic"
+    );
+}
+
+#[test]
+fn abandoning_one_page_preserves_only_its_selected_child_scope_and_other_pages() {
+    let registry = BrowseHandleRegistry::new();
+    let now = UtcMillis(50);
+    let scope = registry
+        .insert_folder(
+            FolderLease {
+                account_id: "account-a".into(),
+                generation: 1,
+                folder_id: "folder-a".into(),
+                parent_id: None,
+                display_name: "root".into(),
+                registered: None,
+            },
+            now,
+        )
+        .unwrap();
+    let child = Entry::Folder(FolderLease {
+        account_id: "account-a".into(),
+        generation: 1,
+        folder_id: "child-a".into(),
+        parent_id: Some("folder-a".into()),
+        display_name: "child".into(),
+        registered: None,
+    });
+    let (handles, page, _) = registry
+        .insert_page(vec![child, page_entry()], page_lease(&scope), None, now)
+        .unwrap();
+    let other_scope = registry
+        .insert_folder(
+            FolderLease {
+                account_id: "account-b".into(),
+                generation: 9,
+                folder_id: "folder-b".into(),
+                parent_id: None,
+                display_name: "other".into(),
+                registered: None,
+            },
+            now,
+        )
+        .unwrap();
+    let (_, other_page, _) = registry
+        .insert_page(
+            Vec::new(),
+            PageLease {
+                account_id: "account-b".into(),
+                generation: 9,
+                folder_id: "folder-b".into(),
+                folder_handle: other_scope.clone(),
+                registered: None,
+                owned_handles: vec![],
+                cursor_handle: None,
+            },
+            None,
+            now,
+        )
+        .unwrap();
+    registry
+        .abandon_page(&page, Some(&handles[0]), now)
+        .unwrap();
+    registry
+        .abandon_page(&page, Some(&handles[0]), now)
+        .unwrap();
+    assert!(
+        registry.folder(&handles[0], now).is_ok(),
+        "selected directory remains a usable active scope"
+    );
+    assert_eq!(
+        registry.file(&handles[1], now).unwrap_err().code().as_str(),
+        "CLOUD_BROWSE_HANDLE_INVALID"
+    );
+    assert!(registry.folder(&other_scope, now).is_ok());
+    registry.abandon_page(&other_page, None, now).unwrap();
 }

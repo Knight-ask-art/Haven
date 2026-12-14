@@ -73,10 +73,13 @@ export async function readDownloadList(
   // events and already-accepted deletions after checking its request owner.
   const pageState = createDownloadEventState()
   try {
-    // Offsets don't hold a snapshot. Each explicit retry starts at zero and
-    // duplicates from a shifting offset never become duplicate actionable rows.
+    // Desktop continuations are keyed by the last exact (created_at, id).
+    // Clients without that support retain the previous offset contract.
+    let before: string | undefined
     for (let offset = 0; isCurrent(); offset += DOWNLOAD_PAGE_SIZE) {
-      const page = await client.downloadList({ limit: DOWNLOAD_PAGE_SIZE, offset })
+      const page: DownloadTaskDto[] = await client.downloadList(before === undefined
+        ? { limit: DOWNLOAD_PAGE_SIZE, offset }
+        : { limit: DOWNLOAD_PAGE_SIZE, offset: 0, before })
       if (!isCurrent()) return { kind: "cancelled" }
       if (!Array.isArray(page) || page.length > DOWNLOAD_PAGE_SIZE || page.some(task =>
         !task || task.schemaVersion !== 1 || typeof task.taskId !== "string" || !task.taskId.trim()
@@ -91,6 +94,12 @@ export async function readDownloadList(
       }
       if (page.length < DOWNLOAD_PAGE_SIZE) return { kind: "complete", tasks: [...tasks.values()] }
       if (previousSize === tasks.size) throw invalidDownloadPage()
+      const cursor = page[page.length - 1]?.pageCursor
+      if ((before !== undefined && cursor === undefined)
+        || (cursor !== undefined && (typeof cursor !== "string" || !cursor.trim() || cursor.length > 64 || cursor === before))) {
+        throw invalidDownloadPage()
+      }
+      before = cursor
     }
     return { kind: "cancelled" }
   } catch (error) {

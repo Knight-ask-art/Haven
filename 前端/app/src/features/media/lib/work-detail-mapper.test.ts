@@ -1,8 +1,27 @@
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import type { WorkDetailHeaderDto } from "@/lib/ipc/generated/wire"
 import { mapWorkDetailHeaderToMediaDetail } from "./work-detail-mapper"
 
 describe("mapWorkDetailHeaderToMediaDetail", () => {
+  it("never restores a rejected external backdrop when the Tauri projection has no poster", () => {
+    vi.stubGlobal("window", { __TAURI_INTERNALS__: {} })
+    try {
+      const dto = {
+        workId: "work-1",
+        title: "作品",
+        categories: ["book"],
+        availableMediaTypes: ["book"],
+        posterUri: null,
+        backdropUri: "https://example.com/private",
+      } as unknown as WorkDetailHeaderDto
+      expect(mapWorkDetailHeaderToMediaDetail(dto)).toMatchObject({ backdropUrl: "", posterUrl: "" })
+      expect(mapWorkDetailHeaderToMediaDetail({ ...dto, posterUri: "haven://artwork/cover" }).backdropUrl)
+        .toBe("haven-resource://artwork/cover")
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
   it("maps header facts without inventing WorkCard/resource fields", () => {
     const dto = {
       workId: "work-1",

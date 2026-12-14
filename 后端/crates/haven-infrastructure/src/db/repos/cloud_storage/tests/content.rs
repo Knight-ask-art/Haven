@@ -212,6 +212,117 @@ async fn reimport_refreshes_provider_facts_and_keeps_content_identity() {
 }
 
 #[tokio::test]
+async fn renamed_drive_pdf_refreshes_unedited_library_and_search_titles() {
+    let db = memory_db();
+    let repo = SqliteCloudStorageRepository::new(db.clone());
+    let media_items = SqliteMediaItemRepository::new(db.clone());
+    let editions = SqliteEditionRepository::new(db.clone());
+    let works = SqliteWorkRepository::new(db.clone());
+    let (account, _) = connect_new(&repo, "Acct-Rename").await;
+    let folder = register_folder(&repo, &account, "RenameFolder-1", "PDFs").await;
+    let original = pdf("File-Rename-1", 4096);
+    let imported = import_new(&repo, &folder, account.generation, &original).await;
+    let renamed = CloudPdfCandidate {
+        display_name: "新标题.pdf".into(),
+        ..original
+    };
+
+    let refreshed = match repo
+        .import_pdf(&folder, account.generation, &renamed)
+        .await
+        .unwrap()
+    {
+        CloudCasOutcome::Applied(CloudPdfImportOutcome::Existing(existing)) => existing,
+        other => panic!("改名重导入应保留原对象: {other:?}"),
+    };
+    assert_eq!(refreshed.id, imported.id);
+    assert_eq!(refreshed.media_item_id, imported.media_item_id);
+    assert_eq!(refreshed.resource_id, imported.resource_id);
+    assert_eq!(refreshed.display_name, renamed.display_name);
+
+    let media = media_items
+        .get(imported.media_item_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let edition = editions.get(media.edition_id).await.unwrap().unwrap();
+    let work = works.get(edition.work_id).await.unwrap().unwrap();
+    assert_eq!(media.title, renamed.display_name);
+    assert_eq!(edition.title, renamed.display_name);
+    assert_eq!(work.canonical_title, renamed.display_name);
+    let indexed_title: String = db
+        .lock()
+        .query_row(
+            "SELECT search_title FROM works WHERE id = ?1",
+            rusqlite::params![work.id.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        indexed_title,
+        haven_common::tokenizer::tokenize(&renamed.display_name).join(" ")
+    );
+    let indexed_matches: i64 = db
+        .lock()
+        .query_row(
+            "SELECT COUNT(*) FROM work_fts WHERE work_fts MATCH ?1",
+            rusqlite::params![indexed_title],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(indexed_matches, 1, "FTS 事务内同步到新云盘标题");
+}
+
+#[tokio::test]
+async fn renamed_drive_pdf_preserves_user_customized_library_titles() {
+    let db = memory_db();
+    let repo = SqliteCloudStorageRepository::new(db.clone());
+    let media_items = SqliteMediaItemRepository::new(db.clone());
+    let editions = SqliteEditionRepository::new(db.clone());
+    let works = SqliteWorkRepository::new(db.clone());
+    let (account, _) = connect_new(&repo, "Acct-CustomTitle").await;
+    let folder = register_folder(&repo, &account, "CustomTitleFolder-1", "PDFs").await;
+    let original = pdf("File-CustomTitle-1", 4096);
+    let imported = import_new(&repo, &folder, account.generation, &original).await;
+    let media = media_items
+        .get(imported.media_item_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let edition = editions.get(media.edition_id).await.unwrap().unwrap();
+    let work = works.get(edition.work_id).await.unwrap().unwrap();
+
+    {
+        let conn = db.lock();
+        conn.execute(
+            "UPDATE media_items SET title = '我的媒体标题' WHERE id = ?1",
+            [media.id.to_string()],
+        )
+        .unwrap();
+    }
+    let renamed = CloudPdfCandidate {
+        display_name: "远端新标题.pdf".into(),
+        ..original
+    };
+    repo.import_pdf(&folder, account.generation, &renamed)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        media_items.get(media.id).await.unwrap().unwrap().title,
+        "我的媒体标题"
+    );
+    assert_eq!(
+        editions.get(edition.id).await.unwrap().unwrap().title,
+        "File-CustomTitle-1.pdf"
+    );
+    assert_eq!(
+        works.get(work.id).await.unwrap().unwrap().canonical_title,
+        "File-CustomTitle-1.pdf"
+    );
+}
+
+#[tokio::test]
 async fn cascade_direction_and_remove_folder_purges_index_content() {
     let db = memory_db();
     let repo = SqliteCloudStorageRepository::new(db.clone());

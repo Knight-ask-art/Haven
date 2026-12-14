@@ -441,6 +441,12 @@
           "markdownDescription": "Enables the cloud_account_disconnect command without any pre-configured scope."
         },
         {
+          "description": "Enables the cloud_browse_abandon_page command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-cloud-browse-abandon-page",
+          "markdownDescription": "Enables the cloud_browse_abandon_page command without any pre-configured scope."
+        },
+        {
           "description": "Enables the cloud_browse_folder command without any pre-configured scope.",
           "type": "string",
           "const": "allow-cloud-browse-folder",
@@ -529,6 +535,12 @@
           "type": "string",
           "const": "allow-comic-chapter-source-candidates-get",
           "markdownDescription": "Enables the comic_chapter_source_candidates_get command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the comic_page_grant_validate command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-comic-page-grant-validate",
+          "markdownDescription": "Enables the comic_page_grant_validate command without any pre-configured scope."
         },
         {
           "description": "Enables the comic_page_manifest_get command without any pre-configured scope.",
@@ -717,10 +729,22 @@
           "markdownDescription": "Enables the history_clear command without any pre-configured scope."
         },
         {
+          "description": "Enables the history_delete command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-history-delete",
+          "markdownDescription": "Enables the history_delete command without any pre-configured scope."
+        },
+        {
           "description": "Enables the history_list command without any pre-configured scope.",
           "type": "string",
           "const": "allow-history-list",
           "markdownDescription": "Enables the history_list command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the home_continue command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-home-continue",
+          "markdownDescription": "Enables the home_continue command without any pre-configured scope."
         },
         {
           "description": "Enables the home_get command without any pre-configured scope.",
@@ -1137,6 +1161,18 @@
           "markdownDescription": "Enables the storage_location_remove command without any pre-configured scope."
         },
         {
+          "description": "Enables the storage_location_rename command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-storage-location-rename",
+          "markdownDescription": "Enables the storage_location_rename command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the storage_location_verify_local_directory command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-storage-location-verify-local-directory",
+          "markdownDescription": "Enables the storage_location_verify_local_directory command without any pre-configured scope."
+        },
+        {
           "description": "Enables the stream_close command without any pre-configured scope.",
           "type": "string",
           "const": "allow-stream-close",
@@ -1467,6 +1503,12 @@
           "markdownDescription": "Denies the cloud_account_disconnect command without any pre-configured scope."
         },
         {
+          "description": "Denies the cloud_browse_abandon_page command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-cloud-browse-abandon-page",
+          "markdownDescription": "Denies the cloud_browse_abandon_page command without any pre-configured scope."
+        },
+        {
           "description": "Denies the cloud_browse_folder command without any pre-configured scope.",
           "type": "string",
           "const": "deny-cloud-browse-folder",
@@ -1555,6 +1597,12 @@
           "type": "string",
           "const": "deny-comic-chapter-source-candidates-get",
           "markdownDescription": "Denies the comic_chapter_source_candidates_get command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the comic_page_grant_validate command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-comic-page-grant-validate",
+          "markdownDescription": "Denies the comic_page_grant_validate command without any pre-configured scope."
         },
         {
           "description": "Denies the comic_page_manifest_get command without any pre-configured scope.",
@@ -1743,10 +1791,22 @@
           "markdownDescription": "Denies the history_clear command without any pre-configured scope."
         },
         {
+          "description": "Denies the history_delete command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-history-delete",
+          "markdownDescription": "Denies the history_delete command without any pre-configured scope."
+        },
+        {
           "description": "Denies the history_list command without any pre-configured scope.",
           "type": "string",
           "const": "deny-history-list",
           "markdownDescription": "Denies the history_list command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the home_continue command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-home-continue",
+          "markdownDescription": "Denies the home_continue command without any pre-configured scope."
         },
         {
           "description": "Denies the home_get command without any pre-configured scope.",
@@ -2163,6 +2223,18 @@
           "markdownDescription": "Denies the storage_location_remove command without any pre-configured scope."
         },
         {
+          "description": "Denies the storage_location_rename command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-storage-location-rename",
+          "markdownDescription": "Denies the storage_location_rename command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the storage_location_verify_local_directory command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-storage-location-verify-local-directory",
+          "markdownDescription": "Denies the storage_location_verify_local_directory command without any pre-configured scope."
+        },
+        {
           "description": "Denies the stream_close command without any pre-configured scope.",
           "type": "string",
           "const": "deny-stream-close",
@@ -2265,10 +2337,22 @@
           "markdownDescription": "Enables the default_window_icon command without any pre-configured scope."
         },
         {
+          "description": "Enables the exit command without any pre-configured scope.",
+          "type": "string",
+          "const": "core:app:allow-exit",
+          "markdownDescription": "Enables the exit command without any pre-configured scope."
+        },
+        {
           "description": "Enables the fetch_data_store_identifiers command without any pre-configured scope.",
           "type": "string",
           "const": "core:app:allow-fetch-data-store-identifiers",
           "markdownDescription": "Enables the fetch_data_store_identifiers command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the fetch_profile_identifiers command without any pre-configured scope.",
+          "type": "string",
+          "const": "core:app:allow-fetch-profile-identifiers",
+          "markdownDescription": "Enables the fetch_profile_identifiers command without any pre-configured scope."
         },
         {
           "description": "Enables the identifier command without any pre-configured scope.",
@@ -2299,6 +2383,12 @@
           "type": "string",
           "const": "core:app:allow-remove-listener",
           "markdownDescription": "Enables the remove_listener command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the remove_profile command without any pre-configured scope.",
+          "type": "string",
+          "const": "core:app:allow-remove-profile",
+          "markdownDescription": "Enables the remove_profile command without any pre-configured scope."
         },
         {
           "description": "Enables the set_app_theme command without any pre-configured scope.",
@@ -2355,10 +2445,22 @@
           "markdownDescription": "Denies the default_window_icon command without any pre-configured scope."
         },
         {
+          "description": "Denies the exit command without any pre-configured scope.",
+          "type": "string",
+          "const": "core:app:deny-exit",
+          "markdownDescription": "Denies the exit command without any pre-configured scope."
+        },
+        {
           "description": "Denies the fetch_data_store_identifiers command without any pre-configured scope.",
           "type": "string",
           "const": "core:app:deny-fetch-data-store-identifiers",
           "markdownDescription": "Denies the fetch_data_store_identifiers command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the fetch_profile_identifiers command without any pre-configured scope.",
+          "type": "string",
+          "const": "core:app:deny-fetch-profile-identifiers",
+          "markdownDescription": "Denies the fetch_profile_identifiers command without any pre-configured scope."
         },
         {
           "description": "Denies the identifier command without any pre-configured scope.",
@@ -2389,6 +2491,12 @@
           "type": "string",
           "const": "core:app:deny-remove-listener",
           "markdownDescription": "Denies the remove_listener command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the remove_profile command without any pre-configured scope.",
+          "type": "string",
+          "const": "core:app:deny-remove-profile",
+          "markdownDescription": "Denies the remove_profile command without any pre-configured scope."
         },
         {
           "description": "Denies the set_app_theme command without any pre-configured scope.",
@@ -2811,10 +2919,10 @@
           "markdownDescription": "Denies the text command without any pre-configured scope."
         },
         {
-          "description": "Default permissions for the plugin, which enables all commands.\n#### This default permission set includes:\n\n- `allow-resolve-directory`\n- `allow-resolve`\n- `allow-normalize`\n- `allow-join`\n- `allow-dirname`\n- `allow-extname`\n- `allow-basename`\n- `allow-is-absolute`",
+          "description": "Default permissions for the plugin, which enables all commands.\n#### This default permission set includes:\n\n- `allow-resolve-directory`\n- `allow-resolve-external-bin`\n- `allow-resolve`\n- `allow-normalize`\n- `allow-join`\n- `allow-dirname`\n- `allow-extname`\n- `allow-basename`\n- `allow-is-absolute`",
           "type": "string",
           "const": "core:path:default",
-          "markdownDescription": "Default permissions for the plugin, which enables all commands.\n#### This default permission set includes:\n\n- `allow-resolve-directory`\n- `allow-resolve`\n- `allow-normalize`\n- `allow-join`\n- `allow-dirname`\n- `allow-extname`\n- `allow-basename`\n- `allow-is-absolute`"
+          "markdownDescription": "Default permissions for the plugin, which enables all commands.\n#### This default permission set includes:\n\n- `allow-resolve-directory`\n- `allow-resolve-external-bin`\n- `allow-resolve`\n- `allow-normalize`\n- `allow-join`\n- `allow-dirname`\n- `allow-extname`\n- `allow-basename`\n- `allow-is-absolute`"
         },
         {
           "description": "Enables the basename command without any pre-configured scope.",
@@ -2865,6 +2973,12 @@
           "markdownDescription": "Enables the resolve_directory command without any pre-configured scope."
         },
         {
+          "description": "Enables the resolve_external_bin command without any pre-configured scope.",
+          "type": "string",
+          "const": "core:path:allow-resolve-external-bin",
+          "markdownDescription": "Enables the resolve_external_bin command without any pre-configured scope."
+        },
+        {
           "description": "Denies the basename command without any pre-configured scope.",
           "type": "string",
           "const": "core:path:deny-basename",
@@ -2913,6 +3027,12 @@
           "markdownDescription": "Denies the resolve_directory command without any pre-configured scope."
         },
         {
+          "description": "Denies the resolve_external_bin command without any pre-configured scope.",
+          "type": "string",
+          "const": "core:path:deny-resolve-external-bin",
+          "markdownDescription": "Denies the resolve_external_bin command without any pre-configured scope."
+        },
+        {
           "description": "Default permissions for the plugin, which enables all commands.\n#### This default permission set includes:\n\n- `allow-close`",
           "type": "string",
           "const": "core:resources:default",
@@ -2931,10 +3051,10 @@
           "markdownDescription": "Denies the close command without any pre-configured scope."
         },
         {
-          "description": "Default permissions for the plugin, which enables all commands.\n#### This default permission set includes:\n\n- `allow-new`\n- `allow-get-by-id`\n- `allow-remove-by-id`\n- `allow-set-icon`\n- `allow-set-menu`\n- `allow-set-tooltip`\n- `allow-set-title`\n- `allow-set-visible`\n- `allow-set-temp-dir-path`\n- `allow-set-icon-as-template`\n- `allow-set-icon-with-as-template`\n- `allow-set-show-menu-on-left-click`",
+          "description": "Default permissions for the plugin, which enables all commands.\n#### This default permission set includes:\n\n- `allow-new`\n- `allow-get-by-id`\n- `allow-remove-by-id`\n- `allow-set-icon`\n- `allow-set-menu`\n- `allow-set-tooltip`\n- `allow-set-title`\n- `allow-set-visible`\n- `allow-set-temp-dir-path`\n- `allow-set-icon-templated`\n- `allow-set-native-icon`\n- `allow-set-show-menu-on-left-click`\n- `allow-set-show-menu-on-right-click`\n- `allow-show-menu`\n- `allow-set-icon-as-template`\n- `allow-set-icon-with-as-template`",
           "type": "string",
           "const": "core:tray:default",
-          "markdownDescription": "Default permissions for the plugin, which enables all commands.\n#### This default permission set includes:\n\n- `allow-new`\n- `allow-get-by-id`\n- `allow-remove-by-id`\n- `allow-set-icon`\n- `allow-set-menu`\n- `allow-set-tooltip`\n- `allow-set-title`\n- `allow-set-visible`\n- `allow-set-temp-dir-path`\n- `allow-set-icon-as-template`\n- `allow-set-icon-with-as-template`\n- `allow-set-show-menu-on-left-click`"
+          "markdownDescription": "Default permissions for the plugin, which enables all commands.\n#### This default permission set includes:\n\n- `allow-new`\n- `allow-get-by-id`\n- `allow-remove-by-id`\n- `allow-set-icon`\n- `allow-set-menu`\n- `allow-set-tooltip`\n- `allow-set-title`\n- `allow-set-visible`\n- `allow-set-temp-dir-path`\n- `allow-set-icon-templated`\n- `allow-set-native-icon`\n- `allow-set-show-menu-on-left-click`\n- `allow-set-show-menu-on-right-click`\n- `allow-show-menu`\n- `allow-set-icon-as-template`\n- `allow-set-icon-with-as-template`"
         },
         {
           "description": "Enables the get_by_id command without any pre-configured scope.",
@@ -2967,6 +3087,12 @@
           "markdownDescription": "Enables the set_icon_as_template command without any pre-configured scope."
         },
         {
+          "description": "Enables the set_icon_templated command without any pre-configured scope.",
+          "type": "string",
+          "const": "core:tray:allow-set-icon-templated",
+          "markdownDescription": "Enables the set_icon_templated command without any pre-configured scope."
+        },
+        {
           "description": "Enables the set_icon_with_as_template command without any pre-configured scope.",
           "type": "string",
           "const": "core:tray:allow-set-icon-with-as-template",
@@ -2979,10 +3105,22 @@
           "markdownDescription": "Enables the set_menu command without any pre-configured scope."
         },
         {
+          "description": "Enables the set_native_icon command without any pre-configured scope.",
+          "type": "string",
+          "const": "core:tray:allow-set-native-icon",
+          "markdownDescription": "Enables the set_native_icon command without any pre-configured scope."
+        },
+        {
           "description": "Enables the set_show_menu_on_left_click command without any pre-configured scope.",
           "type": "string",
           "const": "core:tray:allow-set-show-menu-on-left-click",
           "markdownDescription": "Enables the set_show_menu_on_left_click command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the set_show_menu_on_right_click command without any pre-configured scope.",
+          "type": "string",
+          "const": "core:tray:allow-set-show-menu-on-right-click",
+          "markdownDescription": "Enables the set_show_menu_on_right_click command without any pre-configured scope."
         },
         {
           "description": "Enables the set_temp_dir_path command without any pre-configured scope.",
@@ -3007,6 +3145,12 @@
           "type": "string",
           "const": "core:tray:allow-set-visible",
           "markdownDescription": "Enables the set_visible command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the show_menu command without any pre-configured scope.",
+          "type": "string",
+          "const": "core:tray:allow-show-menu",
+          "markdownDescription": "Enables the show_menu command without any pre-configured scope."
         },
         {
           "description": "Denies the get_by_id command without any pre-configured scope.",
@@ -3039,6 +3183,12 @@
           "markdownDescription": "Denies the set_icon_as_template command without any pre-configured scope."
         },
         {
+          "description": "Denies the set_icon_templated command without any pre-configured scope.",
+          "type": "string",
+          "const": "core:tray:deny-set-icon-templated",
+          "markdownDescription": "Denies the set_icon_templated command without any pre-configured scope."
+        },
+        {
           "description": "Denies the set_icon_with_as_template command without any pre-configured scope.",
           "type": "string",
           "const": "core:tray:deny-set-icon-with-as-template",
@@ -3051,10 +3201,22 @@
           "markdownDescription": "Denies the set_menu command without any pre-configured scope."
         },
         {
+          "description": "Denies the set_native_icon command without any pre-configured scope.",
+          "type": "string",
+          "const": "core:tray:deny-set-native-icon",
+          "markdownDescription": "Denies the set_native_icon command without any pre-configured scope."
+        },
+        {
           "description": "Denies the set_show_menu_on_left_click command without any pre-configured scope.",
           "type": "string",
           "const": "core:tray:deny-set-show-menu-on-left-click",
           "markdownDescription": "Denies the set_show_menu_on_left_click command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the set_show_menu_on_right_click command without any pre-configured scope.",
+          "type": "string",
+          "const": "core:tray:deny-set-show-menu-on-right-click",
+          "markdownDescription": "Denies the set_show_menu_on_right_click command without any pre-configured scope."
         },
         {
           "description": "Denies the set_temp_dir_path command without any pre-configured scope.",
@@ -3079,6 +3241,12 @@
           "type": "string",
           "const": "core:tray:deny-set-visible",
           "markdownDescription": "Denies the set_visible command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the show_menu command without any pre-configured scope.",
+          "type": "string",
+          "const": "core:tray:deny-show-menu",
+          "markdownDescription": "Denies the show_menu command without any pre-configured scope."
         },
         {
           "description": "Default permissions for the plugin.\n#### This default permission set includes:\n\n- `allow-get-all-webviews`\n- `allow-webview-position`\n- `allow-webview-size`\n- `allow-internal-toggle-devtools`",
@@ -3615,6 +3783,12 @@
           "markdownDescription": "Enables the set_fullscreen command without any pre-configured scope."
         },
         {
+          "description": "Enables the set_fullscreen_on_monitor command without any pre-configured scope.",
+          "type": "string",
+          "const": "core:window:allow-set-fullscreen-on-monitor",
+          "markdownDescription": "Enables the set_fullscreen_on_monitor command without any pre-configured scope."
+        },
+        {
           "description": "Enables the set_icon command without any pre-configured scope.",
           "type": "string",
           "const": "core:window:allow-set-icon",
@@ -4081,6 +4255,12 @@
           "type": "string",
           "const": "core:window:deny-set-fullscreen",
           "markdownDescription": "Denies the set_fullscreen command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the set_fullscreen_on_monitor command without any pre-configured scope.",
+          "type": "string",
+          "const": "core:window:deny-set-fullscreen-on-monitor",
+          "markdownDescription": "Denies the set_fullscreen_on_monitor command without any pre-configured scope."
         },
         {
           "description": "Denies the set_icon command without any pre-configured scope.",

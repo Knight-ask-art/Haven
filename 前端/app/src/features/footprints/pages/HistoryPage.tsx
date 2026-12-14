@@ -8,8 +8,8 @@ import { cn } from "@/lib/utils"
 import { getHavenClientMode } from "@/lib/ipc/runtime"
 import { toHavenError } from "@/lib/ipc/errors"
 import type { HavenError } from "@/lib/ipc/errors"
-import { getRecentActivityFootprintItems, HISTORY_PAGE_SIZE, deleteFootprintHistoryEntry } from "@/features/footprints/ipc/footprints-gateway"
-import type { HistoryCardProps } from "@/features/footprints/ipc/footprints-gateway"
+import { getRecentActivityHistoryPage, deleteFootprintHistoryEntry } from "@/features/footprints/ipc/footprints-gateway"
+import type { HistoryCardProps, HistoryPageCursor, RecentHistoryPage } from "@/features/footprints/ipc/footprints-gateway"
 import { groupHistoryByDate } from "@/features/footprints/lib/group-history-by-date"
 import {
   loadDemoHistoryValue,
@@ -71,6 +71,7 @@ const pastHistory: MediaCardProps[] = [
 ]
 
 const HIDDEN_HISTORY_KEY = "haven:hidden-history"
+type HistoryLoader = (page?: number, cursorOverride?: HistoryPageCursor | null, force?: boolean) => Promise<void>
 
 export function HistoryPage() {
   const navigate = useNavigate()
@@ -89,11 +90,16 @@ export function HistoryPage() {
   const [historyError, setHistoryError] = useState<HavenError | null>(null)
   const [openError, setOpenError] = useState<string | null>(null)
   const [historyPage, setHistoryPage] = useState(0)
+  const [historyHasMore, setHistoryHasMore] = useState(false)
+  const [historyNextCursor, setHistoryNextCursor] = useState<HistoryPageCursor | null>(null)
   const [deletingId, setDeletingId] = useState<string | null>(null)
   const [deleteError, setDeleteError] = useState<string | null>(null)
   const deleteLock = useRef(false)
   const historyRequestRef = useRef(0)
   const requestedPageRef = useRef(0)
+  const pageCursorsRef = useRef<Array<HistoryPageCursor | null>>([null])
+  const pageCacheRef = useRef<Map<number, RecentHistoryPage>>(new Map())
+  const loadRecentHistoryRef = useRef<HistoryLoader | null>(null)
   const openActionGenerationRef = useRef(0)
 
   const productionGroups = useMemo(
@@ -101,15 +107,36 @@ export function HistoryPage() {
     [productionMode, recentHistoryItems],
   )
 
-  const loadRecentHistory = useCallback(async (page = 0) => {
+  const loadRecentHistory = useCallback(async (page = 0, cursorOverride?: HistoryPageCursor | null, force = false) => {
     const requestId = ++historyRequestRef.current
     requestedPageRef.current = page
+    const cached = pageCacheRef.current.get(page)
+    if (cached && !force) {
+      setRecentHistoryItems(cached.items)
+      setHistoryHasMore(cached.hasMore)
+      setHistoryNextCursor(cached.nextCursor)
+      setHistoryPage(page)
+      setHistoryError(null)
+      setHistoryLoading(false)
+      return
+    }
     setHistoryLoading(true)
     setHistoryError(null)
     try {
-      const items = await getRecentActivityFootprintItems(page * HISTORY_PAGE_SIZE)
+      const cursor = cursorOverride === undefined ? (pageCursorsRef.current[page] ?? null) : cursorOverride
+      const seenIds = [...pageCacheRef.current.entries()]
+        .filter(([cachedPage]) => cachedPage < page)
+        .flatMap(([, cachedPage]) => cachedPage.items.map((item) => item.id))
+      const result = await getRecentActivityHistoryPage(cursor, seenIds)
       if (shouldApplyHistoryRequest(historyRequestRef.current, requestId)) {
-        setRecentHistoryItems(items)
+        if (result.items.length === 0 && page > 0) {
+          void loadRecentHistoryRef.current?.(page - 1, pageCursorsRef.current[page - 1] ?? null, true)
+          return
+        }
+        pageCacheRef.current.set(page, result)
+        setRecentHistoryItems(result.items)
+        setHistoryHasMore(result.hasMore)
+        setHistoryNextCursor(result.nextCursor)
         setHistoryPage(page)
       }
     } catch (error) {
@@ -122,6 +149,10 @@ export function HistoryPage() {
       }
     }
   }, [])
+
+  useEffect(() => {
+    loadRecentHistoryRef.current = loadRecentHistory
+  }, [loadRecentHistory])
 
   useEffect(() => {
     if (!productionMode) return
@@ -206,12 +237,20 @@ export function HistoryPage() {
       try {
         await deleteFootprintHistoryEntry(id)
         setRecentHistoryItems(current => current.filter(item => item.id !== id))
-        await loadRecentHistory(recentHistoryItems.length === 1 ? Math.max(0, historyPage - 1) : historyPage)
+        for (const [page, cached] of pageCacheRef.current) {
+          pageCacheRef.current.set(page, { ...cached, items: cached.items.filter(item => item.id !== id) })
+        }
+        for (const page of [...pageCacheRef.current.keys()]) {
+          if (page > historyPage) pageCacheRef.current.delete(page)
+        }
+        pageCursorsRef.current = pageCursorsRef.current.slice(0, historyPage + 1)
+        await loadRecentHistory(historyPage, pageCursorsRef.current[historyPage] ?? null, true)
       } catch (cause) { setDeleteError(`记录未删除：${toHavenError(cause).message}`) }
       finally { deleteLock.current = false; setDeletingId(null) }
     }
     const openHistoryItem = async (item: HistoryCardProps) => {
       const generation = ++openActionGenerationRef.current
+      setOpenError(null)
       try {
         const result = await resolveFootprintOpen(item)
         if (generation !== openActionGenerationRef.current) return
@@ -223,14 +262,31 @@ export function HistoryPage() {
         if (generation === openActionGenerationRef.current) setOpenError("读取内容能力失败，请重试")
       }
     }
+    const goToNextHistoryPage = () => {
+      if (!historyNextCursor || !historyHasMore || historyLoading || deletingId !== null) return
+      const nextPage = historyPage + 1
+      const cursors = pageCursorsRef.current.slice(0, nextPage)
+      cursors[nextPage] = historyNextCursor
+      pageCursorsRef.current = cursors
+      void loadRecentHistory(nextPage, historyNextCursor)
+    }
+    const goToPreviousHistoryPage = () => {
+      if (historyPage === 0 || historyLoading || deletingId !== null) return
+      const previousPage = historyPage - 1
+      void loadRecentHistory(previousPage, pageCursorsRef.current[previousPage] ?? null)
+    }
     return (
       <div className="w-full min-h-full bg-background selection:bg-primary/20 transition-colors">
         <HistoryHeader onBack={() => navigate(-1)} />
-        <main className="mx-auto flex w-full max-w-[1440px] flex-col gap-10 px-6 py-[32px] md:px-[48px] lg:px-[64px]">
+        {openError && <div role="status" aria-live="polite" className="fixed bottom-5 left-1/2 z-[80] flex max-w-[calc(100vw-2rem)] -translate-x-1/2 items-center gap-4 rounded-xl border border-border bg-background px-4 py-3 text-sm shadow-xl">
+          <p>{openError}</p>
+          <button type="button" aria-label="关闭打开提示" onClick={() => setOpenError(null)} className="shrink-0 rounded-md px-2 py-1 font-semibold hover:bg-muted">关闭</button>
+        </div>}
+        <div className="mx-auto flex w-full max-w-[1440px] flex-col gap-10 px-6 py-[32px] md:px-[48px] lg:px-[64px]">
           {historyLoading && recentHistoryItems.length === 0 ? (
             <HistoryMessage>正在加载浏览记录…</HistoryMessage>
           ) : historyError && recentHistoryItems.length === 0 ? (
-            <HistoryErrorState error={historyError} onRetry={() => void loadRecentHistory(requestedPageRef.current)} />
+            <HistoryErrorState error={historyError} onRetry={() => void loadRecentHistory(requestedPageRef.current, undefined, true)} />
           ) : recentHistoryItems.length === 0 ? (
             <EmptyHistoryState />
           ) : (
@@ -252,16 +308,15 @@ export function HistoryPage() {
             </>
           )}
           {historyError && recentHistoryItems.length > 0 && (
-            <HistoryErrorState error={historyError} onRetry={() => void loadRecentHistory(requestedPageRef.current)} compact />
+            <HistoryErrorState error={historyError} onRetry={() => void loadRecentHistory(requestedPageRef.current, undefined, true)} compact />
           )}
           {deleteError && <p role="alert" className="text-sm text-destructive">{deleteError}</p>}
-          {(historyPage > 0 || recentHistoryItems.length === HISTORY_PAGE_SIZE) && <nav aria-label="浏览记录分页" className="flex items-center justify-center gap-4">
-            <button type="button" disabled={historyPage === 0 || historyLoading || deletingId !== null} onClick={() => void loadRecentHistory(historyPage - 1)}>上一页</button>
+          {(historyPage > 0 || historyHasMore) && <nav aria-label="浏览记录分页" className="flex items-center justify-center gap-4">
+            <button type="button" disabled={historyPage === 0 || historyLoading || deletingId !== null} onClick={goToPreviousHistoryPage}>上一页</button>
             <span aria-live="polite">第 {historyPage + 1} 页</span>
-            <button type="button" disabled={recentHistoryItems.length < HISTORY_PAGE_SIZE || historyLoading || deletingId !== null} onClick={() => void loadRecentHistory(historyPage + 1)}>下一页</button>
+            <button type="button" disabled={!historyHasMore || historyLoading || deletingId !== null} onClick={goToNextHistoryPage}>下一页</button>
           </nav>}
-          {openError && <HistoryMessage>{openError}</HistoryMessage>}
-        </main>
+        </div>
       </div>
     )
   }
@@ -344,7 +399,7 @@ export function HistoryPage() {
       </header>
 
       {/* 历史记录列表 */}
-      <main className="mx-auto flex w-full max-w-[1440px] flex-col gap-10 px-6 py-[32px] md:px-[48px] lg:px-[64px]">
+      <div className="mx-auto flex w-full max-w-[1440px] flex-col gap-10 px-6 py-[32px] md:px-[48px] lg:px-[64px]">
         {historyGroups.map((group) => (
           <HistoryGroup
             key={group.title}
@@ -363,7 +418,7 @@ export function HistoryPage() {
             <p className="mt-[8px] text-xs text-muted-foreground max-w-sm">当你点开作品或阅读内容时，历史足迹会自动保留在这里。</p>
           </div>
         )}
-      </main>
+      </div>
     </div>
   )
 }

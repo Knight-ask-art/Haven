@@ -1,11 +1,17 @@
+import { characterEntities } from "character-entities"
 import { HavenError } from "@/lib/ipc/errors"
-import type { BookChapter } from "./book-content"
+import type { BookChapter, BookIllustration } from "./book-content"
 
 /** The resource protocol currently caps one response at 32 MiB. */
 export const MAX_EPUB_BYTES = 32 * 1024 * 1024
 export const MAX_EPUB_ENTRIES = 10_000
 export const MAX_EPUB_CHAPTER_BYTES = 4 * 1024 * 1024
 export const MAX_EPUB_TEXT_BYTES = 24 * 1024 * 1024
+export const MAX_EPUB_IMAGE_BYTES = 6 * 1024 * 1024
+export const MAX_EPUB_TOTAL_IMAGE_BYTES = 16 * 1024 * 1024
+export const MAX_EPUB_IMAGE_PIXELS = 12_000_000
+export const MAX_EPUB_TOTAL_IMAGE_PIXELS = 32_000_000
+export const MAX_EPUB_IMAGES = 128
 
 const ZIP_END_OF_CENTRAL_DIRECTORY = 0x06054b50
 const ZIP_CENTRAL_DIRECTORY = 0x02014b50
@@ -27,6 +33,13 @@ interface PublicationManifestItem {
   id: string
   href: string
   mediaType: string
+}
+
+interface EpubImageBudget {
+  bytes: number
+  pixels: number
+  count: number
+  references: number
 }
 
 export interface EpubPublication {
@@ -307,6 +320,7 @@ type MarkupToken =
   | { kind: "text"; start: number; end: number }
   | { kind: "comment"; start: number; end: number }
   | { kind: "tag"; start: number; end: number; name: string; closing: boolean; attributes: Map<string, string> }
+type MarkupTagToken = Extract<MarkupToken, { kind: "tag" }>
 
 const ATTRIBUTE_NAME = /[A-Za-z_:][\w:.-]*/y
 
@@ -473,7 +487,9 @@ function resolveHref(directory: string, rawHref: string): string {
   ) {
     throw denied("EPUB 文档引用路径不安全")
   }
-  return safeArchiveName(directory ? `${directory}/${decoded}` : decoded)
+  const normalizedPath = decoded.split("/").filter((segment) => segment !== ".").join("/")
+  if (!normalizedPath) throw denied("EPUB 文档引用路径不安全")
+  return safeArchiveName(directory ? `${directory}/${normalizedPath}` : normalizedPath)
 }
 
 /** The first boundary-valid opening tag decides that tag name (backend parity). */
@@ -495,15 +511,10 @@ function extractTagText(html: string, names: readonly string[]): string | null {
 
 function htmlEntityText(value: string): string {
   return value
-    .replace(/&(#x[0-9a-f]+|#\d+|nbsp|amp|lt|gt|quot|apos);/gi, (_whole, entity: string) => {
+    .replace(/&(#x[0-9a-f]+|#\d+|[a-z][a-z0-9]+);/gi, (whole, entity: string) => {
       const normalized = entity.toLowerCase()
-      if (normalized === "nbsp") return " "
-      if (normalized === "amp") return "&"
-      if (normalized === "lt") return "<"
-      if (normalized === "gt") return ">"
-      if (normalized === "quot") return '"'
-      if (normalized === "apos") return "'"
-      return decodeNumericEntity(normalized)
+      if (normalized.startsWith("#")) return decodeNumericEntity(normalized)
+      return characterEntities[entity as keyof typeof characterEntities] ?? whole
     })
 }
 
@@ -597,7 +608,9 @@ function trimGutenbergBoilerplate(html: string): string | null {
   }
   // Cropping is the only reason to drop a document: what survives is kept
   // verbatim, including licence prose this parser cannot classify.
-  return htmlToPlainText(body) ? body : null
+  return htmlToPlainText(body) || [...lexMarkup(body)].some((token) => token.kind === "tag" && !token.closing && token.name === "img")
+    ? body
+    : null
 }
 
 /** Project inert anchor markers through the same whole-document text conversion. */
@@ -644,7 +657,204 @@ function buildAnchorMap(html: string, paragraphs: readonly string[], titleRemove
   return result
 }
 
-function chapterFromXhtml(index: number, spineCount: number, item: PublicationManifestItem, html: string, sourceHref: string): BookChapter | null {
+type RasterMimeType = NonNullable<BookIllustration["mimeType"]>
+type ValidatedEpubImage = { mimeType: RasterMimeType; bytes: Uint8Array } | { unavailableReason: string }
+
+function pngDimensions(bytes: Uint8Array): { width: number; height: number } | null {
+  if (bytes.length < 24 || ![137, 80, 78, 71, 13, 10, 26, 10].every((byte, index) => bytes[index] === byte)
+    || new TextDecoder().decode(bytes.subarray(12, 16)) !== "IHDR") return null
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  return { width: view.getUint32(16), height: view.getUint32(20) }
+}
+
+function gifDimensions(bytes: Uint8Array): { width: number; height: number } | null {
+  if (bytes.length < 10 || !(new TextDecoder().decode(bytes.subarray(0, 6)) === "GIF87a" || new TextDecoder().decode(bytes.subarray(0, 6)) === "GIF89a")) return null
+  return { width: bytes[6] | (bytes[7] << 8), height: bytes[8] | (bytes[9] << 8) }
+}
+
+function jpegDimensions(bytes: Uint8Array): { width: number; height: number } | null {
+  if (bytes.length < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8) return null
+  const startOfFrame = new Set([0xc0, 0xc1, 0xc2, 0xc3, 0xc5, 0xc6, 0xc7, 0xc9, 0xca, 0xcb, 0xcd, 0xce, 0xcf])
+  let offset = 2
+  while (offset + 4 <= bytes.length) {
+    if (bytes[offset] !== 0xff) { offset += 1; continue }
+    while (offset < bytes.length && bytes[offset] === 0xff) offset += 1
+    const marker = bytes[offset++]
+    if (marker === 0xd8 || marker === 0xd9 || (marker >= 0xd0 && marker <= 0xd7) || marker === 0x01) continue
+    if (offset + 2 > bytes.length) return null
+    const length = (bytes[offset] << 8) | bytes[offset + 1]
+    if (length < 2 || offset + length > bytes.length) return null
+    if (startOfFrame.has(marker)) {
+      if (length < 7) return null
+      return {
+        height: (bytes[offset + 3] << 8) | bytes[offset + 4],
+        width: (bytes[offset + 5] << 8) | bytes[offset + 6],
+      }
+    }
+    offset += length
+  }
+  return null
+}
+
+function rasterDimensions(bytes: Uint8Array, mimeType: RasterMimeType): { width: number; height: number } | null {
+  if (mimeType === "image/png") return pngDimensions(bytes)
+  if (mimeType === "image/jpeg") return jpegDimensions(bytes)
+  return gifDimensions(bytes)
+}
+
+function dirname(path: string): string {
+  return path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : ""
+}
+
+function imagePlaceholder(alt: string, unavailableReason: string): BookIllustration {
+  return { alt, afterParagraphIndex: -1, mimeType: null, bytes: null, unavailableReason }
+}
+
+async function chapterIllustrations(
+  bytes: ArrayBuffer,
+  html: string,
+  sourceHref: string,
+  manifestImages: ReadonlyMap<string, string>,
+  entries: Map<string, ZipEntry>,
+  imageCache: Map<string, ValidatedEpubImage>,
+  budget: EpubImageBudget,
+  signal?: AbortSignal,
+): Promise<BookIllustration[]> {
+  const illustrations: BookIllustration[] = []
+  const cleanText = htmlToPlainText(html)
+  const title = extractTagText(html, ["h1", "h2", "h3", "title"])
+  const textParagraphs = cleanText.split(/\n{2,}/).map((part) => part.replace(/\s*\n\s*/g, " ").trim()).filter(Boolean)
+  const titleRemoved = Boolean(title && textParagraphs[0] === title)
+  const tokens = [...lexMarkup(html)]
+  const imageTokens = new Set<MarkupTagToken>()
+  let skippedTag = ""
+  for (const token of tokens) {
+    if (token.kind !== "tag") continue
+    if (skippedTag) {
+      if (token.closing && token.name === skippedTag) skippedTag = ""
+      continue
+    }
+    if (token.closing) continue
+    const selfClosing = /\/\s*>$/.test(html.slice(token.start, token.end))
+    if (ACTIVE_TAGS.has(token.name)) {
+      if (!selfClosing) skippedTag = token.name
+      continue
+    }
+    if (token.name === "img") imageTokens.add(token)
+  }
+  let markerPrefix = "\uE000EPUB_IMAGE_POSITION_"
+  while (html.includes(markerPrefix)) markerPrefix = `\uE000${markerPrefix}`
+  const markers = new Map<MarkupTagToken, string>()
+  let markedHtml = ""
+  let markupCursor = 0
+  for (const token of imageTokens) {
+    const marker = `${markerPrefix}${markers.size}\uE001`
+    markers.set(token, marker)
+    markedHtml += `${html.slice(markupCursor, token.end)}${marker}`
+    markupCursor = token.end
+  }
+  markedHtml += html.slice(markupCursor)
+  const textWithMarkers = markers.size ? htmlToPlainText(markedHtml) : ""
+  const markerPattern = new RegExp(`${markerPrefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\d+\\uE001`, "g")
+  skippedTag = ""
+  for (const token of tokens) {
+    if (token.kind !== "tag") continue
+    if (skippedTag) {
+      if (token.closing && token.name === skippedTag) skippedTag = ""
+      continue
+    }
+    if (token.closing) continue
+    const selfClosing = /\/\s*>$/.test(html.slice(token.start, token.end))
+    if (ACTIVE_TAGS.has(token.name)) {
+      if (!selfClosing) skippedTag = token.name
+      continue
+    }
+    if (token.name !== "img") continue
+    checkCancelled(signal)
+    const rawAlt = token.attributes.get("alt")
+    const alt = (rawAlt ? htmlEntityText(rawAlt).replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim() : "")
+      .slice(0, 160) || "EPUB 插图"
+    const marker = markers.get(token)
+    const markerOffset = marker ? textWithMarkers.indexOf(marker) : -1
+    const prefixText = markerOffset < 0 ? cleanText : textWithMarkers.slice(0, markerOffset).replace(markerPattern, "")
+    const prefixParagraphs = prefixText.split(/\n{2,}/).map((part) => part.replace(/\s*\n\s*/g, " ").trim()).filter(Boolean)
+    let afterParagraphIndex = prefixParagraphs.length - 1
+    if (titleRemoved && afterParagraphIndex >= 0) afterParagraphIndex -= 1
+    afterParagraphIndex = Math.min(afterParagraphIndex, textParagraphs.length - (titleRemoved ? 2 : 1))
+    budget.references += 1
+    if (budget.references > MAX_EPUB_IMAGES) {
+      illustrations.push({ ...imagePlaceholder(alt, `每本书最多显示 ${MAX_EPUB_IMAGES} 张嵌入图片`), afterParagraphIndex })
+      break
+    }
+    const rawSource = token.attributes.get("src")?.trim()
+    if (!rawSource) {
+      illustrations.push({ ...imagePlaceholder(alt, "插图没有包内图片地址"), afterParagraphIndex })
+      continue
+    }
+    let path: string
+    try {
+      path = resolveHref(dirname(sourceHref), rawSource)
+    } catch {
+      illustrations.push({ ...imagePlaceholder(alt, "只显示 EPUB 包内的受支持插图"), afterParagraphIndex })
+      continue
+    }
+    const mediaType = manifestImages.get(path)
+    if (!mediaType) {
+      illustrations.push({ ...imagePlaceholder(alt, "插图不是 EPUB 清单中的包内资源"), afterParagraphIndex })
+      continue
+    }
+    let validated = imageCache.get(path)
+    if (!validated) {
+      const entry = entries.get(path)
+      if (!entry || entry.directory) {
+        validated = { unavailableReason: "EPUB 插图文件不存在" }
+      } else if (entry.uncompressedSize > MAX_EPUB_IMAGE_BYTES) {
+        validated = { unavailableReason: `单张图片超过 ${Math.floor(MAX_EPUB_IMAGE_BYTES / 1024 / 1024)} MiB 上限` }
+      } else if (budget.count >= MAX_EPUB_IMAGES) {
+        validated = { unavailableReason: `图片数量超过 ${MAX_EPUB_IMAGES} 张上限` }
+      } else if (budget.bytes + entry.uncompressedSize > MAX_EPUB_TOTAL_IMAGE_BYTES) {
+        validated = { unavailableReason: `图片总解压大小超过 ${Math.floor(MAX_EPUB_TOTAL_IMAGE_BYTES / 1024 / 1024)} MiB 上限` }
+      } else {
+        try {
+          const imageBytes = await readEntry(bytes, entries, path, signal, MAX_EPUB_IMAGE_BYTES)
+          const allowedMime = mediaType === "image/jpg" ? "image/jpeg" : mediaType
+          const detectedMime: RasterMimeType | null = allowedMime === "image/png" && pngDimensions(imageBytes) ? "image/png"
+            : allowedMime === "image/jpeg" && jpegDimensions(imageBytes) ? "image/jpeg"
+            : allowedMime === "image/gif" && gifDimensions(imageBytes) ? "image/gif"
+            : null
+          if (!detectedMime) {
+            validated = { unavailableReason: "只支持通过内容校验的 PNG、JPEG 和 GIF 图片" }
+          } else {
+            const dimensions = rasterDimensions(imageBytes, detectedMime)
+            const pixels = dimensions ? dimensions.width * dimensions.height : Number.POSITIVE_INFINITY
+            if (!dimensions || !Number.isSafeInteger(pixels) || dimensions.width <= 0 || dimensions.height <= 0) {
+              validated = { unavailableReason: "图片尺寸无效" }
+            } else if (pixels > MAX_EPUB_IMAGE_PIXELS) {
+              validated = { unavailableReason: `单张图片解码像素超过 ${MAX_EPUB_IMAGE_PIXELS.toLocaleString()} 上限` }
+            } else if (budget.pixels + pixels > MAX_EPUB_TOTAL_IMAGE_PIXELS) {
+              validated = { unavailableReason: `图片总解码像素超过 ${MAX_EPUB_TOTAL_IMAGE_PIXELS.toLocaleString()} 上限` }
+            } else {
+              budget.bytes += imageBytes.byteLength
+              budget.pixels += pixels
+              budget.count += 1
+              validated = { mimeType: detectedMime, bytes: imageBytes }
+            }
+          }
+        } catch (error) {
+          checkCancelled(signal)
+          validated = { unavailableReason: error instanceof HavenError ? error.message : "EPUB 插图无法校验" }
+        }
+      }
+      imageCache.set(path, validated)
+    }
+    illustrations.push("mimeType" in validated
+      ? { alt, afterParagraphIndex, mimeType: validated.mimeType, bytes: validated.bytes, unavailableReason: null }
+      : { ...imagePlaceholder(alt, validated.unavailableReason), afterParagraphIndex })
+  }
+  return illustrations
+}
+
+function chapterFromXhtml(index: number, spineCount: number, item: PublicationManifestItem, html: string, sourceHref: string, illustrations: BookIllustration[]): BookChapter | null {
   const trimmedHtml = trimGutenbergBoilerplate(html)
   if (!trimmedHtml) return null
   const text = htmlToPlainText(trimmedHtml)
@@ -659,12 +869,13 @@ function chapterFromXhtml(index: number, spineCount: number, item: PublicationMa
     .filter(Boolean)
   const titleRemoved = paragraphs[0] === title
   if (titleRemoved) paragraphs.shift()
-  if (paragraphs.length === 0) return null
+  if (paragraphs.length === 0 && illustrations.length === 0) return null
   return {
     id: `epub-chapter-${index + 1}`,
     kicker: `EPUB · ${index + 1}`,
     title: title || item.id,
     paragraphs,
+    illustrations,
     sourceHref,
     spineIndex: index,
     spineCount,
@@ -717,9 +928,21 @@ export async function parseEpubBook(bytes: ArrayBuffer, signal?: AbortSignal): P
   }
   if (manifest.size === 0) throw unsupported("EPUB package 缺少 manifest")
 
+  const manifestImages = new Map<string, string>()
+  for (const item of manifest.values()) {
+    if (!item.mediaType.startsWith("image/")) continue
+    try {
+      manifestImages.set(resolveHref(opfDirectory, item.href), item.mediaType)
+    } catch {
+      // Untrusted optional image paths are shown as unavailable placeholders if referenced.
+    }
+  }
+
   const spineAttributes = findTags(opfXml, "itemref")
   if (spineAttributes.length === 0) throw unsupported("EPUB package 缺少 spine")
   const chapters: BookChapter[] = []
+  const imageCache = new Map<string, ValidatedEpubImage>()
+  const imageBudget: EpubImageBudget = { bytes: 0, pixels: 0, count: 0, references: 0 }
   let totalTextBytes = 0
   for (const [index, attributes] of spineAttributes.entries()) {
     checkCancelled(signal)
@@ -735,8 +958,11 @@ export async function parseEpubBook(bytes: ArrayBuffer, signal?: AbortSignal): P
     const chapterBytes = await readEntry(bytes, entries, path, signal)
     totalTextBytes += chapterBytes.byteLength
     if (totalTextBytes > MAX_EPUB_TEXT_BYTES) throw denied("EPUB 正文总大小超过安全限制")
-    const chapterHtml = decodeUtf8(chapterBytes)
-    const chapter = chapterFromXhtml(index, spineAttributes.length, item, chapterHtml, path)
+    const decodedHtml = decodeUtf8(chapterBytes)
+    const chapterHtml = trimGutenbergBoilerplate(decodedHtml)
+    if (!chapterHtml) continue
+    const illustrations = await chapterIllustrations(bytes, chapterHtml, path, manifestImages, entries, imageCache, imageBudget, signal)
+    const chapter = chapterFromXhtml(index, spineAttributes.length, item, chapterHtml, path, illustrations)
     if (chapter) chapters.push(chapter)
   }
   const title = extractTagText(opfXml, ["dc:title", "title"])

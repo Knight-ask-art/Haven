@@ -20,4 +20,5 @@ the same state.
 
 - [GitHub Workflow](github.md)
 - [Release and Rollback](release-and-rollback.md)
+- [Windows 安装、升级和资料库恢复](windows-library-recovery.md)
 - [Windows First-run Acceptance](windows-first-run.md)

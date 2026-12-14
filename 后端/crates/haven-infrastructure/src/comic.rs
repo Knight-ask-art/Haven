@@ -1,5 +1,7 @@
 //! Bounded, on-demand local comic page provider for CBZ and image directories.
 
+use crate::local_snapshot::{self, HASH_BUFFER_BYTES};
+
 use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::fs::{self, File};
@@ -24,7 +26,6 @@ pub const MAX_COMIC_TOTAL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 pub const MAX_COMPRESSION_RATIO: u64 = 100;
 pub const MAX_ENTRY_NAME_BYTES: usize = 1_024;
 pub const MAX_COMIC_ARCHIVE_BYTES: u64 = 1024 * 1024 * 1024;
-const HASH_BUFFER_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Default)]
 pub struct LocalComicPageProvider;
@@ -39,15 +40,13 @@ impl LocalComicPageProvider {
         session: &PreparedSession,
     ) -> Result<Vec<PreparedComicPage>, AppError> {
         let source = revalidate_source(session, false)?;
-        let mut file = File::open(&source).map_err(|_| resource_unavailable())?;
-        let source_size = file.metadata().map_err(|_| resource_unavailable())?.len();
-        if source_size > MAX_COMIC_ARCHIVE_BYTES {
+        let mut file = open_revalidated_file(session, &source)?;
+        if file.metadata().map_err(|_| resource_unavailable())?.len() > MAX_COMIC_ARCHIVE_BYTES {
             return Err(policy_denied("漫画归档超过安全大小限制"));
         }
-        let source_sha256 = open_file_sha256(&mut file, source_size)?;
-        file.seek(SeekFrom::Start(0))
-            .map_err(|_| resource_unavailable())?;
-        let mut archive = ZipArchive::new(file).map_err(|_| unsupported_archive())?;
+        let snapshot = local_snapshot::prepare(&mut file)?;
+        let mut reader = local_snapshot::VerifiedReader::new(&mut file, &snapshot)?;
+        let mut archive = ZipArchive::new(&mut reader).map_err(|_| unsupported_archive())?;
         if archive.len() > MAX_ARCHIVE_ENTRIES {
             return Err(policy_denied("漫画归档条目数超过安全限制"));
         }
@@ -75,7 +74,9 @@ impl LocalComicPageProvider {
             if is_nested_archive(&normalized_name) {
                 return Err(policy_denied("漫画归档包含嵌套归档"));
             }
-            if !is_supported_image_name(&normalized_name) {
+            if is_temporary_page_name(archive_entry_file_name(&normalized_name))
+                || !is_supported_image_name(&normalized_name)
+            {
                 continue;
             }
             if pages.len() >= MAX_COMIC_PAGES {
@@ -107,11 +108,12 @@ impl LocalComicPageProvider {
                     crc32: entry.crc32(),
                     compressed_size,
                     uncompressed_size,
-                    source_size,
-                    source_sha256,
+                    snapshot: snapshot.clone(),
                 },
             });
         }
+        drop(archive);
+        reader.finish()?;
         sort_pages(&mut pages);
         if !pages
             .iter()
@@ -146,7 +148,7 @@ impl LocalComicPageProvider {
             if name.len() > MAX_ENTRY_NAME_BYTES || name.contains(['/', '\\', ':']) {
                 return Err(policy_denied("漫画图片文件名不安全"));
             }
-            if !is_supported_image_name(&name) {
+            if is_temporary_page_name(&name) || !is_supported_image_name(&name) {
                 continue;
             }
             if pages.len() >= MAX_COMIC_PAGES {
@@ -156,7 +158,9 @@ impl LocalComicPageProvider {
             if !names.insert(key) {
                 return Err(policy_denied("漫画图片目录包含重复规范名"));
             }
-            let metadata = item.metadata().map_err(|_| resource_unavailable())?;
+            let mut file = crate::local_file::open_session_file(&source, &item.path())
+                .map_err(|_| resource_unavailable())?;
+            let metadata = file.metadata().map_err(|_| resource_unavailable())?;
             let size = metadata.len();
             total = total
                 .checked_add(size)
@@ -166,10 +170,10 @@ impl LocalComicPageProvider {
             }
             let (availability, sha256) = if size == 0 || size > MAX_COMIC_PAGE_BYTES {
                 (PreparedComicPageAvailability::Unavailable, [0; 32])
-            } else if file_has_supported_image_magic(&item.path())? {
+            } else if file_has_supported_image_magic(&mut file)? {
                 (
                     PreparedComicPageAvailability::Ready,
-                    file_sha256(&item.path(), size)?,
+                    open_file_sha256(&mut file, size)?,
                 )
             } else {
                 (PreparedComicPageAvailability::Unavailable, [0; 32])
@@ -209,23 +213,15 @@ impl LocalComicPageProvider {
             crc32,
             compressed_size,
             uncompressed_size,
-            source_size,
-            source_sha256,
+            snapshot,
         } = &page.source
         else {
             return Err(unsupported_archive());
         };
         let source = revalidate_source(session, false)?;
-        let mut file = File::open(source).map_err(|_| resource_unavailable())?;
-        let current_source_size = file.metadata().map_err(|_| resource_unavailable())?.len();
-        if current_source_size != *source_size
-            || open_file_sha256(&mut file, current_source_size)? != *source_sha256
-        {
-            return Err(resource_unavailable());
-        }
-        file.seek(SeekFrom::Start(0))
-            .map_err(|_| resource_unavailable())?;
-        let mut archive = ZipArchive::new(file).map_err(|_| unsupported_archive())?;
+        let mut file = open_revalidated_file(session, &source)?;
+        let mut reader = local_snapshot::VerifiedReader::new(&mut file, snapshot)?;
+        let mut archive = ZipArchive::new(&mut reader).map_err(|_| resource_unavailable())?;
         let mut entry = archive
             .by_index(*entry_index as usize)
             .map_err(|_| resource_unavailable())?;
@@ -239,7 +235,16 @@ impl LocalComicPageProvider {
         {
             return Err(resource_unavailable());
         }
-        read_bounded_image(&mut entry, *uncompressed_size)
+        let body = read_bounded_image(&mut entry, *uncompressed_size)
+            .map_err(|_| resource_unavailable())?;
+        drop(entry);
+        drop(archive);
+        reader.finish()?;
+        let expected = format!("sha256:{}", hex_digest(&bytes_sha256(&body.bytes)));
+        if page.identity.fingerprint.as_ref() != Some(&expected) {
+            return Err(resource_unavailable());
+        }
+        Ok(body)
     }
 
     fn read_directory_page(
@@ -257,18 +262,20 @@ impl LocalComicPageProvider {
         };
         let source = revalidate_source(session, true)?;
         let raw_page = source.join(relative_name);
-        let canonical_page = fs::canonicalize(raw_page).map_err(|_| resource_unavailable())?;
+        let canonical_page = fs::canonicalize(&raw_page).map_err(|_| resource_unavailable())?;
         let Some(session_root) = session.canonical_root.as_deref() else {
             return Err(resource_unavailable());
         };
-        if canonical_page.strip_prefix(&source).is_err()
+        if canonical_page != raw_page
+            || canonical_page.strip_prefix(&source).is_err()
             || canonical_page.strip_prefix(session_root).is_err()
             || !canonical_page.is_file()
             || has_reparse_point(&canonical_page)?
         {
             return Err(policy_denied("漫画页面路径校验失败"));
         }
-        let mut file = File::open(canonical_page).map_err(|_| resource_unavailable())?;
+        let mut file = crate::local_file::open_session_file(&source, &canonical_page)
+            .map_err(|_| resource_unavailable())?;
         let size = file.metadata().map_err(|_| resource_unavailable())?.len();
         if size != *expected_size {
             return Err(resource_unavailable());
@@ -306,6 +313,17 @@ impl ComicPageProvider for LocalComicPageProvider {
             _ => Err(unsupported_archive()),
         }
     }
+}
+
+pub(crate) fn open_revalidated_file(
+    session: &PreparedSession,
+    path: &Path,
+) -> Result<File, AppError> {
+    let root = session
+        .canonical_root
+        .as_deref()
+        .ok_or_else(resource_unavailable)?;
+    crate::local_file::open_session_file(root, path).map_err(|_| resource_unavailable())
 }
 
 fn revalidate_source(
@@ -373,6 +391,21 @@ fn is_symlink_mode(mode: u32) -> bool {
 
 fn is_supported_image_name(name: &str) -> bool {
     extension(name).is_some_and(|ext| matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp"))
+}
+
+/// Keep reader pages aligned with the local scanner's temporary/sidecar rule.
+/// In particular, macOS AppleDouble files such as `._page001.jpg` have a valid
+/// image suffix but are metadata forks, not comic pages.
+fn is_temporary_page_name(name: &str) -> bool {
+    name.starts_with('.')
+        || name.ends_with(".part")
+        || name.ends_with(".partial")
+        || name.ends_with(".tmp")
+        || name.ends_with('~')
+}
+
+fn archive_entry_file_name(name: &str) -> &str {
+    name.rsplit('/').next().unwrap_or(name)
 }
 
 fn is_nested_archive(name: &str) -> bool {
@@ -542,11 +575,6 @@ fn hex_digest(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn file_sha256(path: &Path, size: u64) -> Result<[u8; 32], AppError> {
-    let mut file = File::open(path).map_err(|_| resource_unavailable())?;
-    open_file_sha256(&mut file, size)
-}
-
 fn bytes_sha256(bytes: &[u8]) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update((bytes.len() as u64).to_le_bytes());
@@ -584,8 +612,7 @@ fn sniff_image(bytes: &[u8]) -> Option<ComicImageMime> {
     }
 }
 
-fn file_has_supported_image_magic(path: &Path) -> Result<bool, AppError> {
-    let mut file = File::open(path).map_err(|_| resource_unavailable())?;
+fn file_has_supported_image_magic(file: &mut File) -> Result<bool, AppError> {
     let mut prefix = [0u8; 12];
     let prefix_len = file.read(&mut prefix).map_err(|_| resource_unavailable())?;
     Ok(sniff_image(&prefix[..prefix_len]).is_some())
@@ -887,6 +914,145 @@ mod tests {
     }
 
     #[test]
+    fn scanner_temporary_photo_sidecars_are_excluded_from_archive_and_directory_pages() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("chapter.cbz");
+        write_archive(
+            &archive,
+            &[
+                ("._page1.png", png(b"apple sidecar one")),
+                ("page1.png", png(b"page one")),
+                ("__MACOSX/._page2.png", png(b"apple sidecar two")),
+                ("page2.png", png(b"page two")),
+            ],
+        );
+        let provider = LocalComicPageProvider::new();
+        let archive_session = prepared_session(dir.path(), &archive, ResourceType::ComicArchive);
+        let archive_pages = provider.inspect(&archive_session).unwrap();
+        assert_eq!(archive_pages.len(), 2);
+        assert_eq!(page_name(&archive_pages[0]), "page1.png");
+        assert_eq!(page_name(&archive_pages[1]), "page2.png");
+        assert_eq!(
+            provider
+                .read_page(&archive_session, &archive_pages[0])
+                .unwrap()
+                .bytes,
+            png(b"page one")
+        );
+
+        let chapter = dir.path().join("directory-chapter");
+        fs::create_dir(&chapter).unwrap();
+        fs::write(chapter.join("._page1.png"), png(b"apple sidecar one")).unwrap();
+        fs::write(chapter.join("page1.png"), png(b"page one")).unwrap();
+        fs::write(chapter.join("._page2.png"), png(b"apple sidecar two")).unwrap();
+        fs::write(chapter.join("page2.png"), png(b"page two")).unwrap();
+        let directory_session = prepared_session(dir.path(), &chapter, ResourceType::ImageSequence);
+        let directory_pages = provider.inspect(&directory_session).unwrap();
+        assert_eq!(directory_pages.len(), 2);
+        assert_eq!(page_name(&directory_pages[0]), "page1.png");
+        assert_eq!(page_name(&directory_pages[1]), "page2.png");
+        assert_eq!(
+            provider
+                .read_page(&directory_session, &directory_pages[0])
+                .unwrap()
+                .bytes,
+            png(b"page one")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn turning_pages_does_not_stream_the_entire_cbz_again() {
+        // Count synchronous file reads on this thread only, including reads
+        // satisfied from the OS cache. Wall-clock speed is not a pass criterion.
+        fn bytes_read() -> u64 {
+            fs::read_to_string("/proc/thread-self/io")
+                .unwrap()
+                .lines()
+                .find_map(|s| s.strip_prefix("rchar: "))
+                .unwrap()
+                .parse()
+                .unwrap()
+        }
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("large.cbz");
+        let pages = [png(&[1; 8192]), png(&[2; 8192])];
+        write_archive(
+            &path,
+            &[
+                ("01.png", pages[0].clone()),
+                ("02.png", pages[1].clone()),
+                ("03.png", png(&vec![3; 8 * 1024 * 1024])),
+            ],
+        );
+        let session = prepared_session(root.path(), &path, ResourceType::ComicArchive);
+        let provider = LocalComicPageProvider::new();
+        let prepared = provider.inspect(&session).unwrap();
+        let PreparedComicPageSource::ArchiveEntry { snapshot, .. } = &prepared[0].source else {
+            panic!("expected an archive snapshot");
+        };
+        for page in &prepared {
+            let PreparedComicPageSource::ArchiveEntry {
+                snapshot: other, ..
+            } = &page.source
+            else {
+                panic!("expected a shared archive snapshot");
+            };
+            assert!(std::sync::Arc::ptr_eq(snapshot, other));
+        }
+        let size = path.metadata().unwrap().len();
+        let before = bytes_read();
+        let now = std::time::Instant::now();
+        for i in [0, 1, 0, 1] {
+            assert_eq!(
+                provider.read_page(&session, &prepared[i]).unwrap().bytes,
+                pages[i]
+            );
+        }
+        let read = bytes_read() - before;
+        eprintln!(
+            "CBZ size={size}, bytes read for 4 page turns={read}, elapsed={:?}",
+            now.elapsed()
+        );
+        assert!(
+            read < size / 2,
+            "Page turns re-read {read} bytes of a {size} byte archive"
+        );
+    }
+
+    #[test]
+    fn unrelated_page_change_with_restored_mtime_invalidates_old_archive() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("changed.cbz");
+        write_archive(
+            &path,
+            &[
+                ("01.png", png(b"unchanged")),
+                ("02.png", png(&vec![3; 8 * HASH_BUFFER_BYTES])),
+            ],
+        );
+        let session = prepared_session(root.path(), &path, ResourceType::ComicArchive);
+        let provider = LocalComicPageProvider::new();
+        let prepared = provider.inspect(&session).unwrap();
+        let modified = path.metadata().unwrap().modified().unwrap();
+        let mut file = File::options().write(true).open(&path).unwrap();
+        file.seek(SeekFrom::Start(3 * HASH_BUFFER_BYTES as u64))
+            .unwrap();
+        file.write_all(&[7]).unwrap();
+        file.set_modified(modified).unwrap();
+        drop(file);
+        assert_eq!(
+            provider
+                .read_page(&session, &prepared[0])
+                .err()
+                .expect("archive changed")
+                .code()
+                .as_str(),
+            "RESOURCE_UNAVAILABLE"
+        );
+    }
+
+    #[test]
     fn archive_snapshot_rejects_same_size_replacement_and_truncated_directory() {
         let dir = tempfile::tempdir().unwrap();
         let archive = dir.path().join("chapter.cbz");
@@ -918,6 +1084,9 @@ mod tests {
         let file = File::options().write(true).open(&truncated).unwrap();
         let size = file.metadata().unwrap().len();
         file.set_len(size - 5).unwrap();
+        // Release the writer so this specifically tests ZIP parsing. Windows
+        // intentionally refuses a shared session read while a writer exists.
+        drop(file);
         let truncated_session =
             prepared_session(dir.path(), &truncated, ResourceType::ComicArchive);
         assert_eq!(
@@ -927,6 +1096,39 @@ mod tests {
                 .code()
                 .as_str(),
             "FORMAT_UNSUPPORTED"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_archive_is_unavailable_while_open_for_writing_and_readable_after_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("文件占用 测试.cbz");
+        let expected = png(b"unchanged");
+        write_archive(&path, &[("page1.png", expected.clone())]);
+        let session = prepared_session(dir.path(), &path, ResourceType::ComicArchive);
+        let provider = LocalComicPageProvider::new();
+        let pages = provider.inspect(&session).unwrap();
+        let writer = File::options().write(true).open(&path).unwrap();
+        assert_eq!(
+            provider.inspect(&session).unwrap_err().code().as_str(),
+            "RESOURCE_UNAVAILABLE"
+        );
+        assert_eq!(
+            provider
+                .read_page(&session, &pages[0])
+                .err()
+                .expect("active writer must prevent page reads")
+                .code()
+                .as_str(),
+            "RESOURCE_UNAVAILABLE"
+        );
+        drop(writer);
+        let fresh = provider.inspect(&session).unwrap();
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(
+            provider.read_page(&session, &fresh[0]).unwrap().bytes,
+            expected
         );
     }
 

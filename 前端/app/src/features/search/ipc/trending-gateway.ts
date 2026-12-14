@@ -4,6 +4,9 @@ import type { TrendingBoardsDto, TrendingItemDto } from "@/lib/ipc/generated/wir
 
 const BROWSER_MOCK_TRENDING: TrendingBoardsDto = {
   schemaVersion: 1,
+  staleCache: false,
+  lastRefreshedAt: null,
+  refreshWarning: null,
   boards: [
     {
       boardId: "anime",
@@ -101,6 +104,9 @@ export function normalizeTrendingBoards(value: unknown): TrendingBoardsDto {
   }
   return {
     schemaVersion: 1,
+    staleCache: value.staleCache,
+    lastRefreshedAt: value.lastRefreshedAt,
+    refreshWarning: value.refreshWarning,
     boards: value.boards.map((board) => ({
       ...board,
       items: board.items.map((item) => ({
@@ -120,6 +126,9 @@ function isTrendingBoards(value: unknown): value is TrendingBoardsDto {
   if (typeof value !== "object" || value === null) return false
   const root = value as Record<string, unknown>
   if (root.schemaVersion !== 1 || !Array.isArray(root.boards)) return false
+  if (typeof root.staleCache !== "boolean"
+    || (root.lastRefreshedAt !== null && (!Number.isSafeInteger(root.lastRefreshedAt) || (root.lastRefreshedAt as number) < 0))
+    || (root.refreshWarning !== null && typeof root.refreshWarning !== "string")) return false
   return root.boards.every((board) => {
     if (typeof board !== "object" || board === null) return false
     const record = board as Record<string, unknown>

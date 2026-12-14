@@ -42,3 +42,38 @@ it("offers safe management for a confirmed missing copy without pretending a tem
   expect(screen.getByText(/暂无法确认离线文件/)).toBeTruthy()
   expect(screen.queryByText(/当前离线文件缺失/)).toBeNull()
 })
+
+it("labels cancelled batches and mixed terminal outcomes without suggesting work is ongoing", () => {
+  const one = download("取消文档一", "cancelled")
+  const two = download("取消文档二", "cancelled")
+  const view = render(<DownloadBatchItem batchId="b" title="终态批次" tasks={[one, two]} />)
+  expect(screen.getByText("全部已取消")).toBeTruthy()
+  expect(screen.queryByText(/%|正在处理/)).toBeNull()
+  view.rerender(<DownloadBatchItem batchId="b" title="终态批次" tasks={[
+    one, download("未完成", "failed"), download("已经完成", "completed"),
+  ]} />)
+  expect(screen.getByText("1 已完成 · 1 失败 · 1 已取消")).toBeTruthy()
+  expect(screen.queryByText(/正在处理/)).toBeNull()
+})
+
+it("does not report a batch as fully available when a completed copy is missing", () => {
+  render(<DownloadBatchItem batchId="b" title="离线检查" tasks={[
+    download("原文件", "completed"), download("找不到的副本", "completed", "missing"),
+  ]} />)
+  expect(screen.getByText("1 已完成 · 1 离线副本需检查")).toBeTruthy()
+  expect(screen.queryByText("全部完成")).toBeNull()
+})
+
+it("does not restore an older show-all override after the set of matches changes and returns", () => {
+  const a = download("第一本", "failed"), b = download("第二本", "completed")
+  const batch = (matches: DownloadTaskDto[]) => <DownloadBatchItem batchId="b" title="切换筛选"
+    tasks={[a, b]} matchingTasks={matches} />
+  const view = render(batch([a]))
+  fireEvent.click(screen.getByText("匹配 1 项 · 全批 2 项"))
+  fireEvent.click(screen.getByRole("button", { name: "查看全批子任务" }))
+  expect(screen.getByText(b.title)).toBeTruthy()
+  view.rerender(batch([b]))
+  expect(screen.queryByText(a.title)).toBeNull()
+  view.rerender(batch([a]))
+  expect(screen.queryByText(b.title)).toBeNull()
+})

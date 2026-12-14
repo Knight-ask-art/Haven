@@ -29,6 +29,7 @@ import "./search-results.css"
 
 type ResultFilter = SearchCategory
 type SortMode = "relevance" | "year" | "rating"
+let nextOnlineAuthorizationId = 0
 
 const FILTER_OPTIONS: Array<{ id: ResultFilter; label: string }> = [
   { id: "all", label: "全部" },
@@ -55,6 +56,12 @@ export function SearchPage() {
   const submittedQuery = queryParam.trim()
   const hasSubmittedQuery = submittedQuery.length > 0
   const [searchValue, setSearchValue] = useState(queryParam)
+  // Only an explicit submission with the box checked authorizes that query. A deep
+  // link or browser history restore never grants permission to send it.
+  const [searchOnline, setSearchOnline] = useState(false)
+  const searchScope = searchOnline ? "搜索媒体库和已启用的在线来源" : "搜索本地媒体库"
+  const [authorizedOnlineQuery, setAuthorizedOnlineQuery] = useState<string | null>(null)
+  const [onlineAuthorizationId, setOnlineAuthorizationId] = useState(0)
   const searchInputTooLong = Array.from(searchValue.trim()).length > 200
   const searchRuntimeState = resolveSearchRuntimeState(clientMode, submittedQuery)
   const localMode = searchRuntimeState === "ready_empty" || searchRuntimeState === "ready_query"
@@ -69,14 +76,13 @@ export function SearchPage() {
   const historyGeneration = useRef(0)
   const historyWriteQueue = useRef<Promise<unknown>>(Promise.resolve())
   const [historyActionError, setHistoryActionError] = useState<{ term?: string } | null>(null)
+  const [historyRecordError, setHistoryRecordError] = useState<string | null>(null)
   const [filterType, setFilterType] = useState<ResultFilter>(() => parseFilter(categoryParam))
   const [sortMode, setSortMode] = useState<SortMode>(() => parseSort(sortParam))
   const [localStatus, setLocalStatus] = useState<LocalSearchStatus>("idle")
   const [localResults, setLocalResults] = useState<LocalSearchResult[]>([])
   const [localErrorMessage, setLocalErrorMessage] = useState<string | null>(null)
   const [retryRevision, setRetryRevision] = useState(0)
-  // 来源搜索专用的重试信号：只有同关键词的显式提交才递增，与本地检索的
-  // retryRevision 保持独立，本地重试不会重启来源搜索。
   const [sourceRetryRevision, setSourceRetryRevision] = useState(0)
   // 输入法组合态由 SearchBar 上报：组词中不提交、不响应 Enter/Escape。
   const [isComposing, setIsComposing] = useState(false)
@@ -160,7 +166,8 @@ export function SearchPage() {
       })
       .catch((error: unknown) => {
         if (controller.signal.aborted) return
-        setLocalResults([])
+        if (isLocalSearchPageError(error)) setLocalResults(error.partialResults)
+        else setLocalResults([])
         setLocalErrorMessage(error instanceof HavenError ? error.dto.userMessage : "本地媒体库暂时不可用，请稍后重试。")
         setLocalStatus("error")
       })
@@ -171,7 +178,13 @@ export function SearchPage() {
   // 外部来源查询只由明确提交触发，输入过程只更新草稿与历史联想。
   // 清空输入、按 Escape、按清除按钮必须同一语义：同时移除 URL 的 q，
   // 否则输入框已空但旧提交结果与发现区会同时出现。
+  const revokeOnlineQuery = () => {
+    setAuthorizedOnlineQuery(null)
+    setOnlineAuthorizationId(0)
+  }
+
   const clearSubmittedQuery = () => {
+    revokeOnlineQuery()
     setSearchParams(
       (prev) => {
         if (!prev.has("q")) return prev
@@ -195,9 +208,12 @@ export function SearchPage() {
   }
   const recordHistory = (term: string) => {
     const version = ++historyGeneration.current
-    void enqueueHistoryMutation(() => recordSearchHistory(term)).then((terms) => { if (historyGeneration.current === version) setHistory(terms) }).catch(() => undefined)
+    setHistoryRecordError(null)
+    void enqueueHistoryMutation(() => recordSearchHistory(term))
+      .then((terms) => { if (historyGeneration.current === version) { setHistory(terms); setHistoryRecordError(null) } })
+      .catch(() => { if (historyGeneration.current === version) setHistoryRecordError(term) })
   }
-  const commitSearch = (value: string) => {
+  const commitSearch = (value: string, allowOnline = true) => {
     const trimmed = value.trim()
     if (!trimmed) {
       clearSearch()
@@ -205,6 +221,8 @@ export function SearchPage() {
     }
     if (clientMode === "unavailable") return
     if (Array.from(trimmed).length > 200) return
+    setAuthorizedOnlineQuery(allowOnline && searchOnline ? trimmed : null)
+    setOnlineAuthorizationId(allowOnline && searchOnline ? ++nextOnlineAuthorizationId : 0)
     // 设置读取完成前不产生隐式写入，避免用户在冷启动窗口中绕过已关闭的搜索历史开关。
     if (historyLoaded && historyEnabled) {
       recordHistory(trimmed)
@@ -218,12 +236,14 @@ export function SearchPage() {
       },
       { replace: true }
     )
-    // 同词显式重搜也要重新读本地库；来源重试信号仍由来源自己的忙碌状态裁决。
-    // 关键词变化时由 query 变化驱动，不能再叠加信号（防抖提交时 URL 尚未更新，
-    // 也不能发信号）。进行中的来源搜索会忽略该信号（见 SourceCandidates 的忙碌判定）。
+    // 同词显式重搜也要重新读取本地库。只有已授权的来源搜索才收到重试脉冲；
+    // SourceCandidates 会在仍忙碌时消费并忽略它。
     if (trimmed === submittedQuery) {
-      setRetryRevision((current) => current + 1)
-      setSourceRetryRevision((current) => current + 1)
+      const repeatAuthorizedSearch = allowOnline && searchOnline && authorizedOnlineQuery === trimmed
+      if ((repeatAuthorizedSearch || !searchOnline) && (localStatus === "success" || localStatus === "error")) {
+        setRetryRevision((current) => current + 1)
+      }
+      if (repeatAuthorizedSearch) setSourceRetryRevision((current) => current + 1)
     }
   }
 
@@ -242,11 +262,12 @@ export function SearchPage() {
 
   const handleItemClick = (item: string) => {
     setSearchValue(item)
-    commitSearch(item)
+    commitSearch(item, false)
   }
 
   const openBoardItem = (title: string, category: ContentCategory) => {
     const trimmed = title.trim()
+    revokeOnlineQuery()
     setSearchValue(trimmed)
     if (historyLoaded && historyEnabled) recordHistory(trimmed)
     setSearchParams((previous) => {
@@ -263,6 +284,7 @@ export function SearchPage() {
   }
 
   const changeFilterType = (next: ResultFilter) => {
+    revokeOnlineQuery()
     updateSearchParam(searchParams, setSearchParams, "category", next, "all")
   }
 
@@ -305,7 +327,7 @@ export function SearchPage() {
     cancelSuggestHide()
     setShowSuggest(false)
     setSearchValue(item)
-    commitSearch(item)
+    commitSearch(item, false)
   }
 
   useEffect(() => () => {
@@ -340,6 +362,7 @@ export function SearchPage() {
             <option value="periodical">报刊</option>
           </select>}
           value={searchValue}
+          ariaLabel="搜索媒体库"
           onChange={(e) => handleSearchValueChange(e.target.value)}
           onCompositionChange={(composing, value) => {
             setIsComposing(composing)
@@ -358,9 +381,15 @@ export function SearchPage() {
             setShowSuggest(true)
           }}
           disabled={clientMode === "unavailable"}
-          placeholder={clientMode === "unavailable" ? "搜索服务未启用" : "搜索媒体库和已启用的在线来源"}
+          placeholder={clientMode === "unavailable" ? "搜索服务未启用" : searchScope}
         />
-        {clientMode !== "unavailable" && <p className="mt-1 px-6 text-xs text-muted-foreground">{clientMode === "mock" ? "浏览器预览只演示检索流程，不会向在线来源发送搜索词。" : "提交后，搜索词也会发送给已启用的在线来源。"}</p>}
+        {clientMode !== "unavailable" && <label className="mt-2 flex min-h-9 w-fit cursor-pointer items-center gap-2 px-6 text-sm text-foreground">
+          <input type="checkbox" className="h-4 w-4 accent-primary" checked={searchOnline} onChange={(event) => {
+            setSearchOnline(event.target.checked)
+            if (!event.target.checked) revokeOnlineQuery()
+          }} />
+          同时搜索在线来源
+        </label>}
         {searchInputTooLong && <p role="alert" className="mt-2 px-6 text-sm text-destructive">搜索词过长，请缩短到 200 个字符以内。</p>}
         {historyLoadFailed && (
           <div role="alert" className="mt-2 flex items-center gap-3 px-6 text-xs text-muted-foreground">
@@ -376,6 +405,12 @@ export function SearchPage() {
             >
               重试
             </button>
+          </div>
+        )}
+        {historyRecordError !== null && (
+          <div role="alert" className="mt-2 flex items-center gap-3 px-6 text-xs text-muted-foreground">
+            <span>本地搜索历史未能保存，搜索结果不受影响。</span>
+            <button type="button" onClick={() => recordHistory(historyRecordError)} className="font-semibold text-primary">重试保存</button>
           </div>
         )}
         {showSuggest && suggestItems.length > 0 && (
@@ -423,14 +458,14 @@ export function SearchPage() {
         <button type="button" disabled={historyBusy} onClick={() => void changeHistory(historyActionError.term)} className="font-semibold underline disabled:opacity-40">重试删除</button>
       </p>}
       {clientMode === "tauri" && searchRuntimeState === "ready_empty" && historyLoaded && history.length === 0 && (
-        <LocalSearchEmpty />
+        <LocalSearchEmpty scope={searchScope} online={searchOnline} />
       )}
       {searchValue.trim() === "" && filterType !== "periodical" && (
         <TrendingBoardsFromBackend category={filterType} onOpenItem={openBoardItem} />
       )}
       {searchValue.trim() === "" && filterType === "periodical" && <div className="mx-auto w-full max-w-5xl rounded-[16px] border border-border p-[24px]">
         <p className="font-semibold">搜索{FILTER_OPTIONS.find((option) => option.id === filterType)?.label}</p>
-        <p className="mt-[8px] text-sm text-muted-foreground">输入作品名称，按 Enter 或点击搜索，查询媒体库与已启用来源。</p>
+        <p className="mt-[8px] text-sm text-muted-foreground">输入作品名称，按 Enter 或点击搜索，{searchScope}。</p>
       </div>}
 
       {searchRuntimeState === "ready_query" && (
@@ -460,6 +495,8 @@ export function SearchPage() {
           query={submittedQuery}
           category={filterType}
           retryRevision={sourceRetryRevision}
+          enabled={authorizedOnlineQuery === submittedQuery}
+          authorizationId={onlineAuthorizationId}
         />
       )}
     </div>
@@ -495,14 +532,14 @@ function TrendingBoardsFromBackend({ category, onOpenItem }: { category: SearchC
     return (
       <section className="w-full flex flex-col gap-6 max-w-[1600px] mx-auto">
         <h2 className="text-xl font-bold tracking-tight">热门排行</h2>
-        <p className="text-xs text-muted-foreground">{error?.dto.userMessage ?? "暂无热榜数据"}</p>
+        <p className="text-xs text-muted-foreground">{error ? "暂无可用热榜，网络恢复后可重试" : "暂无已保存的热榜"}</p>
         <button
           type="button"
           onClick={retry}
           disabled={Boolean(retryAvailableAt && retryAvailableAt > Date.now())}
           className="self-start rounded-full border border-border/60 px-3 py-1.5 text-xs font-semibold text-muted-foreground disabled:cursor-not-allowed disabled:opacity-50"
         >
-          {retryAvailableAt && retryAvailableAt > Date.now() ? "稍后重试" : "重试"}
+          {retryAvailableAt && retryAvailableAt > Date.now() ? "稍后重试" : status === "error" ? "重试" : "在线加载热榜"}
         </button>
       </section>
     )
@@ -510,23 +547,25 @@ function TrendingBoardsFromBackend({ category, onOpenItem }: { category: SearchC
 
   return (
     <section className="w-full flex flex-col gap-6 max-w-[1600px] mx-auto">
-      <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center gap-2">
         <h2 className="text-xl font-bold tracking-tight">热门排行</h2>
         {refreshing && <span className="text-xs font-normal text-muted-foreground">正在更新</span>}
+        {boards?.lastRefreshedAt != null && <span className="text-xs text-muted-foreground">上次更新：{new Date(boards.lastRefreshedAt).toLocaleString()}</span>}
+        {status !== "refreshing" && <button
+          type="button"
+          onClick={retry}
+          disabled={Boolean(retryAvailableAt && retryAvailableAt > Date.now())}
+          className="rounded-full border border-border/60 px-3 py-1.5 text-xs font-semibold text-muted-foreground disabled:cursor-not-allowed disabled:opacity-50"
+        >
+          {retryAvailableAt && retryAvailableAt > Date.now() ? "稍后重试" : status === "error" ? "重试" : "联网更新热榜"}
+        </button>}
       </div>
       {status === "error" && (
         <div className="flex flex-wrap items-center gap-2">
-          <p role="status" className="text-xs text-muted-foreground">未能更新热榜，仍显示上次保存的榜单。</p>
-          <button
-            type="button"
-            onClick={retry}
-            disabled={Boolean(retryAvailableAt && retryAvailableAt > Date.now())}
-            className="rounded-full border border-border/60 px-3 py-1.5 text-xs font-semibold text-muted-foreground disabled:cursor-not-allowed disabled:opacity-50"
-          >
-            {retryAvailableAt && retryAvailableAt > Date.now() ? "稍后重试" : "重试"}
-          </button>
+          <p role="status" className="text-xs text-muted-foreground">{boards?.refreshWarning ?? "未能更新热榜，仍显示上次保存的榜单。"}</p>
         </div>
       )}
+      {boards?.staleCache && status !== "error" && <p role="status" className="text-xs text-muted-foreground">当前显示已保存的旧榜单。</p>}
       <div className={`search-trending-grid${visibleBoards.length === 1 ? " search-trending-grid--single" : ""}`}>
         {visibleBoards.map((board) => (
           <TrendingBoard
@@ -561,12 +600,16 @@ function SearchUnavailable({ state }: { state: "unavailable_empty" | "unavailabl
   )
 }
 
-function LocalSearchEmpty() {
+function LocalSearchEmpty({ scope, online }: { scope: string; online: boolean }) {
   return (
     <section className="mx-auto flex min-h-[256px] w-full max-w-[1200px] flex-col items-center justify-center text-center">
       <Search className="h-8 w-8 text-muted-foreground" aria-hidden="true" />
-      <p className="mt-[16px] text-sm font-semibold text-foreground">搜索媒体库和已启用的在线来源</p>
-      <p className="mt-[8px] text-xs text-muted-foreground">提交后会将搜索词发给已启用的在线来源。</p>
+      <p className="mt-[16px] text-sm font-semibold text-foreground">{scope}</p>
+      <p className="mt-[8px] text-xs text-muted-foreground">
+        {online
+          ? "按 Enter 或点击搜索后，搜索词会发送给已启用的在线来源。"
+          : "搜索词仅在本机使用。勾选“同时搜索在线来源”并提交后，才会发送给已启用的在线来源。"}
+      </p>
     </section>
   )
 }
@@ -631,7 +674,7 @@ function LocalSearchResults({
           <p className="mt-[8px] text-xs">可以尝试作品原名、更短的关键词或其他分类。</p>
         </div>
       )}
-      {status === "success" && sortedItems.length > 0 && (
+      {(status === "success" || status === "error") && sortedItems.length > 0 && (
         <div className="search-results__grid">
           {sortedItems.map((item) => (
             <LocalSearchResultCard key={item.id} item={item} onOpen={onOpen} />
@@ -644,6 +687,12 @@ function LocalSearchResults({
 
 function parseFilter(value: string | null): ResultFilter {
   return FILTER_OPTIONS.some((option) => option.id === value) ? value as ResultFilter : "all"
+}
+
+function isLocalSearchPageError(error: unknown): error is Error & { partialResults: LocalSearchResult[] } {
+  return error instanceof Error
+    && "partialResults" in error
+    && Array.isArray((error as Error & { partialResults?: unknown }).partialResults)
 }
 
 function parseSort(value: string | null): SortMode {
@@ -697,7 +746,7 @@ function SearchResultHeader({
           {preview && <span className="search-results__preview-label">浏览器预览 · 示例数据</span>}
         </div>
         <h1>“{query}”</h1>
-        <p>先查看本地媒体库，再发现已启用来源中的内容。</p>
+        <p>默认只搜索本地媒体库；勾选“同时搜索在线来源”并提交，才会查询已启用的外部来源。</p>
       </div>
       <div className="search-results__toolbar">
         <div className="search-results__filters" role="group" aria-label="搜索结果分类">

@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
+import { useCallback, useEffect, useRef } from "react"
 import { MemoryRouter, Route, Routes, useLocation } from "react-router"
 import { afterEach, beforeEach, expect, it, vi } from "vitest"
 
@@ -17,6 +18,7 @@ const ipc = vi.hoisted(() => ({
   priorProgress: new Map<string, { completion: "completed" | "in_progress" | "not_started"; positionMs: number }>(),
   retry: vi.fn(),
   barrier: vi.fn(),
+  releasePromises: [] as Promise<void>[],
   save: vi.fn<(request: ProgressSaveRequest) => Promise<ProgressSaveResult>>(),
   settingsGet: vi.fn<(section: string) => Promise<SettingsSnapshot>>(),
   push: vi.fn<(_notice: NoticeInput) => string>(() => "notice"),
@@ -25,6 +27,15 @@ const ipc = vi.hoisted(() => ({
 
 vi.mock("@/features/session/useMediaSession", () => ({
   useMediaSession: (mediaItemId: string) => {
+    const releaseBarrier = useRef<(() => Promise<void>) | null>(null)
+    const registerReleaseBarrier = useCallback((barrier: (() => Promise<void>) | null) => {
+      releaseBarrier.current = barrier
+      ipc.barrier(barrier)
+    }, [])
+    useEffect(() => () => {
+      const release = releaseBarrier.current
+      if (release) ipc.releasePromises.push(release())
+    }, [])
     if (!ipc.states.has(mediaItemId)) {
       const prior = ipc.priorProgress.get(mediaItemId) ?? { completion: "in_progress", positionMs: 30_000 }
       ipc.states.set(mediaItemId, { status: "ready", session: {
@@ -38,7 +49,7 @@ vi.mock("@/features/session/useMediaSession", () => ({
         },
       } })
     }
-    return { state: ipc.states.get(mediaItemId), retry: ipc.retry, registerReleaseBarrier: ipc.barrier }
+    return { state: ipc.states.get(mediaItemId), retry: ipc.retry, registerReleaseBarrier }
   },
 }))
 vi.mock("@/lib/ipc/runtime", async (original) => ({
@@ -116,6 +127,7 @@ async function end(video: HTMLVideoElement) {
 function route() { return screen.getByTestId("route").textContent }
 
 beforeEach(() => {
+  ipc.releasePromises = []
   ipc.states.clear()
   ipc.priorProgress.clear()
   ipc.push.mockClear()
@@ -127,7 +139,11 @@ beforeEach(() => {
   vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => {})
   vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue()
 })
-afterEach(() => { cleanup(); vi.restoreAllMocks() })
+afterEach(async () => {
+  cleanup()
+  await Promise.all(ipc.releasePromises.splice(0))
+  vi.restoreAllMocks()
+})
 
 it("does not seek to saved progress when the playback settings IPC fails", async () => {
   ipc.settingsGet.mockRejectedValueOnce(new Error("synthetic read failure"))
@@ -137,6 +153,64 @@ it("does not seek to saved progress when the playback settings IPC fails", async
   expect(video.currentTime).toBe(0)
   fireEvent.keyDown(window, { key: "ArrowRight", code: "ArrowRight" })
   expect(video.currentTime).toBe(5)
+})
+
+it("warns with a generic notice when a user initiated play or fullscreen action fails", async () => {
+  const { container } = await show()
+  const video = loadMetadata(container)
+  vi.mocked(video.play).mockRejectedValueOnce(new Error("private decoder detail"))
+  fireEvent.click(screen.getByRole("button", { name: "播放" }))
+  await waitFor(() => expect(ipc.push).toHaveBeenCalledWith(expect.objectContaining({
+    title: "无法开始播放", message: "请检查当前片源后重试。",
+  })))
+  expect(JSON.stringify(ipc.push.mock.calls)).not.toContain("private decoder detail")
+
+  const rejectFullscreen = vi.fn().mockRejectedValue(new Error("private fullscreen detail"))
+  Object.defineProperty(container.querySelector(".w-screen"), "requestFullscreen", { configurable: true, value: rejectFullscreen })
+  fireEvent.click(screen.getByRole("button", { name: "全屏" }))
+  await waitFor(() => expect(ipc.push).toHaveBeenCalledWith(expect.objectContaining({ title: "无法进入全屏" })))
+  expect(JSON.stringify(ipc.push.mock.calls)).not.toContain("private fullscreen detail")
+})
+
+it("reports a missing fullscreen API and an exit rejection with a usable escape path", async () => {
+  const { container } = await show()
+  const target = container.querySelector(".w-screen")!
+  Object.defineProperty(target, "requestFullscreen", { configurable: true, value: undefined })
+  fireEvent.click(screen.getByRole("button", { name: "全屏" }))
+  await waitFor(() => expect(ipc.push).toHaveBeenCalledWith(expect.objectContaining({ title: "无法进入全屏" })))
+  const original = Object.getOwnPropertyDescriptor(document, "fullscreenElement")
+  const exit = Object.getOwnPropertyDescriptor(document, "exitFullscreen")
+  try {
+    Object.defineProperty(document, "fullscreenElement", { configurable: true, value: target })
+    Object.defineProperty(document, "exitFullscreen", { configurable: true, value: vi.fn().mockRejectedValue(new Error("private")) })
+    fireEvent(document, new Event("fullscreenchange"))
+    fireEvent.click(screen.getByRole("button", { name: "退出全屏" }))
+    await waitFor(() => expect(ipc.push).toHaveBeenCalledWith(expect.objectContaining({
+      title: "无法退出全屏", message: expect.stringContaining("Esc"),
+    })))
+    expect(JSON.stringify(ipc.push.mock.calls)).not.toContain("private")
+  } finally {
+    if (original) Object.defineProperty(document, "fullscreenElement", original)
+    else Reflect.deleteProperty(document, "fullscreenElement")
+    if (exit) Object.defineProperty(document, "exitFullscreen", exit)
+    else Reflect.deleteProperty(document, "exitFullscreen")
+  }
+})
+
+it("ignores cancelled playback and late fullscreen failures from a closed player", async () => {
+  const { container, unmount } = await show()
+  const video = loadMetadata(container)
+  vi.mocked(video.play).mockRejectedValueOnce(new DOMException("cancelled", "AbortError"))
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "播放" })) })
+  let reject!: (error: Error) => void
+  const pending = new Promise<void>((_, fail) => { reject = fail })
+  const request = vi.fn(() => pending)
+  Object.defineProperty(container.querySelector(".w-screen"), "requestFullscreen", { configurable: true, value: request })
+  fireEvent.click(screen.getByRole("button", { name: "全屏" }))
+  expect(request).toHaveBeenCalledOnce()
+  unmount()
+  await act(async () => { reject(new Error("closed")) })
+  expect(ipc.push).not.toHaveBeenCalledWith(expect.objectContaining({ title: expect.stringMatching(/无法开始播放|无法进入全屏/) }))
 })
 
 it("saves completed playback but does not advance when the settings IPC fails", async () => {

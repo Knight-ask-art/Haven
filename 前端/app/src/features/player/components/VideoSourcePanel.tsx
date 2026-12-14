@@ -96,6 +96,6 @@ export function VideoSourcePanel({ title, year, controls, onClose }: { title: st
       {controls.openSourceSettings && <button type="button" onClick={controls.openSourceSettings} className={actionClass}>管理来源</button>}
       {controls.openEdition && (controls.knownEditions ?? controls.sources).filter((source) => source.editionId !== controls.currentEditionId && (source.sourceReference || controls.sources.some((candidate) => candidate.editionId === source.editionId))).map((source) => <button key={source.editionId} type="button" onClick={() => controls.openEdition?.(source.editionId)} className={cn(actionClass, "h-auto min-h-[36px] max-w-full whitespace-normal [overflow-wrap:anywhere] py-[8px] text-left")}>查看{source.subtitle ?? "备选来源"}选集</button>)}
     </div>}
-    <p className="mt-[16px] border-t border-neutral-200 pt-[16px] text-[12px] text-neutral-500 dark:border-neutral-700 dark:text-neutral-400">切换后保留播放位置</p>
+    <p className="mt-[16px] border-t border-neutral-200 pt-[16px] text-[12px] text-neutral-500 dark:border-neutral-700 dark:text-neutral-400">切换时会尝试保留已确认的播放位置。</p>
   </section>
 }
