@@ -300,6 +300,7 @@ def main():
         native = Desktop(backend='uia').window(process=application_process.pid, title='栖阅 Haven')
         native.wait('visible', timeout=15)
         def activate_window():
+            from ctypes import wintypes
             user32=ctypes.windll.user32
             user32.GetForegroundWindow.restype=ctypes.c_void_p
             user32.SetForegroundWindow.argtypes=[ctypes.c_void_p]
@@ -336,9 +337,48 @@ def main():
                     for other in reversed(attached):
                         user32.AttachThreadInput(thread,other,False)
                 current=user32.GetForegroundWindow()
+            # Click an unobstructed title bar, as a user would. Never send a
+            # click to the underlying application, the desktop or a shell modal.
+            user32.WindowFromPoint.argtypes = [wintypes.POINT]
+            user32.WindowFromPoint.restype = wintypes.HWND
+            user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+            user32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+            user32.SendMessageW.restype = wintypes.LPARAM
+            def window_class(hwnd):
+                name = ctypes.create_unicode_buffer(128)
+                if hwnd:
+                    user32.GetClassNameW(hwnd, name, len(name))
+                return name.value
+            bounds = native.rectangle()
+            x, y = bounds.left + bounds.width() // 2, bounds.top + 14
+            point = wintypes.POINT(x, y)
+            owner = user32.WindowFromPoint(point)
+            if current != native.handle and owner == native.handle:
+                hit = user32.SendMessageW(native.handle, 0x0084, 0, (y & 65535) << 16 | (x & 65535))
+                if hit == 2 and user32.WindowFromPoint(point) == native.handle:  # HTCAPTION
+                    from pywinauto import mouse
+                    mouse.click(coords=(x, y))
+                    time.sleep(.2)
+                    current = user32.GetForegroundWindow()
+            foreground_pid = ctypes.c_uint()
+            if current:
+                user32.GetWindowThreadProcessId(current, ctypes.byref(foreground_pid))
+            process_name = None
+            if current:
+                try:
+                    import win32process, win32api
+                    process = win32api.OpenProcess(0x1000, False, foreground_pid.value)
+                    try:
+                        process_name = Path(win32process.QueryFullProcessImageName(process, 0)).name
+                    finally:
+                        process.Close()
+                except Exception:
+                    process_name = None
             session=ctypes.c_uint()
             ctypes.windll.kernel32.ProcessIdToSessionId(os.getpid(),ctypes.byref(session))
             report['nativeForeground']={'applicationHandle':native.handle,'foregroundHandle':current,
+                'foregroundClass':window_class(current),'foregroundProcess':process_name,
+                'titleOwnerClass':window_class(owner),'titleBarVisible':owner == native.handle,
                 'processSession':session.value,'activeConsoleSession':ctypes.windll.kernel32.WTSGetActiveConsoleSessionId()}
             return current == native.handle
 
