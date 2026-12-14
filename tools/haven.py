@@ -696,12 +696,9 @@ class CliParser(argparse.ArgumentParser):
         raise ParseFailure(message)
 
 
-def main(argv=None, *, root=ROOT):
-    tokens = list(sys.argv[1:] if argv is None else argv)
-    parser=CliParser(prog="haven",description=__doc__,allow_abbrev=False)
-    parser.add_argument("--version",action="store_true",help="测试 CLI 与源码中的 Haven 版本")
-    sub=parser.add_subparsers(dest="cmd")
-    library = sub.add_parser("library", help="SQLite 媒体库快照操作", allow_abbrev=False)
+def add_library_parser(subparsers):
+    """Register the shared v2 library command tree on an argparse subparser set."""
+    library = subparsers.add_parser("library", help="SQLite 媒体库快照操作", allow_abbrev=False)
     library_sub = library.add_subparsers(dest="library_cmd", required=True)
     backup = library_sub.add_parser("backup", help="创建在线 SQLite 单文件快照", allow_abbrev=False)
     backup.add_argument("--database", required=True, type=Path)
@@ -716,6 +713,104 @@ def main(argv=None, *, root=ROOT):
     restore.add_argument("--database", required=True, type=Path)
     restore.add_argument("--sha256", required=True, help="必须匹配快照 SHA-256")
     restore.add_argument("--json", action="store_true")
+    return library
+
+
+def library_result(args, root: Path) -> dict:
+    """Execute one parsed library command and return the public CLI v2 result."""
+    data = {"schemaVersion": SCHEMA, "cliVersion": 2, "command": "library",
+            "operation": args.library_cmd, "status": "failed", "exitCode": 1}
+    try:
+        if args.library_cmd == "backup":
+            facts = library_backup(args.database, args.output, root)
+        elif args.library_cmd == "verify":
+            if args.sha256 and not re.fullmatch(r"[0-9a-fA-F]{64}", args.sha256):
+                raise ValueError("SHA-256 must contain 64 hexadecimal characters")
+            facts = library_verify(args.snapshot, args.sha256.lower() if args.sha256 else None, root)
+        elif args.library_cmd == "restore":
+            if not re.fullmatch(r"[0-9a-fA-F]{64}", args.sha256):
+                raise ValueError("SHA-256 must contain 64 hexadecimal characters")
+            facts = library_restore(args.snapshot, args.database, args.sha256.lower(), root)
+        else:
+            raise ValueError("unsupported library operation")
+        data.update(status="passed", exitCode=0, **facts)
+    except (OSError, sqlite3.Error, ValueError, re.error) as error:
+        data["error"] = str(error)
+    return data
+
+
+def emit_library_result(data: dict, as_json: bool) -> int:
+    if as_json:
+        print(json.dumps(data, ensure_ascii=True))
+    elif data["status"] == "passed":
+        print(f"{data['operation']}: {data['status']} SHA-256 {data['sha256']}")
+    else:
+        print(f"{data['operation']}: {data['status']}: {data['error']}", file=sys.stderr)
+    return data["exitCode"]
+
+
+def invalid_arguments(parser, tokens, program: str, error: Exception) -> int:
+    if "--json" in tokens:
+        print(json.dumps({"schemaVersion": SCHEMA, "cliVersion": 2, "command": "usage", "status": "invalid",
+                          "phase": "arguments", "error": "invalid-arguments", "exitCode": 2}))
+    else:
+        parser.print_usage(file=sys.stderr)
+        print(f"{program}: {error}", file=sys.stderr)
+    return 2
+
+
+def library_package_failure(tokens, error: Exception) -> int:
+    """Report a damaged standalone package with the CLI v2 error envelope."""
+    message = "standalone library package invalid: " + str(error)
+    if "--json" in tokens:
+        print(json.dumps({"schemaVersion": SCHEMA, "cliVersion": 2, "command": "library",
+                          "operation": "package", "status": "failed", "phase": "package",
+                          "error": message, "exitCode": 1}, ensure_ascii=True))
+    else:
+        print("资料库 CLI 包校验失败：" + message, file=sys.stderr)
+    return 1
+
+
+def library_cli_main(argv=None, *, root: Path = ROOT, packaged_version: str | None = None) -> int:
+    """Dedicated library-only entrypoint using the same parser and v2 dispatch."""
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    parser = CliParser(
+        prog="haven-library",
+        description="Haven standalone local SQLite library snapshot tool. It only backs up, verifies, and restores library database files; it does not run Haven development suites or upgrade a database.",
+        epilog="Requires Python 3.11+. Example: python -I haven-library.pyz library backup --database LIBRARY.db --output LIBRARY.snapshot.db",
+        allow_abbrev=False,
+    )
+    parser.add_argument("--version", action="store_true", help="show the packaged Haven version")
+    sub = parser.add_subparsers(dest="cmd")
+    add_library_parser(sub)
+    try:
+        args = parser.parse_args(tokens)
+        if args.cmd and args.version:
+            raise ParseFailure("--version 不能与子命令同时使用")
+    except ParseFailure as error:
+        return invalid_arguments(parser, tokens, "haven-library", error)
+    if args.cmd is None:
+        if args.version:
+            version = packaged_version
+            if version is None:
+                try:
+                    version = pins(root)["haven"]
+                except (OSError, KeyError, TypeError, ValueError):
+                    print("无法读取源码版本。", file=sys.stderr)
+                    return 3
+            print(f"Haven library CLI {version}")
+            return 0
+        parser.print_help()
+        return 0
+    return emit_library_result(library_result(args, root), args.json)
+
+
+def main(argv=None, *, root=ROOT):
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    parser=CliParser(prog="haven",description=__doc__,allow_abbrev=False)
+    parser.add_argument("--version",action="store_true",help="测试 CLI 与源码中的 Haven 版本")
+    sub=parser.add_subparsers(dest="cmd")
+    add_library_parser(sub)
     for cmd,help_text in (("list","列出套件"),("doctor","检查所选套件的先决条件"),("test","运行所选套件（默认 smoke）")):
         sp=sub.add_parser(cmd,help=help_text,allow_abbrev=False)
         sp.add_argument("--json",action="store_true",help="stdout 仅输出一份 JSON；子进程日志在 stderr")
@@ -732,13 +827,7 @@ def main(argv=None, *, root=ROOT):
         if args.cmd and args.version:
             raise ParseFailure("--version 不能与子命令同时使用")
     except ParseFailure as error:
-        if "--json" in tokens:
-            print(json.dumps({"schemaVersion": SCHEMA, "cliVersion":2, "command":"usage", "status":"invalid",
-                              "phase":"arguments","error":"invalid-arguments","exitCode":2}))
-        else:
-            parser.print_usage(file=sys.stderr)
-            print(f"haven: {error}",file=sys.stderr)
-        return 2
+        return invalid_arguments(parser, tokens, "haven", error)
     if args.cmd is None:
         if args.version:
             try: v=pins(root)["haven"]
@@ -748,28 +837,7 @@ def main(argv=None, *, root=ROOT):
         parser.print_help();return 0
     common={"schemaVersion":SCHEMA,"cliVersion":2,"command":args.cmd}
     if args.cmd == "library":
-        data = {**common, "operation": args.library_cmd, "status": "failed", "exitCode": 1}
-        try:
-            if args.library_cmd == "backup":
-                facts = library_backup(args.database, args.output, root)
-            elif args.library_cmd == "verify":
-                if args.sha256 and not re.fullmatch(r"[0-9a-fA-F]{64}", args.sha256):
-                    raise ValueError("SHA-256 must contain 64 hexadecimal characters")
-                facts = library_verify(args.snapshot, args.sha256.lower() if args.sha256 else None, root)
-            else:
-                if not re.fullmatch(r"[0-9a-fA-F]{64}", args.sha256):
-                    raise ValueError("SHA-256 must contain 64 hexadecimal characters")
-                facts = library_restore(args.snapshot, args.database, args.sha256.lower(), root)
-            data.update(status="passed", exitCode=0, **facts)
-        except (OSError, sqlite3.Error, ValueError, re.error) as error:
-            data["error"] = str(error)
-        if args.json:
-            print(json.dumps(data, ensure_ascii=True))
-        elif data["status"] == "passed":
-            print(f"{args.library_cmd}: {data['status']} SHA-256 {data['sha256']}")
-        else:
-            print(f"{args.library_cmd}: {data['status']}: {data['error']}", file=sys.stderr)
-        return data["exitCode"]
+        return emit_library_result(library_result(args, root), args.json)
     if args.cmd=="list":
         emit({**common,"suites":[{"name":s,"description":d} for s,(d,_) in SUITES.items()]},args.json)
         return 0

@@ -11,6 +11,7 @@ import stat
 import tempfile
 import zipfile
 from pathlib import Path
+from pathlib import PurePosixPath
 
 ROOT = Path(__file__).resolve().parents[1]
 REGISTRY = Path("后端/crates/haven-infrastructure/src/db/migrations.rs")
@@ -24,117 +25,121 @@ REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 
 
 ENTRYPOINT = r'''from __future__ import annotations
-import argparse
-from contextlib import closing
 import hashlib
 import json
 import os
 from pathlib import Path
+from pathlib import PurePosixPath
 import re
-import sqlite3
 import sys
 import tempfile
-from importlib.resources import files
+import types
+import zipfile
 
-import haven
+REGISTRY_RE = re.compile(r'"([0-9]{3}_[a-z0-9_]+)"\s*,\s*include_str!\("../../../../migrations/([0-9]{3}_[a-z0-9_]+)\.sql"\)')
+MIGRATION_PREFIX = "haven_library_cli/resources/migrations/"
 
-def _load_resources(root):
-    package = files("haven_library_cli").joinpath("resources")
-    metadata = json.loads(package.joinpath("metadata.json").read_text("utf-8"))
+def _normalized_sha(data):
+    return hashlib.sha256(data.replace(b"\r\n", b"\n")).hexdigest()
+
+def _metadata(archive):
+    metadata = json.loads(archive.read("haven_library_cli/resources/metadata.json").decode("utf-8"))
     if not isinstance(metadata.get("packageVersion"), str) or not re.fullmatch(r"\d+\.\d+\.\d+", metadata["packageVersion"]):
         raise ValueError("embedded package version is malformed")
-    migration_names = []
-    for item in metadata.get("migrations", []):
-        name, expected = item.get("name"), item.get("sha256")
-        if not isinstance(name, str) or not re.fullmatch(r"[0-9]{3}_[a-z0-9_]+", name):
-            raise ValueError("embedded migration name is malformed")
-        if not isinstance(expected, str) or not re.fullmatch(r"[0-9a-f]{64}", expected):
+    for field in ("cliSha256", "registrySha256"):
+        if not isinstance(metadata.get(field), str) or not re.fullmatch(r"[0-9a-f]{64}", metadata[field]):
+            raise ValueError("embedded " + field + " is malformed")
+    migrations = metadata.get("migrations")
+    if not isinstance(migrations, list) or not migrations:
+        raise ValueError("embedded migration list is empty or malformed")
+    seen = set()
+    for item in migrations:
+        if not isinstance(item, dict):
+            raise ValueError("embedded migration entry is malformed")
+        name, digest = item.get("name"), item.get("sha256")
+        if not isinstance(name, str) or not re.fullmatch(r"[0-9]{3}_[a-z0-9_]+", name) or name in seen:
+            raise ValueError("embedded migration name is malformed or duplicated")
+        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
             raise ValueError("embedded migration hash is malformed")
-        sql = package.joinpath("migrations", name + ".sql").read_bytes()
-        if hashlib.sha256(sql.replace(b"\r\n", b"\n")).hexdigest() != expected:
+        seen.add(name)
+    return metadata
+
+def _read_bundle(bundle_path):
+    with zipfile.ZipFile(bundle_path, "r") as archive:
+        names = archive.namelist()
+        if len(names) != len(set(names)) or any(name.startswith("/") or ".." in PurePosixPath(name).parts or "\\" in name for name in names):
+            raise ValueError("bundle contains duplicate or unsafe paths")
+        metadata = _metadata(archive)
+        cli_source = archive.read("haven.py")
+        if _normalized_sha(cli_source) != metadata["cliSha256"]:
+            raise ValueError("embedded CLI source hash mismatch")
+        expected_names = {"__main__.py", "haven.py", "haven_library_cli/__init__.py",
+                          "haven_library_cli/resources/__init__.py",
+                          "haven_library_cli/resources/metadata.json",
+                          "haven_library_cli/resources/migrations.rs"}
+        expected_names.update(MIGRATION_PREFIX + item["name"] + ".sql" for item in metadata["migrations"])
+        actual_migrations = {name for name in names if name.startswith(MIGRATION_PREFIX)}
+        if actual_migrations != {MIGRATION_PREFIX + item["name"] + ".sql" for item in metadata["migrations"]} or set(names) != expected_names:
+            raise ValueError("bundle file list is incomplete or contains unexpected files")
+        members = {name: archive.read(name) for name in expected_names}
+    return metadata, members
+
+def _materialize_resources(metadata, members, root):
+    registry = members["haven_library_cli/resources/migrations.rs"]
+    if _normalized_sha(registry) != metadata["registrySha256"]:
+        raise ValueError("embedded migration registry hash mismatch")
+    entries = REGISTRY_RE.findall(registry.decode("utf-8"))
+    expected_entries = [(item["name"], item["name"]) for item in metadata["migrations"]]
+    if entries != expected_entries:
+        raise ValueError("embedded registry does not match the migration manifest")
+    for item in metadata["migrations"]:
+        name = item["name"]
+        sql = members[MIGRATION_PREFIX + name + ".sql"]
+        if _normalized_sha(sql) != item["sha256"]:
             raise ValueError("embedded migration hash mismatch: " + name)
-        migration_names.append(name)
         path = root / "后端" / "migrations" / (name + ".sql")
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(sql)
-    if not migration_names:
-        raise ValueError("embedded migration list is empty")
-    registry = package.joinpath("migrations.rs").read_bytes()
+        path.write_bytes(sql.replace(b"\r\n", b"\n"))
     registry_path = root / "后端" / "crates" / "haven-infrastructure" / "src" / "db" / "migrations.rs"
     registry_path.parent.mkdir(parents=True, exist_ok=True)
-    registry_path.write_bytes(registry)
-    # The embedded registry is trusted only when it describes exactly the
-    # hashed SQL resources in the metadata manifest.
-    source = registry.decode("utf-8")
-    entries = re.findall(r'"([0-9]{3}_[a-z0-9_]+)"\s*,\s*include_str!\("../../../../migrations/([0-9]{3}_[a-z0-9_]+)\.sql"\)', source)
-    if not entries or [(a, b) for a, b in entries] != [(n, n) for n in migration_names]:
-        raise ValueError("embedded registry does not match migration manifest")
+    registry_path.write_bytes(registry.replace(b"\r\n", b"\n"))
     return metadata["packageVersion"]
 
+def _load_haven(cli_source, bundle_path):
+    module = types.ModuleType("haven")
+    module.__file__ = str(bundle_path) + "/haven.py"
+    exec(compile(cli_source, module.__file__, "exec"), module.__dict__)
+    sys.modules["haven"] = module
+    return module
+
+def _bootstrap_error(tokens, error):
+    message = "standalone library package invalid: " + str(error)
+    if "--json" in tokens:
+        print(json.dumps({"schemaVersion": 2, "cliVersion": 2, "command": "library",
+                          "operation": "package", "status": "failed", "phase": "package",
+                          "error": message, "exitCode": 1}, ensure_ascii=True))
+    else:
+        print("资料库 CLI 包校验失败：" + message, file=sys.stderr)
+    return 1
+
 def main(argv=None):
-    parser = argparse.ArgumentParser(
-        prog="haven-library",
-        description="Haven standalone local SQLite library snapshot tool. It only backs up, verifies, and restores library database files; it does not run Haven development suites or upgrade a database.",
-        epilog="Requires Python 3.11+. Example: python -I haven-library.pyz library backup --database LIBRARY.db --output LIBRARY.snapshot.db",
-    )
-    parser.add_argument("--version", action="store_true", help="show the packaged Haven version")
-    commands = parser.add_subparsers(dest="area")
-    library = commands.add_parser("library", help="local SQLite library snapshot operations")
-    operations = library.add_subparsers(dest="operation")
-    backup = operations.add_parser("backup", help="create an online, self-contained SQLite snapshot")
-    backup.add_argument("--database", type=Path, required=True)
-    backup.add_argument("--output", type=Path, required=True)
-    verify = operations.add_parser("verify", help="verify integrity and the embedded Haven migration schema")
-    verify.add_argument("--snapshot", type=Path, required=True)
-    verify.add_argument("--sha256")
-    restore = operations.add_parser("restore", help="restore verified snapshot bytes to a new database path")
-    restore.add_argument("--snapshot", type=Path, required=True)
-    restore.add_argument("--database", type=Path, required=True)
-    restore.add_argument("--sha256", required=True)
-    for child in (backup, verify, restore):
-        child.add_argument("--json", action="store_true", help="write a single JSON result to stdout")
-    args = parser.parse_args(argv)
-    if args.version:
-        if args.area:
-            parser.error("--version cannot be combined with a command")
-        metadata = json.loads(files("haven_library_cli").joinpath("resources", "metadata.json").read_text("utf-8"))
-        print("Haven library CLI " + metadata["packageVersion"])
-        return 0
-    if args.area is None:
-        parser.print_help()
-        return 0
-    if args.area != "library" or args.operation not in ("backup", "verify", "restore"):
-        parser.error("choose library backup, verify, or restore")
-    data = {"schemaVersion": 1, "cliVersion": 1, "command": "library", "operation": args.operation,
-            "status": "failed", "exitCode": 1}
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    haven = None
     try:
-        if args.operation == "verify" and args.sha256 and not re.fullmatch(r"[0-9a-fA-F]{64}", args.sha256):
-            raise ValueError("SHA-256 must contain 64 hexadecimal characters")
-        if args.operation == "restore" and not re.fullmatch(r"[0-9a-fA-F]{64}", args.sha256):
-            raise ValueError("SHA-256 must contain 64 hexadecimal characters")
         with tempfile.TemporaryDirectory(prefix="haven-library-resources-") as folder:
             root = Path(folder)
-            package_version = _load_resources(root)
-            if args.operation == "backup":
-                facts = haven.library_backup(args.database, args.output, root)
-            elif args.operation == "verify":
-                facts = haven.library_verify(args.snapshot, args.sha256.lower() if args.sha256 else None, root)
-            else:
-                facts = haven.library_restore(args.snapshot, args.database, args.sha256.lower(), root)
-        data.update(status="passed", exitCode=0, packageVersion=package_version, **facts)
-    except (OSError, sqlite3.Error, ValueError, re.error, KeyError, TypeError) as error:
-        data["error"] = str(error)
-    if args.json:
-        print(json.dumps(data, ensure_ascii=True))
-    elif data["status"] == "passed":
-        print(f"{args.operation}: passed SHA-256 {data['sha256']}")
-    else:
-        print(f"{args.operation}: failed: {data['error']}", file=__import__("sys").stderr)
-    return data["exitCode"]
+            metadata, members = _read_bundle(Path(sys.argv[0]))
+            cli_source = members["haven.py"]
+            haven = _load_haven(cli_source, Path(sys.argv[0]))
+            version = _materialize_resources(metadata, members, root)
+            return haven.library_cli_main(tokens, root=root, packaged_version=version)
+    except Exception as error:
+        if haven is not None:
+            return haven.library_package_failure(tokens, error)
+        return _bootstrap_error(tokens, error)
 
 if __name__ == "__main__":
     if os.name == "nt":
-        # Keep redirected output safe for PowerShell when paths contain CJK text.
         for stream in (sys.stdout, sys.stderr):
             if not stream.isatty():
                 stream.reconfigure(encoding="utf-8", errors="backslashreplace")
@@ -178,14 +183,18 @@ def _source_file(root: Path, relative: Path) -> bytes:
     return path.read_bytes()
 
 
+def _lf(data: bytes) -> bytes:
+    return data.replace(b"\r\n", b"\n")
+
+
 def _collect(source_root: Path) -> dict[str, bytes]:
     root = _assert_no_link_components(source_root)
     if not stat.S_ISDIR(root.lstat().st_mode):
         raise ValueError("source root must be a directory")
     root = root.resolve(strict=True)
-    cli = _source_file(root, HAVEN)
-    registry = _source_file(root, REGISTRY)
-    package_json = json.loads(_source_file(root, PACKAGE_JSON).decode("utf-8"))
+    cli = _lf(_source_file(root, HAVEN))
+    registry = _lf(_source_file(root, REGISTRY))
+    package_json = json.loads(_lf(_source_file(root, PACKAGE_JSON)).decode("utf-8"))
     version = package_json.get("version")
     if not isinstance(version, str) or not re.fullmatch(r"\d+\.\d+\.\d+", version):
         raise ValueError("source package version is malformed")
@@ -194,12 +203,16 @@ def _collect(source_root: Path) -> dict[str, bytes]:
     if not entries or any(name != filename for name, filename in entries):
         raise ValueError("migration registry is malformed")
     migrations: list[tuple[str, bytes, str]] = []
+    if len({name for name, _ in entries}) != len(entries):
+        raise ValueError("migration registry contains duplicate entries")
     for name, filename in entries:
-        sql = _source_file(root, MIGRATIONS / (filename + ".sql"))
-        digest = hashlib.sha256(sql.replace(b"\r\n", b"\n")).hexdigest()
+        sql = _lf(_source_file(root, MIGRATIONS / (filename + ".sql")))
+        digest = hashlib.sha256(sql).hexdigest()
         migrations.append((name, sql, digest))
     metadata = json.dumps({
         "packageVersion": version,
+        "cliSha256": hashlib.sha256(cli).hexdigest(),
+        "registrySha256": hashlib.sha256(registry).hexdigest(),
         "migrations": [{"name": name, "sha256": digest} for name, _, digest in migrations],
     }, ensure_ascii=True, separators=(",", ":"), sort_keys=True).encode("ascii")
     files = {

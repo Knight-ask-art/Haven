@@ -64,6 +64,11 @@ class LibraryPyzTests(unittest.TestCase):
         return subprocess.run([sys.executable, "-I", str(self.bundle), *args], cwd=self.poison_cwd,
                               env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
 
+    def run_source(self, *args):
+        env = {key: value for key, value in os.environ.items() if key != "PYTHONPATH"}
+        return subprocess.run([sys.executable, str(ROOT / "tools/haven.py"), *args], cwd=self.poison_cwd,
+                              env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
+
     def test_build_is_reproducible_and_embeds_exact_haven_and_migrations(self):
         second = self.install / "second.pyz"
         second_hash = builder.build(ROOT, second)
@@ -76,10 +81,32 @@ class LibraryPyzTests(unittest.TestCase):
             metadata = json.loads(archive.read("haven_library_cli/resources/metadata.json"))
             self.assertEqual([item["name"] for item in metadata["migrations"]], names)
             self.assertEqual(metadata["packageVersion"], "0.1.1")
+            self.assertEqual(metadata["cliSha256"], hashlib.sha256(archive.read("haven.py")).hexdigest())
+            self.assertEqual(metadata["registrySha256"], hashlib.sha256(
+                archive.read("haven_library_cli/resources/migrations.rs")).hexdigest())
             for name, digest in ((item["name"], item["sha256"]) for item in metadata["migrations"]):
                 sql = archive.read(f"haven_library_cli/resources/migrations/{name}.sql")
                 self.assertEqual(hashlib.sha256(sql.replace(b"\r\n", b"\n")).hexdigest(), digest)
         self.assertFalse(self.marker.exists())
+
+    def test_crlf_and_lf_source_trees_build_identical_zip_bytes(self):
+        clone = self.base / "checkout CRLF"
+        for relative in (builder.HAVEN, builder.REGISTRY, builder.PACKAGE_JSON):
+            target = clone / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            source = (ROOT / relative).read_bytes().replace(b"\r\n", b"\n")
+            target.write_bytes(source.replace(b"\n", b"\r\n"))
+        for version, _ in haven.migration_registry(ROOT):
+            relative = builder.MIGRATIONS / f"{version}.sql"
+            target = clone / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            source = (ROOT / relative).read_bytes().replace(b"\r\n", b"\n")
+            target.write_bytes(source.replace(b"\n", b"\r\n"))
+        lf_bundle = self.base / "lf.pyz"
+        crlf_bundle = self.base / "crlf.pyz"
+        builder.build(ROOT, lf_bundle)
+        builder.build(clone, crlf_bundle)
+        self.assertEqual(lf_bundle.read_bytes(), crlf_bundle.read_bytes())
 
     def test_isolated_version_help_and_unicode_wal_backup_verify_restore(self):
         version = self.run_cli("--version")
@@ -93,16 +120,25 @@ class LibraryPyzTests(unittest.TestCase):
 
         database = self.base / "源数据库 数据.db"
         snapshot = self.base / "安全副本 snapshot.db"
+        source_snapshot = self.base / "源码 CLI 副本.db"
         restored = self.base / "还原数据库.db"
         make_database(database)
         source = sqlite3.connect(database)
         self.assertEqual(source.execute("PRAGMA journal_mode=WAL").fetchone()[0].lower(), "wal")
         source.execute("INSERT INTO payload VALUES('WAL 中已提交')")
         source.commit()
+        source_backup = self.run_source("library", "backup", "--database", str(database),
+                                        "--output", str(source_snapshot), "--json")
+        self.assertEqual(source_backup.returncode, 0, source_backup.stderr + source_backup.stdout)
+        source_result = json.loads(source_backup.stdout)
         backup = self.run_cli("library", "backup", "--database", str(database), "--output", str(snapshot), "--json")
         source.close()
         self.assertEqual(backup.returncode, 0, backup.stderr + backup.stdout)
         backup_result = json.loads(backup.stdout)
+        for field in ("schemaVersion", "cliVersion", "command", "operation", "status", "exitCode",
+                      "migrationVersion", "migrationCount", "migrationSha256", "sha256"):
+            self.assertEqual(source_result[field], backup_result[field], field)
+        self.assertEqual((backup_result["schemaVersion"], backup_result["cliVersion"]), (2, 2))
         self.assertEqual(backup_result["migrationVersion"], "058_download_failure_reason")
         self.assertFalse(any(path.exists() for path in haven._sidecars(snapshot)))
 
@@ -118,6 +154,42 @@ class LibraryPyzTests(unittest.TestCase):
                              [("可恢复内容",), ("WAL 中已提交",)])
         self.assertEqual(snapshot.read_bytes(), restored.read_bytes())
         self.assertFalse(self.marker.exists(), "CLI loaded a Python module from the external cwd")
+
+    def test_invalid_arguments_match_source_cli_v2_json_and_abbreviations_are_disabled(self):
+        database = self.base / "absent.db"
+        output = self.base / "never-created.db"
+        args = ("library", "backup", "--database", str(database), "--output", str(output), "--bad", "--json")
+        source = self.run_source(*args)
+        packaged = self.run_cli(*args)
+        self.assertEqual((source.returncode, packaged.returncode), (2, 2))
+        self.assertEqual(json.loads(source.stdout), json.loads(packaged.stdout))
+        self.assertEqual(json.loads(packaged.stdout), {
+            "schemaVersion": 2, "cliVersion": 2, "command": "usage", "status": "invalid",
+            "phase": "arguments", "error": "invalid-arguments", "exitCode": 2,
+        })
+        abbreviated = self.run_cli("library", "verify", "--snap", str(database), "--json")
+        self.assertEqual(abbreviated.returncode, 2)
+        self.assertEqual(json.loads(abbreviated.stdout)["error"], "invalid-arguments")
+
+    def test_corrupt_cli_registry_or_migration_is_reported_without_traceback(self):
+        with zipfile.ZipFile(self.bundle) as archive:
+            original = {name: archive.read(name) for name in archive.namelist()}
+        migrations = haven.migration_registry(ROOT)
+        corrupted_members = ("haven.py", "haven_library_cli/resources/migrations.rs",
+                             f"haven_library_cli/resources/migrations/{migrations[0][0]}.sql")
+        for index, member in enumerate(corrupted_members):
+            entries = dict(original)
+            entries[member] += b"# corruption\n"
+            corrupted = self.install / f"damaged-{index}.pyz"
+            corrupted.write_bytes(builder._zip_bytes(entries))
+            result = subprocess.run([sys.executable, "-I", str(corrupted), "library", "verify",
+                                     "--snapshot", "missing.db", "--json"], cwd=self.poison_cwd,
+                                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
+            self.assertEqual(result.returncode, 1, result.stderr + result.stdout)
+            self.assertNotIn("Traceback", result.stderr)
+            data = json.loads(result.stdout)
+            self.assertEqual((data["schemaVersion"], data["cliVersion"], data["status"]), (2, 2, "failed"))
+            self.assertEqual(data["operation"], "package")
 
     def test_invalid_hash_schema_and_backup_history_fail_without_publishing(self):
         bad_source = self.base / "错误迁移记录.db"
