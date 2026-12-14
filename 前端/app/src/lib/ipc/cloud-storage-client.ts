@@ -22,7 +22,7 @@ import type {
   CloudConnectPollDto as CloudConnectPollWire,
   CloudFolderDto as CloudFolderWire,
   CloudBrowseEntryDto as CloudBrowseEntryWire,
-  CloudBrowsePageDto as CloudBrowsePageWire,
+  CloudBrowsePageDto as CloudBrowsePageGeneratedWire,
   CloudObjectDto as CloudObjectWire,
   CloudStorageListDto as CloudStorageListWire,
   CloudConnectBeginRequest as CloudConnectBeginRequestWire,
@@ -38,7 +38,6 @@ export type {
   CloudConnectPollDto as CloudConnectPollWire,
   CloudFolderDto as CloudFolderWire,
   CloudBrowseEntryDto as CloudBrowseEntryWire,
-  CloudBrowsePageDto as CloudBrowsePageWire,
   CloudObjectDto as CloudObjectWire,
   CloudStorageListDto as CloudStorageListWire,
   CloudConnectBeginRequest as CloudConnectBeginRequestWire,
@@ -46,6 +45,7 @@ export type {
   CloudRegisterFolderRequest as CloudRegisterFolderRequestWire,
   CloudImportPdfRequest as CloudImportPdfRequestWire,
 } from "./generated/wire"
+export type CloudBrowsePageWire = Omit<CloudBrowsePageGeneratedWire, "pageHandle"> & { pageHandle: string }
 
 const CANONICAL_UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const CONTROL_CHARACTER_PATTERN = /[\u0000-\u001f\u007f]/
@@ -185,7 +185,8 @@ export function guardCloudBrowseEntry(value: unknown): value is CloudBrowseEntry
 }
 
 export function guardCloudBrowsePage(value: unknown): value is CloudBrowsePageWire {
-  if (!isClosedRecord(value, ["folderHandle", "entries", "nextCursor"])) return false
+  if (!isClosedRecord(value, ["pageHandle", "folderHandle", "entries", "nextCursor"])) return false
+  if (!isCanonicalUuid(value.pageHandle)) return false
   if (!isNullableCanonicalUuid(value.folderHandle)) return false
   if (!isNullableCanonicalUuid(value.nextCursor)) return false
   const entries = value.entries
@@ -232,7 +233,7 @@ export function guardCloudLocationId(value: unknown): value is string {
 }
 
 /**
- * 云盘 Typed Client：14 条命令的闭合接口。
+ * 云盘 Typed Client：15 条命令的闭合接口。
  * 由 `HavenClient` 继承（Tauri 环境走真实 invoke，Mock 环境显式失败）。
  */
 export interface CloudStorageClient {
@@ -250,6 +251,7 @@ export interface CloudStorageClient {
   cloudBrowseRoot(accountId: string): Promise<CloudBrowsePageWire>
   cloudBrowseFolder(folderHandle: string): Promise<CloudBrowsePageWire>
   cloudBrowseNextPage(cursor: string): Promise<CloudBrowsePageWire>
+  cloudBrowseAbandonPage(pageHandle: string, preserveFolderHandle?: string): Promise<void>
   cloudBrowseLocation(locationId: string): Promise<CloudBrowsePageWire>
   /** 返回内部位置 UUID（裸 UUID，不是 URL / 句柄 / 路径）。 */
   cloudRegisterFolder(request: CloudRegisterFolderRequestWire): Promise<string>
@@ -342,6 +344,10 @@ export function createCloudStorageIpc(transport: CloudStorageTransport): CloudSt
 
     cloudBrowseNextPage: (cursor) =>
       readCloudResponse(transport, "cloud_browse_next_page", { cursor }, guardCloudBrowsePage),
+
+    cloudBrowseAbandonPage: async (pageHandle, preserveFolderHandle) => {
+      await readCloudResponse(transport, "cloud_browse_abandon_page", { pageHandle, preserveFolderHandle: preserveFolderHandle ?? null }, (value): value is null => value === null)
+    },
 
     cloudBrowseLocation: (locationId) =>
       readCloudResponse(transport, "cloud_browse_location", { locationId }, guardCloudBrowsePage),

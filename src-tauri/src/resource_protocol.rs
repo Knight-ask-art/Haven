@@ -28,6 +28,7 @@ use haven_domain::entities::{Resource, ResourceLocator, StorageLocation};
 use haven_domain::enums::{Availability, ResourceType, StorageProviderType, StorageStatus};
 use haven_domain::ids::{MediaItemId, ResourceId, StorageLocationId};
 use haven_infrastructure::artwork_cache::{ArtworkResponse, ArtworkVariant};
+use haven_infrastructure::pdf_snapshot::{PdfSessionSnapshot, MAX_PDF_BYTES};
 
 use crate::session_registry::{resource_not_found, VerifiedSession};
 use crate::state::AppState;
@@ -904,13 +905,24 @@ pub(crate) fn register_resource_protocol<R: tauri::Runtime>(
                                     else {
                                         return Err(resource_unavailable());
                                     };
-                                    Ok::<_, AppError>(response_for_open_file_with_origin(
+                                    let response = response_for_open_file_with_origin_and_cap(
                                         &method,
                                         verified.file,
                                         path,
                                         range.as_deref(),
                                         origin.as_deref(),
-                                    ))
+                                        MAX_RESPONSE_BYTES,
+                                        verified.pdf_snapshot.as_deref(),
+                                    );
+                                    if verified.pdf_snapshot.is_some() {
+                                        // Hashing a large PDF can outlive its window. Recheck
+                                        // the grant before returning the first or later range.
+                                        state.session_registry.lookup_for_owner(
+                                            &session_id.to_string(),
+                                            &owner_webview_label,
+                                        )?;
+                                    }
+                                    Ok::<_, AppError>(response)
                                 }
                                 VerifiedSession::Remote(prepared) => {
                                     let remote_range = parse_remote_byte_range(range.as_deref())
@@ -1129,6 +1141,7 @@ pub(crate) fn register_resource_protocol<R: tauri::Runtime>(
                                 range.as_deref(),
                                 origin.as_deref(),
                                 appearance_response_body_cap(asset.kind),
+                                None,
                             ))
                         }
                     }
@@ -1353,6 +1366,7 @@ fn comic_method_not_allowed_response(origin: Option<&str>) -> Response<Vec<u8>> 
 /// The path is used only to choose an allowlisted MIME type; it is never
 /// included in the response.  The file itself is the source of truth for all
 /// bytes and metadata.
+#[cfg(test)]
 fn response_for_open_file_with_origin(
     method: &Method,
     file: File,
@@ -1367,6 +1381,7 @@ fn response_for_open_file_with_origin(
         range_header,
         origin,
         MAX_RESPONSE_BYTES,
+        None,
     )
 }
 
@@ -1396,6 +1411,7 @@ fn response_for_open_file_with_origin_and_cap(
     range_header: Option<&str>,
     origin: Option<&str>,
     max_response_bytes: u64,
+    pdf: Option<&PdfSessionSnapshot>,
 ) -> Response<Vec<u8>> {
     if method != Method::GET && method != Method::HEAD {
         return method_not_allowed_response(origin);
@@ -1430,8 +1446,20 @@ fn response_for_open_file_with_origin_and_cap(
         return error_response(413, true, None, origin);
     }
 
+    let mut content_version = None;
     let body = if method == Method::HEAD {
         Vec::new()
+    } else if let Some(pdf) = pdf {
+        if total > MAX_PDF_BYTES {
+            return error_response(413, true, None, origin);
+        }
+        match pdf.read_range(&mut file, total, start, content_length) {
+            Ok((bytes, version)) => {
+                content_version = Some(version);
+                bytes
+            }
+            Err(_) => return error_response(409, false, None, origin),
+        }
     } else {
         if file.seek(SeekFrom::Start(start)).is_err() {
             return error_response(500, false, None, origin);
@@ -1459,6 +1487,19 @@ fn response_for_open_file_with_origin_and_cap(
     }
     headers.push(("Vary", "Origin".to_owned()));
     push_allowed_origin(&mut headers, origin);
+    if let Some(version) = content_version {
+        // Only explicitly permitted cross-origin WebViews can read this
+        // header. Other protocol responses never include a document version.
+        if let Some((_, exposed)) = headers
+            .iter_mut()
+            .find(|(name, _)| *name == "Access-Control-Expose-Headers")
+        {
+            exposed.push_str(", X-Haven-Content-Version");
+            headers.push(("X-Haven-Content-Version", version));
+        } else if origin.is_none() {
+            headers.push(("X-Haven-Content-Version", version));
+        }
+    }
     response(status, &headers, body)
 }
 
@@ -3744,6 +3785,7 @@ mod tests {
             None,
             None,
             appearance_response_body_cap(dynamic),
+            None,
         );
         assert_eq!(response.status().as_u16(), 413);
         assert!(response.body().is_empty());
@@ -3756,6 +3798,7 @@ mod tests {
             Some("bytes=0-"),
             None,
             appearance_response_body_cap(dynamic),
+            None,
         );
         assert_eq!(response.status().as_u16(), 206);
         assert_eq!(response.body().len() as u64, MAX_RESPONSE_BYTES);
@@ -3806,6 +3849,49 @@ mod tests {
         assert_eq!(mime_for_extension("WOFF2"), "font/woff2");
         // 同族的容器格式不在可服务集合内。
         assert_eq!(mime_for_extension("ttc"), "application/octet-stream");
+    }
+
+    #[test]
+    fn local_pdf_version_is_stable_across_ranges_and_bound_to_the_original_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("合成 视图.pdf");
+        std::fs::write(&path, b"%PDF-sample-bytes").unwrap();
+        let session = PdfSessionSnapshot::new(ResourceId::new());
+        let get = |range: &str, origin: &str| {
+            response_for_open_file_with_origin_and_cap(
+                &Method::GET,
+                File::open(&path).unwrap(),
+                &path,
+                Some(range),
+                Some(origin),
+                MAX_RESPONSE_BYTES,
+                Some(&session),
+            )
+        };
+        let first = get("bytes=0-3", "http://tauri.localhost");
+        let next = get("bytes=4-7", "tauri://localhost");
+        assert_eq!(first.status().as_u16(), 206);
+        assert_eq!(first.body(), b"%PDF");
+        assert_eq!(next.body(), b"-sam");
+        assert_eq!(first.headers()["content-range"], "bytes 0-3/17");
+        assert_eq!(first.headers()["cache-control"], "no-store");
+        assert_eq!(
+            first.headers()["access-control-expose-headers"],
+            "Content-Range, Accept-Ranges, X-Haven-Content-Version"
+        );
+        let version = first.headers()["x-haven-content-version"].to_str().unwrap();
+        assert!(version.starts_with("pdfv1-"));
+        assert_eq!(next.headers()["x-haven-content-version"], version);
+        let untrusted = get("bytes=0-1", "https://evil.example");
+        assert!(!untrusted.headers().contains_key("x-haven-content-version"));
+        assert!(!untrusted
+            .headers()
+            .contains_key("access-control-expose-headers"));
+        std::fs::write(&path, b"%PDF-edited-bytes").unwrap();
+        let changed = get("bytes=4-7", "http://tauri.localhost");
+        assert_eq!(changed.status().as_u16(), 409);
+        assert!(changed.body().is_empty());
+        assert!(!changed.headers().contains_key("x-haven-content-version"));
     }
 
     #[test]

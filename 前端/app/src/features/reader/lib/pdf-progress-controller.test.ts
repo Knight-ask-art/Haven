@@ -12,6 +12,7 @@ import { createPdfProgressController, restorePdfProgress } from "./pdf-progress-
 
 const MEDIA_ITEM_ID = "0196f0d2-0000-7000-8000-000000000001"
 const SESSION_ID = "0196f0d2-0000-7000-8000-000000000002"
+const PDF_CONTENT_VERSION = `pdfv1-${"a".repeat(64)}`
 
 function fakeSession(sessionId = SESSION_ID): SessionOpenResultDto {
   return {
@@ -50,7 +51,46 @@ function pdfLocator(pageIndex: number, zoom: number | null): LocatorDto {
   }
 }
 
+function pdfLocatorWithViewport(pageIndex: number, zoom: number, x: number | null, y: number | null, contentVersion?: string): LocatorDto {
+  return {
+    version: 1,
+    kind: "pdf",
+    data: { pageIndex, x, y, zoom, textAnchor: null, ...(contentVersion ? { contentVersion } : {}) },
+  }
+}
+
 describe("pdf-progress-controller", () => {
+  it("saves normalized viewport coordinates only as an all-or-none content-version tuple", async () => {
+    const save = vi.fn(async (_request: ProgressSaveRequest): Promise<ProgressSaveResult> => ({ revision: "rev-1" }))
+    const trusted = createPdfProgressController({ session: fakeSession(), contentVersion: PDF_CONTENT_VERSION, save })
+    trusted.locatorChange({ pageIndex: 2, pageCount: 10, zoom: 1.2, x: 0.25, y: 0.75 })
+    await trusted.cleanup()
+    expect(save.mock.calls[0][0].locator).toMatchObject({
+      kind: "pdf",
+      data: { pageIndex: 2, x: 0.25, y: 0.75, contentVersion: PDF_CONTENT_VERSION },
+    })
+
+    const untrustedSave = vi.fn(async (_request: ProgressSaveRequest): Promise<ProgressSaveResult> => ({ revision: "rev-2" }))
+    const untrusted = createPdfProgressController({ session: fakeSession(), save: untrustedSave })
+    untrusted.locatorChange({ pageIndex: 2, pageCount: 10, zoom: 1.2, x: 0.25, y: 0.75 })
+    await untrusted.cleanup()
+    expect(untrustedSave.mock.calls[0][0].locator).toMatchObject({
+      kind: "pdf",
+      data: { pageIndex: 2, x: null, y: null },
+    })
+    expect(untrustedSave.mock.calls[0][0].locator.kind === "pdf"
+      ? untrustedSave.mock.calls[0][0].locator.data
+      : null).not.toHaveProperty("contentVersion")
+
+    const invalidSave = vi.fn(async (_request: ProgressSaveRequest): Promise<ProgressSaveResult> => ({ revision: "rev-3" }))
+    const invalid = createPdfProgressController({ session: fakeSession(), contentVersion: "pdfv1-bad", save: invalidSave })
+    invalid.locatorChange({ pageIndex: 2, pageCount: 10, zoom: 1.2, x: 1.1, y: 0.75 })
+    await invalid.cleanup()
+    expect(invalidSave.mock.calls[0][0].locator.kind === "pdf"
+      ? invalidSave.mock.calls[0][0].locator.data
+      : null).toMatchObject({ x: null, y: null })
+  })
+
   it("saves the latest zero-based page and clamped zoom on cleanup", async () => {
     const saved: ProgressSaveRequest[] = []
     const save = vi.fn(async (request: ProgressSaveRequest): Promise<ProgressSaveResult> => {
@@ -313,6 +353,24 @@ describe("restorePdfProgress", () => {
   it("keeps zero-based pages and clamps overflow to the real document boundary", () => {
     expect(restorePdfProgress(10, withProgress(pdfLocator(4, 1.25)))).toEqual({ pageIndex: 4, zoom: 1.25 })
     expect(restorePdfProgress(10, withProgress(pdfLocator(99, 1.25)))).toEqual({ pageIndex: 9, zoom: 1.25 })
+  })
+
+  it("restores normalized viewport only for the same trusted PDF content version", () => {
+    const sameContent = withProgress(pdfLocatorWithViewport(4, 1.25, 0.2, 0.8, PDF_CONTENT_VERSION))
+    expect(restorePdfProgress(10, sameContent, undefined, undefined, PDF_CONTENT_VERSION))
+      .toEqual({ pageIndex: 4, zoom: 1.25, x: 0.2, y: 0.8 })
+    expect(restorePdfProgress(10, sameContent, undefined, undefined, `pdfv1-${"b".repeat(64)}`))
+      .toEqual({ pageIndex: 4, zoom: 1.25 })
+    expect(restorePdfProgress(10, sameContent)).toEqual({ pageIndex: 4, zoom: 1.25 })
+  })
+
+  it("ignores partial, malformed, and marker viewport tuples while keeping page and zoom", () => {
+    const partial = withProgress(pdfLocatorWithViewport(3, 1.3, 0.4, null, PDF_CONTENT_VERSION))
+    expect(restorePdfProgress(10, partial, undefined, undefined, PDF_CONTENT_VERSION))
+      .toEqual({ pageIndex: 3, zoom: 1.3 })
+    const malformed = withProgress(pdfLocatorWithViewport(3, 1.3, -0.1, 0.8, PDF_CONTENT_VERSION))
+    expect(restorePdfProgress(10, malformed, undefined, undefined, PDF_CONTENT_VERSION))
+      .toEqual({ pageIndex: 3, zoom: 1.3 })
   })
 
   it("opens reset progress on the first page at the default zoom instead of applying its retained locator", () => {

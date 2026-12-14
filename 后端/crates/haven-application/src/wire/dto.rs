@@ -709,6 +709,10 @@ pub struct BookLocatorDto {
 #[serde(rename_all = "camelCase")]
 #[ts(export, rename_all = "camelCase")]
 pub struct PdfLocatorDto {
+    /// When present, x and y are normalized offsets in the scrollable area.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub content_version: Option<String>,
     pub page_index: u32,
     pub x: Option<f64>,
     pub y: Option<f64>,

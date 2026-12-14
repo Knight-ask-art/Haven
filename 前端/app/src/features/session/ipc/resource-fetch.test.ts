@@ -90,6 +90,21 @@ describe("fetchSessionResource", () => {
     })
   })
 
+  it("accepts only the backend's exact PDF content-version header format", async () => {
+    const version = `pdfv1-${"a".repeat(64)}`
+    vi.stubGlobal("fetch", vi.fn()
+      .mockResolvedValueOnce(new Response(new Uint8Array([1]), {
+        status: 206,
+        headers: { "Content-Type": "application/pdf", "Content-Range": "bytes 0-0/1", "X-Haven-Content-Version": version },
+      }))
+      .mockResolvedValueOnce(new Response(new Uint8Array([1]), {
+        status: 206,
+        headers: { "Content-Type": "application/pdf", "Content-Range": "bytes 0-0/1", "X-Haven-Content-Version": version.toUpperCase() },
+      })))
+    await expect(fetchSessionResource(CONTENT_URI, { range: "bytes=0-0" })).resolves.toMatchObject({ contentVersion: version })
+    await expect(fetchSessionResource(CONTENT_URI, { range: "bytes=0-0" })).resolves.not.toHaveProperty("contentVersion")
+  })
+
   it("uses the WebView2 compatibility URL in a Windows Tauri runtime", async () => {
     const fetchMock = vi.fn().mockResolvedValue(new Response(
       new Uint8Array([1]),

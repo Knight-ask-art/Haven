@@ -36,6 +36,10 @@ pub struct BookLocator {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct PdfLocator {
+    /// Present only for a verified local resource. Legacy v1 payloads without
+    /// a version retain their page and zoom but cannot restore a viewport.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_version: Option<String>,
     pub page_index: u32,
     pub x: Option<f32>,
     pub y: Option<f32>,
@@ -263,6 +267,7 @@ mod tests {
             format_locator: None,
         });
         let pdf = Locator::Pdf(PdfLocator {
+            content_version: None,
             page_index: 0,
             x: None,
             y: None,

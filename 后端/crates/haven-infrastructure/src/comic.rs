@@ -1,6 +1,6 @@
 //! Bounded, on-demand local comic page provider for CBZ and image directories.
 
-mod archive_snapshot;
+use crate::local_snapshot::{self, HASH_BUFFER_BYTES};
 
 use std::cmp::Ordering;
 use std::collections::HashSet;
@@ -26,7 +26,6 @@ pub const MAX_COMIC_TOTAL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 pub const MAX_COMPRESSION_RATIO: u64 = 100;
 pub const MAX_ENTRY_NAME_BYTES: usize = 1_024;
 pub const MAX_COMIC_ARCHIVE_BYTES: u64 = 1024 * 1024 * 1024;
-const HASH_BUFFER_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Default)]
 pub struct LocalComicPageProvider;
@@ -42,8 +41,11 @@ impl LocalComicPageProvider {
     ) -> Result<Vec<PreparedComicPage>, AppError> {
         let source = revalidate_source(session, false)?;
         let mut file = open_revalidated_file(session, &source)?;
-        let snapshot = archive_snapshot::prepare(&mut file)?;
-        let mut reader = archive_snapshot::VerifiedArchive::new(&mut file, &snapshot)?;
+        if file.metadata().map_err(|_| resource_unavailable())?.len() > MAX_COMIC_ARCHIVE_BYTES {
+            return Err(policy_denied("漫画归档超过安全大小限制"));
+        }
+        let snapshot = local_snapshot::prepare(&mut file)?;
+        let mut reader = local_snapshot::VerifiedReader::new(&mut file, &snapshot)?;
         let mut archive = ZipArchive::new(&mut reader).map_err(|_| unsupported_archive())?;
         if archive.len() > MAX_ARCHIVE_ENTRIES {
             return Err(policy_denied("漫画归档条目数超过安全限制"));
@@ -218,7 +220,7 @@ impl LocalComicPageProvider {
         };
         let source = revalidate_source(session, false)?;
         let mut file = open_revalidated_file(session, &source)?;
-        let mut reader = archive_snapshot::VerifiedArchive::new(&mut file, snapshot)?;
+        let mut reader = local_snapshot::VerifiedReader::new(&mut file, snapshot)?;
         let mut archive = ZipArchive::new(&mut reader).map_err(|_| resource_unavailable())?;
         let mut entry = archive
             .by_index(*entry_index as usize)

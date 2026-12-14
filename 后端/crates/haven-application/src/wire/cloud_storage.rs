@@ -217,11 +217,12 @@ impl From<CloudBrowseEntryView> for CloudBrowseEntryDto {
     }
 }
 
-/// 一页浏览结果：条目 + 一次性光标 + 本页所属目录句柄（三者都只是句柄）。
+/// 一页浏览结果：页面回收句柄、条目、一次性光标与目录 scope（均为不透明句柄）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 #[ts(export, rename_all = "camelCase")]
 pub struct CloudBrowsePageDto {
+    pub page_handle: String,
     pub folder_handle: Option<String>,
     pub entries: Vec<CloudBrowseEntryDto>,
     pub next_cursor: Option<String>,
@@ -230,6 +231,7 @@ pub struct CloudBrowsePageDto {
 impl From<CloudBrowsePage> for CloudBrowsePageDto {
     fn from(value: CloudBrowsePage) -> Self {
         Self {
+            page_handle: value.page_handle,
             folder_handle: value.folder_handle,
             entries: value
                 .entries
@@ -411,6 +413,7 @@ mod tests {
     #[test]
     fn projections_keep_handle_only_identity_and_internal_uuids() {
         let page = CloudBrowsePage {
+            page_handle: "6f9a1d20-3c5b-4e77-9a11-2d4c8b0e7f52".into(),
             folder_handle: Some("6f9a1d20-3c5b-4e77-9a11-2d4c8b0e7f51".into()),
             entries: vec![CloudBrowseEntryView {
                 handle: None,
@@ -423,7 +426,7 @@ mod tests {
         };
         assert_eq!(
             serde_json::to_string(&CloudBrowsePageDto::from(page)).unwrap(),
-            r#"{"folderHandle":"6f9a1d20-3c5b-4e77-9a11-2d4c8b0e7f51","entries":[{"handle":null,"displayName":"已回收站.pdf","isFolder":false,"pdfSupported":false,"sizeBytes":null}],"nextCursor":null}"#
+            r#"{"pageHandle":"6f9a1d20-3c5b-4e77-9a11-2d4c8b0e7f52","folderHandle":"6f9a1d20-3c5b-4e77-9a11-2d4c8b0e7f51","entries":[{"handle":null,"displayName":"已回收站.pdf","isFolder":false,"pdfSupported":false,"sizeBytes":null}],"nextCursor":null}"#
         );
         let object = CloudObjectDto::from(CloudObjectView {
             object_id: "0b6b1f3a-4c1e-4a2b-8f0e-2b7c9d5a1e30".into(),

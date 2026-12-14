@@ -763,6 +763,7 @@ define_commands!(
     ("cloud_browse_root", "allow-cloud-browse-root", commands::cloud_storage::cloud_browse_root),
     ("cloud_browse_folder", "allow-cloud-browse-folder", commands::cloud_storage::cloud_browse_folder),
     ("cloud_browse_next_page", "allow-cloud-browse-next-page", commands::cloud_storage::cloud_browse_next_page),
+    ("cloud_browse_abandon_page", "allow-cloud-browse-abandon-page", commands::cloud_storage::cloud_browse_abandon_page),
     ("cloud_browse_location", "allow-cloud-browse-location", commands::cloud_storage::cloud_browse_location),
     ("cloud_register_folder", "allow-cloud-register-folder", commands::cloud_storage::cloud_register_folder),
     ("cloud_import_pdf", "allow-cloud-import-pdf", commands::cloud_storage::cloud_import_pdf)

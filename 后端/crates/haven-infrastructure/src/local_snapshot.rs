@@ -1,16 +1,27 @@
-//! Session-local, authenticated random access for local ZIP files.
+//! Session-local, authenticated random access for local files.
 //! The OS revision is an early invalidation signal, never proof of the
-//! contents. Even on an unchanged file every byte delivered to the ZIP
-//! parser comes from a block verified against the prepared SHA-256 table.
+//! contents. Even on an unchanged file every byte delivered to a reader comes from a block verified against the prepared SHA-256 table.
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::Arc;
 
-use haven_application::services::comic::ComicArchiveSnapshot;
+use haven_application::services::session::LocalContentSnapshot;
 use haven_common::AppError;
 use sha2::{Digest, Sha256};
 
-use super::{HASH_BUFFER_BYTES, MAX_COMIC_ARCHIVE_BYTES, policy_denied, resource_unavailable};
+use haven_common::ErrorKind;
+
+pub(crate) const HASH_BUFFER_BYTES: usize = 64 * 1024;
+const MAX_SNAPSHOT_BYTES: u64 = 1024 * 1024 * 1024;
+
+fn resource_unavailable() -> AppError {
+    AppError::new(
+        "RESOURCE_UNAVAILABLE",
+        ErrorKind::Storage,
+        "本地文件不可用或内容已变化，请重新打开",
+        false,
+    )
+}
 
 const BLOCK: u64 = HASH_BUFFER_BYTES as u64;
 
@@ -100,10 +111,10 @@ fn length(file: &File) -> Result<u64, AppError> {
         .map_err(|_| resource_unavailable())
 }
 
-pub(super) fn prepare(file: &mut File) -> Result<Arc<ComicArchiveSnapshot>, AppError> {
+pub(crate) fn prepare(file: &mut File) -> Result<Arc<LocalContentSnapshot>, AppError> {
     let size = length(file)?;
-    if size > MAX_COMIC_ARCHIVE_BYTES {
-        return Err(policy_denied("漫画归档超过安全大小限制"));
+    if size > MAX_SNAPSHOT_BYTES {
+        return Err(resource_unavailable());
     }
     let initial = revision(file);
     let mut blocks = Vec::with_capacity(size.div_ceil(BLOCK) as usize);
@@ -117,29 +128,29 @@ pub(super) fn prepare(file: &mut File) -> Result<Arc<ComicArchiveSnapshot>, AppE
     if length(file)? != size || initial != revision(file) {
         return Err(resource_unavailable());
     }
-    Ok(Arc::new(ComicArchiveSnapshot {
+    Ok(Arc::new(LocalContentSnapshot {
         size,
         revision: initial,
         blocks: blocks.into_boxed_slice(),
     }))
 }
 
-pub(super) struct VerifiedArchive<'a> {
+pub(crate) struct VerifiedReader<'a> {
     file: &'a mut File,
-    snapshot: &'a ComicArchiveSnapshot,
+    snapshot: &'a LocalContentSnapshot,
     start_revision: Option<[u8; 32]>,
     position: u64,
     loaded: Option<usize>,
     buffer: Vec<u8>,
 }
 
-impl<'a> VerifiedArchive<'a> {
-    pub(super) fn new(
+impl<'a> VerifiedReader<'a> {
+    pub(crate) fn new(
         file: &'a mut File,
-        snapshot: &'a ComicArchiveSnapshot,
+        snapshot: &'a LocalContentSnapshot,
     ) -> Result<Self, AppError> {
         if length(file)? != snapshot.size
-            || snapshot.size > MAX_COMIC_ARCHIVE_BYTES
+            || snapshot.size > MAX_SNAPSHOT_BYTES
             || snapshot.blocks.len() != snapshot.size.div_ceil(BLOCK) as usize
         {
             return Err(resource_unavailable());
@@ -154,7 +165,7 @@ impl<'a> VerifiedArchive<'a> {
             buffer: Vec::with_capacity(HASH_BUFFER_BYTES),
         };
         // Changed metadata, or an unreliable filesystem: authenticate the
-        // complete archive (including unrelated pages and skipped entries).
+        // entire file, including blocks outside the range being requested.
         if start_revision.is_none() || start_revision != snapshot.revision {
             for index in 0..snapshot.blocks.len() {
                 reader.load(index).map_err(|_| resource_unavailable())?;
@@ -164,7 +175,7 @@ impl<'a> VerifiedArchive<'a> {
         Ok(reader)
     }
 
-    pub(super) fn finish(&self) -> Result<(), AppError> {
+    pub(crate) fn finish(&self) -> Result<(), AppError> {
         if length(self.file)? != self.snapshot.size || revision(self.file) != self.start_revision {
             return Err(resource_unavailable());
         }
@@ -193,7 +204,7 @@ impl<'a> VerifiedArchive<'a> {
     }
 }
 
-impl Read for VerifiedArchive<'_> {
+impl Read for VerifiedReader<'_> {
     fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
         if output.is_empty() || self.position >= self.snapshot.size {
             return Ok(0);
@@ -207,14 +218,14 @@ impl Read for VerifiedArchive<'_> {
     }
 }
 
-impl Seek for VerifiedArchive<'_> {
+impl Seek for VerifiedReader<'_> {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
         self.position = match pos {
             SeekFrom::Start(offset) => Some(offset),
             SeekFrom::End(delta) => self.snapshot.size.checked_add_signed(delta),
             SeekFrom::Current(delta) => self.position.checked_add_signed(delta),
         }
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid archive seek"))?;
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid file seek"))?;
         Ok(self.position)
     }
 }
@@ -234,7 +245,7 @@ mod tests {
         file.write_all(&bytes).unwrap();
         let snapshot = prepare(&mut file).unwrap();
         assert_eq!(snapshot.blocks.len(), 3);
-        let mut reader = VerifiedArchive::new(&mut file, &snapshot).unwrap();
+        let mut reader = VerifiedReader::new(&mut file, &snapshot).unwrap();
         reader.seek(SeekFrom::Start(BLOCK - 3)).unwrap();
         let mut part = [0; 10];
         reader.read_exact(&mut part).unwrap();
@@ -267,9 +278,9 @@ mod tests {
         // Simulate a filesystem reporting identical metadata for an edit.
         Arc::get_mut(&mut snapshot).unwrap().revision = revision(&file);
         if snapshot.revision.is_none() {
-            assert!(VerifiedArchive::new(&mut file, &snapshot).is_err());
+            assert!(VerifiedReader::new(&mut file, &snapshot).is_err());
         } else {
-            let mut reader = VerifiedArchive::new(&mut file, &snapshot).unwrap();
+            let mut reader = VerifiedReader::new(&mut file, &snapshot).unwrap();
             let mut value = [0; 1];
             reader.read_exact(&mut value).unwrap();
             assert_eq!(value, [1]);
@@ -284,6 +295,6 @@ mod tests {
         // A provider unable to obtain a revision has to authenticate even
         // those blocks which would never be read for the selected page.
         Arc::get_mut(&mut snapshot).unwrap().revision = None;
-        assert!(VerifiedArchive::new(&mut file, &snapshot).is_err());
+        assert!(VerifiedReader::new(&mut file, &snapshot).is_err());
     }
 }

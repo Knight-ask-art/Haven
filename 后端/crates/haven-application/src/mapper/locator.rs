@@ -19,6 +19,7 @@ pub fn locator_to_dto(locator: &Locator) -> Result<LocatorDto, AppError> {
         }),
         Locator::Book(b) => LocatorDto::Book(book_locator_to_dto(b)),
         Locator::Pdf(p) => LocatorDto::Pdf(PdfLocatorDto {
+            content_version: p.content_version.clone(),
             page_index: p.page_index,
             x: p.x.map(|v| v as f64),
             y: p.y.map(|v| v as f64),

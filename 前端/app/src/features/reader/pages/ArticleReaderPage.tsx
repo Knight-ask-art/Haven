@@ -755,6 +755,7 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
             contentUri: sessionContentUri,
             totalBytes: probe.totalBytes,
             initialData: probe.bytes,
+            contentVersion: probe.contentVersion,
           },
         }
       }
@@ -808,7 +809,7 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
     pdfProgressControllerRef.current = null
     if (!tauriRuntime || sessionView.status !== "ready" || state.status !== "ready" || !contentMatchesSession) return
     const controller = contentState.status === "pdf_ready"
-      ? createPdfProgressController({ session: state.session, retry })
+      ? createPdfProgressController({ session: state.session, retry, contentVersion: contentState.source.contentVersion })
       : contentState.status === "ready"
         ? createArticleProgressController({ session: state.session, retry })
         : null
@@ -823,7 +824,7 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
       registerReleaseBarrier(null)
       void controller.cleanup()
     }
-  }, [contentMatchesSession, contentState.status, sessionContentUri, sessionView.status, state, retry, registerReleaseBarrier, tauriRuntime])
+  }, [contentMatchesSession, contentState.status, pdfSource?.contentVersion, sessionContentUri, sessionView.status, state, retry, registerReleaseBarrier, tauriRuntime])
 
   // 恢复进度：优先使用与真实大纲同源的 blockId，结构已变时才回退 progression。
   useEffect(() => {
@@ -1557,7 +1558,7 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
           </div>
         )}
         {contentReady && pdfSource && state.status === "ready" && <PdfReader mediaItemId={state.session.mediaItemId} key={`${state.session.sessionId}:${initialPosition?.key ?? ""}`} source={pdfSource} restoreLocator={(pageCount) => (
-          restorePdfProgress(pageCount, state.session, restoredPdfProgressRef, initialPosition)
+          restorePdfProgress(pageCount, state.session, restoredPdfProgressRef, initialPosition, pdfSource.contentVersion)
         )} onLocatorChange={(locator) => {
           if (tauriRuntime) reportFirstContentRendered(state.session.mediaItemId)
           setProgress(pdfPageProgressPercent(locator.pageIndex, locator.pageCount))

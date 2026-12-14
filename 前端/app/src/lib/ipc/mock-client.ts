@@ -3575,6 +3575,10 @@ export class MockHavenClient implements HavenClient {
     throw cloudUnsupported("翻页浏览云盘目录")
   }
 
+  async cloudBrowseAbandonPage(_pageHandle: string, _preserveFolderHandle?: string): Promise<void> {
+    throw cloudUnsupported("释放云盘页面句柄")
+  }
+
   async cloudBrowseLocation(_locationId: string): Promise<CloudBrowsePageWire> {
     throw cloudUnsupported("浏览已登记云盘目录")
   }

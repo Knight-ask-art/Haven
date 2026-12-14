@@ -31,6 +31,7 @@ use haven_application::wire::{
     SubtitleTrackDto,
 };
 use haven_common::{AppError, ErrorKind, UtcMillis};
+use haven_infrastructure::pdf_snapshot::PdfSessionSnapshot;
 
 pub(crate) const MAX_CONCURRENT_COMIC_PAGE_READS: usize = 4;
 /// Runtime sessions are short-lived capabilities. A caller can reopen a
@@ -50,6 +51,7 @@ struct RegistryState {
 }
 
 struct SessionRecord {
+    pdf_snapshot: Option<Arc<PdfSessionSnapshot>>,
     prepared: PreparedSession,
     owner_webview_label: String,
     owner_window_label: String,
@@ -96,6 +98,7 @@ struct ComicGrant {
 /// changed path after authorization.
 #[derive(Debug)]
 pub(crate) struct VerifiedSessionFile {
+    pub(crate) pdf_snapshot: Option<Arc<PdfSessionSnapshot>>,
     pub(crate) prepared: PreparedSession,
     pub(crate) file: File,
 }
@@ -243,6 +246,14 @@ impl SessionRegistry {
         state.sessions.insert(
             id.clone(),
             SessionRecord {
+                // Allocate only the session-local slot. The first authorized
+                // GET computes the index after the registry lock is released.
+                pdf_snapshot: (prepared.engine == SessionEngineDto::Reader
+                    && prepared.source == PreparedSessionSource::Local
+                    && prepared.canonical_file.as_deref().is_some_and(|path| {
+                        crate::resource_protocol::mime_for_path(path) == "application/pdf"
+                    }))
+                .then(|| Arc::new(PdfSessionSnapshot::new(prepared.resource_id))),
                 prepared,
                 owner_webview_label,
                 owner_window_label,
@@ -716,6 +727,7 @@ impl SessionRegistry {
         let handle = haven_infrastructure::local_file::open_session_file(&root, &file)
             .map_err(|_| resource_unavailable())?;
         Ok(VerifiedSession::Local(VerifiedSessionFile {
+            pdf_snapshot: record.pdf_snapshot.clone(),
             prepared: prepared.clone(),
             file: handle,
         }))
@@ -993,7 +1005,7 @@ mod tests {
         prepared.media_type = MediaType::Comic;
         prepared.resource_type = ResourceType::ComicArchive;
         let snapshot =
-            std::sync::Arc::new(haven_application::services::comic::ComicArchiveSnapshot {
+            std::sync::Arc::new(haven_application::services::session::LocalContentSnapshot {
                 size: 3,
                 revision: None,
                 blocks: Box::new([[1; 32]]),

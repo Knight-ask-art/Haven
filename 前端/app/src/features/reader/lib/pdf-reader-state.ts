@@ -2,6 +2,11 @@ export const MAX_RENDERED_PDF_PAGES = 1
 export const MIN_PDF_ZOOM = 0.5
 export const MAX_PDF_ZOOM = 3
 export const PDF_ZOOM_STEP = 0.1
+const PDF_CONTENT_VERSION_PATTERN = /^pdfv1-[0-9a-f]{64}$/
+
+export function isTrustedPdfContentVersion(value: unknown): value is string {
+  return typeof value === "string" && PDF_CONTENT_VERSION_PATTERN.test(value)
+}
 
 /** Keep the PDF MIME check strict so arbitrary bytes are never sent to PDF.js by mistake. */
 export function normalizePdfMimeType(mimeType: string | null | undefined): string | null {
@@ -36,16 +41,19 @@ export interface PdfInitialLocator {
   /** Zero-based PDF page index. */
   pageIndex: number
   zoom: number | null
+  /** Normalized horizontal/vertical scroll position, only after version matching. */
+  x?: number
+  y?: number
 }
 
 /** Resolve a persisted locator only after PDF.js has provided the real page count. */
 export function resolvePdfInitialView(
   pageCount: number,
   locator?: PdfInitialLocator | null,
-): { page: number; zoom: number } | null {
+): { page: number; zoom: number; x?: number; y?: number } | null {
   if (!Number.isInteger(pageCount) || pageCount <= 0) return null
   const pageIndex = locator?.pageIndex ?? 0
   const page = clampPdfPage(pageIndex + 1, pageCount)
   const zoom = clampPdfZoom(locator?.zoom ?? 1)
-  return { page, zoom }
+  return { page, zoom, ...(locator?.x != null && locator?.y != null ? { x: locator.x, y: locator.y } : {}) }
 }

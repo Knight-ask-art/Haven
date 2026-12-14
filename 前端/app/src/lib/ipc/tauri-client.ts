@@ -251,6 +251,7 @@ export class TauriHavenClient implements HavenClient {
   readonly cloudBrowseRoot = this.cloudStorageIpc.cloudBrowseRoot;
   readonly cloudBrowseFolder = this.cloudStorageIpc.cloudBrowseFolder;
   readonly cloudBrowseNextPage = this.cloudStorageIpc.cloudBrowseNextPage;
+  readonly cloudBrowseAbandonPage = this.cloudStorageIpc.cloudBrowseAbandonPage;
   readonly cloudBrowseLocation = this.cloudStorageIpc.cloudBrowseLocation;
   readonly cloudRegisterFolder = this.cloudStorageIpc.cloudRegisterFolder;
   readonly cloudImportPdf = this.cloudStorageIpc.cloudImportPdf;

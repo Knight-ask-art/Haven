@@ -74,7 +74,7 @@ function entry(overrides: Record<string, unknown> = {}) {
 }
 
 function page(overrides: Record<string, unknown> = {}) {
-  return { folderHandle: HANDLE, entries: [entry()], nextCursor: null, ...overrides }
+  return { pageHandle: ATTEMPT_ID, folderHandle: HANDLE, entries: [entry()], nextCursor: null, ...overrides }
 }
 
 function folder(overrides: Record<string, unknown> = {}) {
@@ -180,6 +180,12 @@ describe("云盘 Typed IPC：命令名与 camelCase 参数", () => {
         args: { cursor: HANDLE },
       },
       {
+        run: (client) => client.cloudBrowseAbandonPage(HANDLE, ACCOUNT_ID),
+        response: null,
+        command: "cloud_browse_abandon_page",
+        args: { pageHandle: HANDLE, preserveFolderHandle: ACCOUNT_ID },
+      },
+      {
         run: (client) => client.cloudBrowseLocation(LOCATION_ID),
         response: page(),
         command: "cloud_browse_location",
@@ -282,6 +288,10 @@ describe("云盘响应守卫：UUID、句柄与数值边界", () => {
   })
 
   it("分页响应拒绝非法光标与重复句柄", () => {
+    expect(guardCloudBrowsePage(page({ pageHandle: "bad" }))).toBe(false)
+    const withoutPageHandle: Record<string, unknown> = { ...page() }
+    delete withoutPageHandle.pageHandle
+    expect(guardCloudBrowsePage(withoutPageHandle)).toBe(false)
     expect(guardCloudBrowsePage(page({ nextCursor: "cursor-1" }))).toBe(false)
     expect(guardCloudBrowsePage(page({ folderHandle: null }))).toBe(true)
     expect(guardCloudBrowsePage(page({ entries: [entry(), entry()] }))).toBe(false)

@@ -1,14 +1,17 @@
 import { resolveRestorePosition, type InitialPosition } from "@/features/progress/lib/restore-position"
-import type { ProgressSaveRequest, ProgressSaveResult, SessionOpenResultDto, TextAnchorDto } from "@/lib/ipc/generated/wire"
+import type { PdfLocatorDto, ProgressSaveRequest, ProgressSaveResult, SessionOpenResultDto, TextAnchorDto } from "@/lib/ipc/generated/wire"
 import { HavenError } from "@/lib/ipc/errors"
 import { saveProgress } from "@/features/progress/ipc/progress-gateway"
-import { clampPdfZoom } from "./pdf-reader-state"
+import { clampPdfZoom, isTrustedPdfContentVersion } from "./pdf-reader-state"
 
 export interface PdfProgressLocator {
   /** Zero-based PDF page index. */
   pageIndex: number
   pageCount: number
   zoom: number
+  /** Normalized horizontal and vertical scroll ratios. */
+  x?: number | null
+  y?: number | null
   /** Optional content-identity anchor extracted from the rendered text layer. */
   textAnchor?: TextAnchorDto | null
 }
@@ -35,6 +38,7 @@ export function sanitizeTextAnchor(anchor: TextAnchorDto | null | undefined): Te
 
 export interface PdfProgressControllerOptions {
   session: SessionOpenResultDto
+  contentVersion?: string | null
   save?: (request: ProgressSaveRequest) => Promise<ProgressSaveResult>
   onRevisionConflict?: () => void
   retry?: () => void
@@ -52,9 +56,10 @@ export interface PdfProgressController {
 
 export function createPdfProgressController(options: PdfProgressControllerOptions): PdfProgressController {
   const { session } = options
+  const contentVersion = isTrustedPdfContentVersion(options.contentVersion) ? options.contentVersion : undefined
   const save = options.save ?? ((request) => saveProgress(request))
   const throttleMs = options.throttleMs ?? 5000
-  const identity = `${session.sessionId}:${session.mediaItemId}:${session.contentUri}`
+  const identity = `${session.sessionId}:${session.mediaItemId}:${session.contentUri}:${contentVersion ?? "no-content-version"}`
   let revision = session.progress?.revision ?? null
   let completed = session.progress?.completion === "completed"
   let viewGeneration = 0
@@ -122,18 +127,23 @@ export function createPdfProgressController(options: PdfProgressControllerOption
         const entry = latest
         latest = undefined
         const { locator } = entry
+        const hasViewport = contentVersion !== undefined
+          && isNormalizedRatio(locator.x)
+          && isNormalizedRatio(locator.y)
+        const pdfData: PdfLocatorDto = {
+          pageIndex: locator.pageIndex,
+          x: hasViewport ? locator.x! : null,
+          y: hasViewport ? locator.y! : null,
+          zoom: locator.zoom,
+          textAnchor: sanitizeTextAnchor(locator.textAnchor),
+          ...(hasViewport ? { contentVersion } : {}),
+        }
         const request: ProgressSaveRequest = {
           mediaItemId: session.mediaItemId,
           locator: {
             version: 1,
             kind: "pdf",
-            data: {
-              pageIndex: locator.pageIndex,
-              x: null,
-              y: null,
-              zoom: locator.zoom,
-              textAnchor: sanitizeTextAnchor(locator.textAnchor),
-            },
+            data: pdfData,
           },
           completion: completed ? "completed" : "in_progress",
           expectedRevision: revision,
@@ -220,7 +230,8 @@ export function restorePdfProgress(
   session: SessionOpenResultDto,
   restored?: { current: string | null },
   initial?: InitialPosition,
-): { pageIndex: number; zoom: number } | null {
+  contentVersion?: string | null,
+): { pageIndex: number; zoom: number; x?: number; y?: number } | null {
   if (!Number.isInteger(pageCount) || pageCount <= 0) return null
   const { locator, reset, identity, markRestored } = resolveRestorePosition(session, initial)
   if (locator?.kind !== "pdf") return null
@@ -239,5 +250,16 @@ export function restorePdfProgress(
   }
   if (restored) restored.current = identity
   markRestored()
+  if (isTrustedPdfContentVersion(contentVersion)
+    && data.pageIndex < pageCount
+    && data.contentVersion === contentVersion
+    && isNormalizedRatio(data.x)
+    && isNormalizedRatio(data.y)) {
+    return { ...result, x: data.x, y: data.y }
+  }
   return result
+}
+
+function isNormalizedRatio(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1
 }

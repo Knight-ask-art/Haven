@@ -33,7 +33,7 @@ import {
 } from "../lib/pdf-progress-controller"
 import { PdfReader } from "../components/PdfReader"
 import { EpubIllustration } from "../components/EpubIllustration"
-import type { PdfDocumentSource } from "../lib/pdf-document"
+import type { PdfSessionSource } from "../lib/pdf-document"
 import { useReadingSettings } from "../lib/use-reading-settings"
 import { READING_FONT_CLASSES, READING_THEME_PRESENTATION, resolveReadingCustomAppearance, resolveReadingCustomRender, resolveReadingPresentation, type ReaderTheme } from "../lib/reading-settings-mapping"
 import { resolveBookReaderHeaderContext } from "../lib/book-reader-header"
@@ -125,7 +125,7 @@ type BookContentState =
   | { status: "idle" }
   | { status: "loading"; contentUri: string }
   | { status: "ready"; contentUri: string; chapters: BookChapter[]; format: BookContentFormat; title: string | null }
-  | { status: "pdf_ready"; contentUri: string; source: PdfDocumentSource }
+  | { status: "pdf_ready"; contentUri: string; source: PdfSessionSource }
   | { status: "empty"; contentUri: string }
   | { status: "retryable_error"; contentUri: string; error: HavenErrorDto }
   | { status: "terminal_error"; contentUri: string; error: HavenErrorDto }
@@ -801,6 +801,7 @@ function BookReaderExperience({ clientMode }: { clientMode: ActiveBookReaderMode
               contentUri: sessionContentUri,
               totalBytes: resource.contentRange.total,
               initialData: resource.bytes,
+              contentVersion: resource.contentVersion,
             },
           })
           return
@@ -859,7 +860,7 @@ function BookReaderExperience({ clientMode }: { clientMode: ActiveBookReaderMode
     pdfProgressControllerRef.current = null
     if (!tauriRuntime || sessionView.status !== "ready" || state.status !== "ready" || !contentMatchesSession) return
     const controller = contentState.status === "pdf_ready"
-      ? createPdfProgressController({ session: state.session, retry })
+      ? createPdfProgressController({ session: state.session, retry, contentVersion: contentState.source.contentVersion })
       : contentState.status === "ready"
         ? createBookProgressController({ session: state.session, retry })
         : null
@@ -874,7 +875,7 @@ function BookReaderExperience({ clientMode }: { clientMode: ActiveBookReaderMode
       registerReleaseBarrier(null)
       void controller.cleanup()
     }
-  }, [contentMatchesSession, contentState.status, sessionContentUri, sessionView.status, state, retry, registerReleaseBarrier, tauriRuntime])
+  }, [contentMatchesSession, contentState.status, pdfSource?.contentVersion, sessionContentUri, sessionView.status, state, retry, registerReleaseBarrier, tauriRuntime])
 
   // 恢复进度：session ready 且 scrollContainer 可用时，恢复至上次阅读位置。
   // 分页模式沿用同一个 progression，但把它映射到当前水平 page/spread。
@@ -1461,7 +1462,7 @@ function BookReaderExperience({ clientMode }: { clientMode: ActiveBookReaderMode
           </>
         )}
         {contentReady && pdfSource && state.status === "ready" && <PdfReader mediaItemId={state.session.mediaItemId} key={`${state.session.sessionId}:${initialPosition?.key ?? ""}`} source={pdfSource} restoreLocator={(pageCount) => (
-          restorePdfProgress(pageCount, state.session, restoredPdfProgressRef, initialPosition)
+          restorePdfProgress(pageCount, state.session, restoredPdfProgressRef, initialPosition, pdfSource.contentVersion)
         )} onLocatorChange={(locator) => {
           if (tauriRuntime) reportFirstContentRendered(state.session.mediaItemId)
           const percentage = pdfPageProgressPercent(locator.pageIndex, locator.pageCount)

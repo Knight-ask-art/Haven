@@ -142,6 +142,11 @@ export function browseCloudNextPage(cursor: string): Promise<CloudBrowsePageWire
   return call(() => getHavenClient().cloudBrowseNextPage(cursor), guardCloudBrowsePage)
 }
 
+/** Retire one abandoned page without revoking its active child-folder scope. */
+export function abandonCloudBrowsePage(pageHandle: string, preserveFolderHandle?: string): Promise<void> {
+  return getHavenClient().cloudBrowseAbandonPage(pageHandle, preserveFolderHandle)
+}
+
 /** 列出已登记目录（内部位置 UUID）。 */
 export function browseCloudLocation(locationId: string): Promise<CloudBrowsePageWire> {
   return call(() => getHavenClient().cloudBrowseLocation(locationId), guardCloudBrowsePage)
@@ -172,6 +177,7 @@ export const cloudStorageGateway = {
   root: browseCloudRoot,
   folder: browseCloudFolder,
   next: browseCloudNextPage,
+  abandonPage: abandonCloudBrowsePage,
   location: browseCloudLocation,
   register: registerCloudFolder,
   importPdf: importCloudPdf,

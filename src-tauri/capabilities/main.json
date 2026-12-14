@@ -180,6 +180,7 @@
     "allow-cloud-browse-root",
     "allow-cloud-browse-folder",
     "allow-cloud-browse-next-page",
+    "allow-cloud-browse-abandon-page",
     "allow-cloud-browse-location",
     "allow-cloud-register-folder",
     "allow-cloud-import-pdf"

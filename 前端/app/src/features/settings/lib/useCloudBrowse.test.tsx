@@ -7,9 +7,9 @@ import { act, cleanup, renderHook, waitFor } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type {
   CloudBrowseEntryDto,
-  CloudBrowsePageDto,
   CloudObjectDto,
 } from "@/lib/ipc/generated/wire"
+import type { CloudBrowsePageWire } from "@/lib/ipc/cloud-storage-client"
 
 const gateway = vi.hoisted(() => ({
   root: vi.fn(),
@@ -18,6 +18,7 @@ const gateway = vi.hoisted(() => ({
   location: vi.fn(),
   register: vi.fn(),
   importPdf: vi.fn(),
+  abandonPage: vi.fn(),
 }))
 
 vi.mock("../ipc/cloud-storage-gateway", () => ({ cloudStorageGateway: gateway }))
@@ -39,33 +40,35 @@ const PDF: CloudBrowseEntryDto = { handle: FILE_HANDLE, displayName: "第一卷.
 /** 没有句柄的条目：既不可进入也不可导入——不能拿 displayName 去猜一个身份。 */
 const HANDLELESS: CloudBrowseEntryDto = { handle: null, displayName: "未授权目录", isFolder: true, pdfSupported: false, sizeBytes: null }
 
-const ROOT_PAGE: CloudBrowsePageDto = { folderHandle: ROOT_HANDLE, entries: [FOLDER, PDF], nextCursor: CURSOR }
-const ENTERED_PAGE: CloudBrowsePageDto = { folderHandle: FOLDER_HANDLE, entries: [PDF], nextCursor: null }
-const LATEST_PAGE: CloudBrowsePageDto = { folderHandle: ROOT_HANDLE, entries: [FOLDER], nextCursor: null }
-const STALE_PAGE: CloudBrowsePageDto = { folderHandle: FOLDER_HANDLE, entries: [PDF], nextCursor: CURSOR }
-const REFRESHED_PAGE: CloudBrowsePageDto = { folderHandle: ROOT_HANDLE, entries: [PDF], nextCursor: null }
-const NEXT_PAGE: CloudBrowsePageDto = { folderHandle: ROOT_HANDLE, entries: [PDF], nextCursor: null }
+const ROOT_PAGE: CloudBrowsePageWire = { pageHandle: ROOT_HANDLE, folderHandle: ROOT_HANDLE, entries: [FOLDER, PDF], nextCursor: CURSOR }
+const ENTERED_PAGE: CloudBrowsePageWire = { pageHandle: FOLDER_HANDLE, folderHandle: FOLDER_HANDLE, entries: [PDF], nextCursor: null }
+const LATEST_PAGE: CloudBrowsePageWire = { pageHandle: LOCATION_ID, folderHandle: ROOT_HANDLE, entries: [FOLDER], nextCursor: null }
+const STALE_PAGE: CloudBrowsePageWire = { pageHandle: SECOND_ACCOUNT_ID, folderHandle: FOLDER_HANDLE, entries: [PDF], nextCursor: CURSOR }
+const REFRESHED_PAGE: CloudBrowsePageWire = { pageHandle: SECOND_ACCOUNT_ID, folderHandle: ROOT_HANDLE, entries: [PDF], nextCursor: null }
+const NEXT_PAGE: CloudBrowsePageWire = { pageHandle: SECOND_ACCOUNT_ID, folderHandle: ROOT_HANDLE, entries: [PDF], nextCursor: null }
 const NEXT_CURSOR = "6e7f8091-a2b3-4c5d-8e9f-0a1b2c3d4e5f"
-const PAGED_NEXT: CloudBrowsePageDto = { folderHandle: ROOT_HANDLE, entries: [PDF], nextCursor: NEXT_CURSOR }
+const PAGED_NEXT: CloudBrowsePageWire = { pageHandle: SECOND_ACCOUNT_ID, folderHandle: ROOT_HANDLE, entries: [PDF], nextCursor: NEXT_CURSOR }
 const FRESH_FILE_HANDLE = "7f8091a2-b3c4-4d5e-8f0a-1b2c3d4e5f6a"
 const FRESH_FOLDER_HANDLE = "8f9012a3-b4c5-4d6e-8f0a-1b2c3d4e5f6a"
-const FRESH_ROOT_PAGE: CloudBrowsePageDto = {
+const FRESH_ROOT_PAGE: CloudBrowsePageWire = {
+  pageHandle: ROTATED_ROOT_HANDLE,
   folderHandle: ROOT_HANDLE,
   entries: [FOLDER, { ...PDF, handle: FRESH_FILE_HANDLE, displayName: "第一页改动.pdf" }],
   nextCursor: NEXT_CURSOR,
 }
-const FRESH_ROOT_FOLDER_PAGE: CloudBrowsePageDto = {
+const FRESH_ROOT_FOLDER_PAGE: CloudBrowsePageWire = {
   ...FRESH_ROOT_PAGE,
   entries: [{ ...FOLDER, handle: FRESH_FOLDER_HANDLE }],
 }
-const PAGED_NEXT_REFRESHED: CloudBrowsePageDto = {
+const PAGED_NEXT_REFRESHED: CloudBrowsePageWire = {
+  pageHandle: SECOND_ACCOUNT_ID,
   folderHandle: ROOT_HANDLE,
   entries: [{ ...PDF, displayName: "重新列出的第二页.pdf" }],
   nextCursor: null,
 }
-const ROTATED_ROOT_PAGE: CloudBrowsePageDto = { folderHandle: ROTATED_ROOT_HANDLE, entries: [FOLDER], nextCursor: null }
-const EMPTY_PAGE_WITH_NEXT: CloudBrowsePageDto = { folderHandle: ROOT_HANDLE, entries: [], nextCursor: NEXT_CURSOR }
-const EMPTY_PAGE_NO_NEXT: CloudBrowsePageDto = { folderHandle: ROOT_HANDLE, entries: [], nextCursor: null }
+const ROTATED_ROOT_PAGE: CloudBrowsePageWire = { pageHandle: ROTATED_ROOT_HANDLE, folderHandle: ROTATED_ROOT_HANDLE, entries: [FOLDER], nextCursor: null }
+const EMPTY_PAGE_WITH_NEXT: CloudBrowsePageWire = { pageHandle: SECOND_ACCOUNT_ID, folderHandle: ROOT_HANDLE, entries: [], nextCursor: NEXT_CURSOR }
+const EMPTY_PAGE_NO_NEXT: CloudBrowsePageWire = { pageHandle: ROTATED_ROOT_HANDLE, folderHandle: ROOT_HANDLE, entries: [], nextCursor: null }
 const IMPORTED: CloudObjectDto = {
   objectId: "6a7b8c9d-0e1f-4a2b-8c3d-4e5f6a7b8c9d",
   mediaItemId: "7b8c9d0e-1f2a-4b3c-8d4e-5f6a7b8c9d0e",
@@ -82,6 +85,7 @@ function deferred<T>() {
 
 beforeEach(() => {
   for (const method of Object.values(gateway)) method.mockReset()
+  gateway.abandonPage.mockResolvedValue(undefined)
 })
 
 afterEach(() => { cleanup() })
@@ -109,6 +113,7 @@ describe("useCloudBrowse 的时序与句柄", () => {
     const { result } = renderHook(() => useCloudBrowse(ACCOUNT_ID, undefined, vi.fn(), vi.fn()))
     await waitFor(() => expect(result.current.page).toEqual(ROOT_PAGE))
     await act(async () => { await result.current.enter(FOLDER) })
+    expect(gateway.abandonPage).toHaveBeenCalledWith(ROOT_PAGE.pageHandle, ENTERED_PAGE.folderHandle)
     expect(result.current.displayName).toBe("收藏的漫画")
     act(() => result.current.setDisplayName("我的漫画收藏"))
     await act(async () => { await result.current.reload() })
@@ -133,7 +138,7 @@ describe("useCloudBrowse 的时序与句柄", () => {
   })
 
   it("上一账户迟到的目录读回不覆盖当前目录或用户草稿", async () => {
-    const first = deferred<CloudBrowsePageDto>()
+    const first = deferred<CloudBrowsePageWire>()
     gateway.root.mockImplementation((accountId: string) => accountId === ACCOUNT_ID ? first.promise : Promise.resolve(ROTATED_ROOT_PAGE))
     const { result, rerender } = renderHook(
       ({ accountId }: { accountId: string }) => useCloudBrowse(accountId, undefined, vi.fn(), vi.fn()),
@@ -148,8 +153,8 @@ describe("useCloudBrowse 的时序与句柄", () => {
   })
 
   it("StrictMode 重放 effect 后，只有最后发出的那次根目录读取能落地", async () => {
-    const first = deferred<CloudBrowsePageDto>()
-    const second = deferred<CloudBrowsePageDto>()
+    const first = deferred<CloudBrowsePageWire>()
+    const second = deferred<CloudBrowsePageWire>()
     let issued = 0
     gateway.root.mockImplementation(() => (++issued === 1 ? first.promise : second.promise))
     // React 19 在根级 StrictMode 才重放初次 effect，与 main.tsx 的实际挂载条件一致。
@@ -226,6 +231,7 @@ describe("useCloudBrowse 的时序与句柄", () => {
     expect(result.current.hasPreviousPage).toBe(true)
 
     await act(async () => { await result.current.previous() })
+    expect(gateway.abandonPage).toHaveBeenCalledWith(PAGED_NEXT.pageHandle, ROOT_HANDLE)
     expect(gateway.folder, "回页重新列目录，只通过不透明目录句柄").toHaveBeenCalledWith(ROOT_HANDLE)
     expect(result.current.page?.entries).toEqual(FRESH_ROOT_PAGE.entries)
     expect(result.current.hasNextPage).toBe(true)
@@ -278,7 +284,7 @@ describe("useCloudBrowse 的时序与句柄", () => {
   })
 
   it("返回页请求被取消后不继续消费光标或提交迟到结果", async () => {
-    const pending = deferred<CloudBrowsePageDto>()
+    const pending = deferred<CloudBrowsePageWire>()
     gateway.root.mockResolvedValue(ROOT_PAGE)
     gateway.next.mockResolvedValue(PAGED_NEXT)
     gateway.folder.mockReturnValue(pending.promise)
@@ -293,6 +299,7 @@ describe("useCloudBrowse 的时序与句柄", () => {
       await returning
     })
     expect(gateway.next, "卸载后的回页请求不得再消费新光标").toHaveBeenCalledTimes(1)
+    expect(gateway.abandonPage).toHaveBeenCalledWith(FRESH_ROOT_PAGE.pageHandle, undefined)
   })
 
   it("导入 PDF：只有登记目录里带句柄且标记支持的条目会导入，重复点击只发一次", async () => {

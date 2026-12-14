@@ -13,10 +13,12 @@ import type {
   TextLayer as PdfTextLayer,
 } from "pdfjs-dist/legacy/build/pdf.mjs"
 import type { PdfOutlinePoint } from "../lib/pdf-outline"
+import { readPdfViewportPosition, restorePdfViewportPosition } from "../lib/pdf-viewport"
 type TextContent = Awaited<ReturnType<PDFPageProxy["getTextContent"]>>
 import { destroyPdfDocument, loadPdfDocument, PdfReaderError, type PdfDocumentSource } from "../lib/pdf-document"
 import {
   clampPdfPage,
+  isTrustedPdfContentVersion,
   clampPdfZoom,
   pdfPageProgressPercent,
   MAX_PDF_ZOOM,
@@ -41,6 +43,8 @@ export interface PdfReaderLocator {
   pageIndex: number
   pageCount: number
   zoom: number
+  x?: number | null
+  y?: number | null
   /** Content-identity anchor derived from the rendered text layer. */
   textAnchor?: TextAnchorDto | null
 }
@@ -247,6 +251,8 @@ export function PdfReader({ bytes, source, mediaItemId, restoreLocator, onLocato
   const [searchState, setSearchState] = useState<PdfSearchUiState>({ status: "idle" })
   const [textLayerVersion, setTextLayerVersion] = useState(0)
   const [searchRects, setSearchRects] = useState<Array<{ left: number; top: number; width: number; height: number }>>([])
+  const restoredViewportRef = useRef<{ page: number; x: number; y: number } | null>(null)
+  const trackViewport = !!source && !(source instanceof ArrayBuffer) && isTrustedPdfContentVersion(source.contentVersion)
 
   const applyOutlinePlacement = useCallback(() => {
     const target = outlinePlacementRef.current
@@ -324,6 +330,8 @@ export function PdfReader({ bytes, source, mediaItemId, restoreLocator, onLocato
           document.numPages,
           restoreLocatorRef.current?.(document.numPages),
         )
+        restoredViewportRef.current = initialView?.x != null && initialView?.y != null
+          ? { page: initialView.page, x: initialView.x, y: initialView.y } : null
         const view = { page: initialView?.page ?? 1, zoom: initialView?.zoom ?? 1 }
         requestedViewRef.current = view
         setZoom(view.zoom)
@@ -365,6 +373,17 @@ export function PdfReader({ bytes, source, mediaItemId, restoreLocator, onLocato
     // 所有权凭证——旧一轮的 finally 跑得比新一轮晚时，会把新一轮的取消句柄抹掉。
     let ownedRenderTask: RenderTask | null = null
     let ownedTextLayer: PdfTextLayer | null = null
+    let stopTracking: (() => void) | undefined
+    let textAnchor: TextAnchorDto | null = null
+    let position: { x: number; y: number } | undefined
+
+    const reportPosition = () => {
+      if (cancelled || requestRef.current !== requestId || requestedViewRef.current !== requestedView
+        || requestedView?.page !== state.page || requestedView.zoom !== zoom) return
+      locatorChangeRef.current?.({
+        pageIndex: state.page - 1, pageCount: state.numPages, zoom, ...position, textAnchor,
+      })
+    }
 
     renderTaskRef.current?.cancel()
     renderTaskRef.current = null
@@ -447,6 +466,33 @@ export function PdfReader({ bytes, source, mediaItemId, restoreLocator, onLocato
         if (!cancelled && requestRef.current === requestId && requestedViewRef.current === requestedView
           && requestedView?.page === state.page && requestedView.zoom === zoom) {
           renderedLayoutRef.current = { requestId, document: state.document, view: requestedView, stage, viewport }
+          const horizontal = pageScrollRef.current
+          const pendingViewport = restoredViewportRef.current
+          restoredViewportRef.current = null
+          if (trackViewport && horizontal) {
+            const vertical = pdfScrollContainer(stage)
+            if (pendingViewport?.page === state.page) {
+              restorePdfViewportPosition(vertical, horizontal, pendingViewport)
+            }
+            position = readPdfViewportPosition(vertical, horizontal)
+            // The progress controller already throttles database writes and
+            // flushes on close. Keep its in-memory position current even for
+            // a scroll immediately followed by navigation or a window close.
+            const scrolled = () => {
+              const next = readPdfViewportPosition(vertical, horizontal)
+              if (position?.x === next.x && position.y === next.y) return
+              position = next
+              reportPosition()
+            }
+            const verticalTarget = vertical === document.scrollingElement || vertical === document.documentElement
+              ? document : vertical
+            verticalTarget.addEventListener("scroll", scrolled, { passive: true })
+            horizontal.addEventListener("scroll", scrolled, { passive: true })
+            stopTracking = () => {
+              verticalTarget.removeEventListener("scroll", scrolled)
+              horizontal.removeEventListener("scroll", scrolled)
+            }
+          }
           applyOutlinePlacement()
         }
         // The page is already readable. Text extraction/selection is optional:
@@ -465,19 +511,10 @@ export function PdfReader({ bytes, source, mediaItemId, restoreLocator, onLocato
           }
           // Keep the canvas and report a locator without a text anchor for optional text failures.
         }
-        let textAnchor: TextAnchorDto | null = null
         if (pageText && pageText.length >= 12) {
           textAnchor = { exact: pageText.slice(0, 200), prefix: null, suffix: null }
         }
-        if (!cancelled && requestRef.current === requestId && requestedViewRef.current === requestedView
-          && requestedView?.page === state.page && requestedView.zoom === zoom) {
-          locatorChangeRef.current?.({
-            pageIndex: state.page - 1,
-            pageCount: state.numPages,
-            zoom,
-            textAnchor,
-          })
-        }
+        reportPosition()
       } catch (error: unknown) {
         if (cancelled || requestRef.current !== requestId) return
         if (error instanceof Error && error.name === "RenderingCancelledException") return
@@ -496,6 +533,7 @@ export function PdfReader({ bytes, source, mediaItemId, restoreLocator, onLocato
     void render()
     return () => {
       cancelled = true
+      stopTracking?.()
       // 清理只动本轮持有的任务，别的一概不碰。
       ownedRenderTask?.cancel()
       if (renderTaskRef.current === ownedRenderTask) renderTaskRef.current = null
@@ -505,7 +543,7 @@ export function PdfReader({ bytes, source, mediaItemId, restoreLocator, onLocato
       ownedTextLayer = null
       page = null
     }
-  }, [applyOutlinePlacement, state, zoom])
+  }, [applyOutlinePlacement, state, trackViewport, zoom])
 
   useEffect(() => {
     setSearchRects([])
@@ -572,6 +610,7 @@ export function PdfReader({ bytes, source, mediaItemId, restoreLocator, onLocato
   const requestLocatorView = (page: number, zoom: number) => {
     const previous = requestedViewRef.current
     if (previous?.page === page && previous.zoom === zoom) return
+    restoredViewportRef.current = null
     requestedViewRef.current = { page, zoom }
     locatorInvalidatedRef.current?.()
   }

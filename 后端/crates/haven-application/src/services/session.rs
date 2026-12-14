@@ -34,6 +34,25 @@ use crate::services::source_import::{
 };
 use crate::wire::{ProgressSummaryDto, SessionEngineDto, SessionOpenRequest, SubtitleFormatDto};
 
+/// One bounded index shared by local, authenticated session reads.
+/// Only the provider interprets its private block layout and revision token.
+/// Neither the digests nor the OS identity belong in IPC, logs or persistence.
+#[derive(PartialEq, Eq)]
+pub struct LocalContentSnapshot {
+    pub size: u64,
+    pub revision: Option<[u8; 32]>,
+    pub blocks: Box<[[u8; 32]]>,
+}
+
+impl std::fmt::Debug for LocalContentSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocalContentSnapshot")
+            .field("size", &self.size)
+            .field("block_count", &self.blocks.len())
+            .finish_non_exhaustive()
+    }
+}
+
 /// A prepared session is server-only state.  In particular, its paths and
 /// storage IDs and paths must never be serialized as IPC fields. The selected
 /// opaque resource ID may be projected separately in the session response.

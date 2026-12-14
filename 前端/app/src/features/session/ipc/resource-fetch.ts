@@ -30,6 +30,8 @@ export interface SessionResourcePayload {
   totalBytes: number | null
   /** Inclusive range represented by this response, when present. */
   contentRange: { start: number; end: number; total: number } | null
+  /** Trusted local PDF byte-version supplied by the authorized session endpoint. */
+  contentVersion?: string
 }
 
 /** Successful settled states; callers map thrown HavenError retryability into the shared six-state model. */
@@ -143,10 +145,19 @@ export async function fetchSessionResource(
     partial: response.status === 206,
     totalBytes: contentRange?.total ?? parseContentLength(response.headers.get("Content-Length")),
     contentRange,
+    ...(readPdfContentVersion(response.headers.get("X-Haven-Content-Version"))
+      ? { contentVersion: readPdfContentVersion(response.headers.get("X-Haven-Content-Version"))! }
+      : {}),
   }
   return bytes.byteLength === 0
     ? { kind: "empty", ...payload }
     : { kind: "data", ...payload }
+}
+
+const PDF_CONTENT_VERSION_PATTERN = /^pdfv1-[0-9a-f]{64}$/
+
+function readPdfContentVersion(value: string | null): string | undefined {
+  return value && PDF_CONTENT_VERSION_PATTERN.test(value) ? value : undefined
 }
 
 function parseContentLength(value: string | null): number | null {

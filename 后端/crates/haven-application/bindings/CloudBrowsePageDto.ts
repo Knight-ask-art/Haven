@@ -2,6 +2,6 @@
 import type { CloudBrowseEntryDto } from "./CloudBrowseEntryDto";
 
 /**
- * 一页浏览结果：条目 + 一次性光标 + 本页所属目录句柄（三者都只是句柄）。
+ * 一页浏览结果：页面回收句柄、条目、一次性光标与目录 scope（均为不透明句柄）。
  */
-export type CloudBrowsePageDto = { folderHandle: string | null, entries: Array<CloudBrowseEntryDto>, nextCursor: string | null, };
+export type CloudBrowsePageDto = { pageHandle: string, folderHandle: string | null, entries: Array<CloudBrowseEntryDto>, nextCursor: string | null, };

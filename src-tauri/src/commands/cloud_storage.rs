@@ -233,6 +233,23 @@ pub async fn cloud_browse_next_page(
         .map_err(|error| to_error_dto(&error))
 }
 
+/// 释放导航离开的页面租约；可保留该页打开的精确子目录句柄。
+#[tauri::command]
+pub fn cloud_browse_abandon_page(
+    state: State<'_, AppState>,
+    page_handle: String,
+    preserve_folder_handle: Option<String>,
+) -> Result<(), ErrorDto> {
+    let page_handle = bounded_input(page_handle, "页面句柄")?;
+    let preserve_folder_handle = preserve_folder_handle
+        .map(|handle| bounded_input(handle, "目录句柄"))
+        .transpose()?;
+    state
+        .cloud_browse
+        .abandon_page(&page_handle, preserve_folder_handle.as_deref())
+        .map_err(|error| to_error_dto(&error))
+}
+
 /// 列出已登记目录（内部位置 UUID）。
 #[tauri::command]
 pub async fn cloud_browse_location(

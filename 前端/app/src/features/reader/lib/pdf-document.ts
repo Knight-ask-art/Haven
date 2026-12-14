@@ -53,6 +53,8 @@ export interface PdfSessionSource {
   totalBytes: number
   /** Optional bounded prefix already fetched during the MIME/range probe. */
   initialData?: ArrayBuffer
+  /** Trusted local full-content version from the range probe; absent remotely/for legacy backends. */
+  contentVersion?: string
 }
 
 export type PdfDocumentSource = ArrayBuffer | PdfSessionSource
@@ -116,6 +118,7 @@ function assertPdfSessionSource(source: PdfSessionSource): void {
 class SessionPdfRangeTransport extends PDFDataRangeTransport {
   private readonly contentUri: string
   private readonly parentSignal?: AbortSignal
+  private readonly expectedContentVersion?: string
   private readonly controllers = new Set<AbortController>()
   private aborted = false
   private failure: PdfReaderError | null = null
@@ -128,10 +131,11 @@ class SessionPdfRangeTransport extends PDFDataRangeTransport {
     return this.failure
   }
 
-  constructor(length: number, contentUri: string, initialData?: ArrayBuffer, parentSignal?: AbortSignal) {
+  constructor(length: number, contentUri: string, initialData?: ArrayBuffer, parentSignal?: AbortSignal, expectedContentVersion?: string) {
     super(length, initialData ? new Uint8Array(initialData) : null, false)
     this.contentUri = contentUri
     this.parentSignal = parentSignal
+    this.expectedContentVersion = expectedContentVersion
     if (parentSignal) {
       parentSignal.addEventListener("abort", () => this.cancel(), { once: true })
     }
@@ -170,6 +174,7 @@ class SessionPdfRangeTransport extends PDFDataRangeTransport {
           || range.end >= end
           || range.total !== this.length
           || payload.bytes.byteLength !== range.end - range.start + 1
+          || (this.expectedContentVersion !== undefined && payload.contentVersion !== this.expectedContentVersion)
         ) {
           throw new PdfReaderError("PDF_RANGE_FAILED", "PDF 分段读取返回了无效范围")
         }
@@ -225,7 +230,13 @@ export async function loadPdfDocument(
 
   const rangeTransport = isBytesSource
     ? null
-    : new SessionPdfRangeTransport(source.totalBytes, source.contentUri, source.initialData, options.signal)
+    : new SessionPdfRangeTransport(
+        source.totalBytes,
+        source.contentUri,
+        source.initialData,
+        options.signal,
+        source.contentVersion,
+      )
   const loadingTask: PDFDocumentLoadingTask = isBytesSource
     ? getDocument({ data: new Uint8Array(source) })
     : getDocument({
