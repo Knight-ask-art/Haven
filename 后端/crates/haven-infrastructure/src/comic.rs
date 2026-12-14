@@ -1084,6 +1084,9 @@ mod tests {
         let file = File::options().write(true).open(&truncated).unwrap();
         let size = file.metadata().unwrap().len();
         file.set_len(size - 5).unwrap();
+        // Release the writer so this specifically tests ZIP parsing. Windows
+        // intentionally refuses a shared session read while a writer exists.
+        drop(file);
         let truncated_session =
             prepared_session(dir.path(), &truncated, ResourceType::ComicArchive);
         assert_eq!(
@@ -1093,6 +1096,39 @@ mod tests {
                 .code()
                 .as_str(),
             "FORMAT_UNSUPPORTED"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_archive_is_unavailable_while_open_for_writing_and_readable_after_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("文件占用 测试.cbz");
+        let expected = png(b"unchanged");
+        write_archive(&path, &[("page1.png", expected.clone())]);
+        let session = prepared_session(dir.path(), &path, ResourceType::ComicArchive);
+        let provider = LocalComicPageProvider::new();
+        let pages = provider.inspect(&session).unwrap();
+        let writer = File::options().write(true).open(&path).unwrap();
+        assert_eq!(
+            provider.inspect(&session).unwrap_err().code().as_str(),
+            "RESOURCE_UNAVAILABLE"
+        );
+        assert_eq!(
+            provider
+                .read_page(&session, &pages[0])
+                .err()
+                .expect("active writer must prevent page reads")
+                .code()
+                .as_str(),
+            "RESOURCE_UNAVAILABLE"
+        );
+        drop(writer);
+        let fresh = provider.inspect(&session).unwrap();
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(
+            provider.read_page(&session, &fresh[0]).unwrap().bytes,
+            expected
         );
     }
 
