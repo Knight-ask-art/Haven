@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { useId, useState } from "react"
 import type { StorageScanState, useStorageLocations } from "../lib/useStorageLocations"
 import { ManagementSection } from "./StorageSettingsLayout"
 
@@ -90,19 +90,22 @@ function RemoveConfirmation({
   onVerifiedRemove: () => void
   onUnavailableRemove: (identityCode: string) => void
 }) {
+  const warningId = useId()
   const unavailable = location.status === "missing" || location.status === "disconnected"
   const codeMatches = identityCode !== null && unavailableCode.trim().toUpperCase() === identityCode
 
   return (
     <div className="storage-actions" role="group" aria-label={`确认移除本地目录 ${identityCode ?? location.displayName}`}>
-      {identityCode && (
+      <div id={warningId} role="note">
+        {identityCode && (
+          <span className="storage-detail">
+            正在确认绑定编号 <strong>{identityCode}</strong>。在线移除会打开系统目录选择器核对本行绑定。
+          </span>
+        )}
         <span className="storage-detail">
-          正在确认绑定编号 <strong>{identityCode}</strong>。在线移除会打开系统目录选择器核对本行绑定。
+          仅从此目录入库的条目会与收藏、书签、进度及历史一起移除；仍由其他位置引用的共享条目和磁盘原文件保留。如果只是搬迁同一批文件，请取消并选择「重新绑定」，然后扫描。
         </span>
-      )}
-      <span className="storage-detail">
-        仅从此目录入库的条目会与收藏、书签、进度及历史一起移除；仍由其他位置引用的共享条目和磁盘原文件保留。如果只是搬迁同一批文件，请取消并选择「重新绑定」，然后扫描。
-      </span>
+      </div>
       {identityCode && unavailable && (
         <>
           <span className="storage-detail">
@@ -121,13 +124,14 @@ function RemoveConfirmation({
         </>
       )}
       <button type="button" className="storage-action" disabled={busy} onClick={onCancel}>取消</button>
-      <button type="button" className="storage-action storage-action-danger" disabled={busy || running} onClick={onVerifiedRemove}>
+      <button type="button" className="storage-action storage-action-danger" aria-describedby={warningId} disabled={busy || running} onClick={onVerifiedRemove}>
         {identityCode && verifyLocalBinding ? "选择目录并核对后移除" : "确认移除"}
       </button>
       {identityCode && unavailable && (
         <button
           type="button"
           className="storage-action storage-action-danger"
+          aria-describedby={warningId}
           disabled={busy || running || !codeMatches}
           onClick={() => identityCode && onUnavailableRemove(identityCode)}
         >
@@ -169,6 +173,7 @@ export function LocalStorageLocations({ storage }: { storage: StorageController 
   }
 
   const beginRemoval = (location: LocalStorageLocation, sameName: boolean, code: string | null) => {
+    setRenamingId(null)
     setUnavailableCode("")
     setConfirmation({
       locationId: location.locationId,
@@ -218,6 +223,8 @@ export function LocalStorageLocations({ storage }: { storage: StorageController 
               const sameName = duplicateNames.has(location.displayName)
               const code = sameName ? bindingCode(location.locationId, duplicateLocations) : null
               const verified = verifiedIds.has(location.locationId)
+              const renameNeedsVerification = sameName && !verified
+                && location.status !== "missing" && location.status !== "disconnected"
               const renaming = renamingId === location.locationId
               const currentConfirmation = confirmation?.locationId === location.locationId ? confirmation : null
               const identityCode = currentConfirmation
@@ -286,16 +293,14 @@ export function LocalStorageLocations({ storage }: { storage: StorageController 
                               核对目录
                             </button>
                           )}
-                          {sameName && (
-                            <button
-                              type="button"
-                              className="storage-action"
-                              disabled={storage.busy || running || (!verified && location.status !== "missing" && location.status !== "disconnected")}
-                              onClick={() => { setRenamingId(location.locationId); setDraftName(location.displayName) }}
-                            >
-                              修改名称
-                            </button>
-                          )}
+                          <button
+                            type="button"
+                            className="storage-action"
+                            disabled={storage.busy || running || renameNeedsVerification}
+                            onClick={() => { setConfirmation(null); setRenamingId(location.locationId); setDraftName(location.displayName) }}
+                          >
+                            修改名称
+                          </button>
                           <button type="button" className="storage-action storage-action-danger" disabled={storage.busy || running} onClick={() => beginRemoval(location, sameName, code)}>
                             移除绑定
                           </button>
@@ -308,7 +313,7 @@ export function LocalStorageLocations({ storage }: { storage: StorageController 
                         <button
                           type="button"
                           className="storage-action"
-                          disabled={storage.busy || running || (!verified && location.status !== "missing" && location.status !== "disconnected") || draftName.trim().length === 0}
+                          disabled={storage.busy || running || renameNeedsVerification || draftName.trim().length === 0 || draftName.trim() === location.displayName}
                           onClick={() => {
                             void (async () => {
                               if (await storage.renameDirectory(location, draftName)) {

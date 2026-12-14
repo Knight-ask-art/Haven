@@ -65,6 +65,28 @@ describe("LocalStorageLocations 的扫描与确认", () => {
     expect(storage.removeDirectory).toHaveBeenCalledTimes(1)
   })
 
+  it("目录不再重名也能改回名称，失败不丢草稿或改变绑定", async () => {
+    const renameDirectory = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true)
+    const storage = controller({ locations: [CONNECTED], renameDirectory })
+    render(<LocalStorageLocations storage={storage} />)
+    const row = rowOf(CONNECTED.displayName)
+    fireEvent.click(within(row).getByLabelText(/本地影视目录.*更多操作/))
+    fireEvent.click(within(row).getByText("修改名称"))
+    const input = within(row).getByLabelText("新的目录名称") as HTMLInputElement
+    fireEvent.change(input, { target: { value: "  " } })
+    const submit = within(row).getByText("保存名称") as HTMLButtonElement
+    expect(submit.disabled).toBe(true)
+    fireEvent.change(input, { target: { value: "影视原名" } })
+    fireEvent.click(submit)
+    await vi.waitFor(() => expect(renameDirectory).toHaveBeenCalledWith(CONNECTED, "影视原名"))
+    expect(input.value).toBe("影视原名")
+    fireEvent.click(submit)
+    await vi.waitFor(() => expect(screen.queryByLabelText("新的目录名称")).toBeNull())
+    expect(renameDirectory).toHaveBeenCalledTimes(2)
+    expect(storage.rebindDirectory).not.toHaveBeenCalled()
+    expect(storage.removeDirectory).not.toHaveBeenCalled()
+  })
+
   it("同名目录经原生目录选择器核对后可按本行修改名称", async () => {
     const first = { ...CONNECTED, displayName: "漫画" }
     const second = { ...READ_ONLY, displayName: "漫画" }
@@ -74,6 +96,7 @@ describe("LocalStorageLocations 的扫描与确认", () => {
     if (!row) throw new Error("缺少第二个同名目录行")
     fireEvent.click(within(row).getByLabelText(/漫画.*的更多操作/))
     expect((within(row).getByText("移除绑定") as HTMLButtonElement).disabled).toBe(false)
+    expect((within(row).getByText("修改名称") as HTMLButtonElement).disabled).toBe(true)
     fireEvent.click(within(row).getByText("核对目录"))
     await screen.findByText("已通过系统目录选择器核对本行绑定")
     expect(storage.verifyDirectory).toHaveBeenCalledWith(second)
@@ -95,7 +118,11 @@ describe("LocalStorageLocations 的扫描与确认", () => {
     if (!row) throw new Error("缺少第二个同名目录行")
     fireEvent.click(within(row).getByLabelText(/漫画.*的更多操作/))
     fireEvent.click(within(row).getByText("移除绑定"))
-    fireEvent.click(within(row).getByRole("button", { name: "选择目录并核对后移除" }))
+    const confirm = within(row).getByRole("button", { name: "选择目录并核对后移除" })
+    const warning = document.getElementById(confirm.getAttribute("aria-describedby") ?? "")?.textContent
+    expect(warning).toContain("在线移除会打开系统目录选择器")
+    expect(warning).toContain("收藏、书签、进度及历史")
+    fireEvent.click(confirm)
     await vi.waitFor(() => expect(removeDirectory).toHaveBeenCalledWith(second, true, null))
     expect(removeDirectory).not.toHaveBeenCalledWith(first)
   })
