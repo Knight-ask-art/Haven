@@ -111,6 +111,36 @@ it("folds incidental matches, groups video sources, and imports the selected ori
   expect(mocks.importSourceWork).toHaveBeenCalledWith({ operationId: "op-test", index: 2 })
 })
 
+it("shows the actual scope before submission and cancels a running source search on opt-out", async () => {
+  mocks.mode = "tauri"
+  mocks.startSourceSearch.mockImplementationOnce(async (_query, onEvent) => {
+    onEvent(event("started"))
+    return { operationId: "op-test", taskId: "task-test", alreadyRunning: false }
+  })
+  await renderPage("/search", false)
+  const input = screen.getByRole("textbox", { name: "搜索媒体库" }) as HTMLInputElement
+  const online = screen.getByRole("checkbox", { name: "同时搜索在线来源" })
+  expect(input.placeholder).toBe("搜索本地媒体库")
+  expect(screen.getByText("搜索本地媒体库")).toBeTruthy()
+  fireEvent.click(online)
+  expect(input.placeholder).toBe("搜索媒体库和已启用的在线来源")
+  expect(screen.getByText("搜索媒体库和已启用的在线来源")).toBeTruthy()
+  expect(mocks.startSourceSearch).not.toHaveBeenCalled()
+  await act(async () => {
+    fireEvent.change(input, { target: { value: "三体" } })
+    fireEvent.keyDown(input, { key: "Enter" })
+  })
+  expect(mocks.startSourceSearch).toHaveBeenCalledOnce()
+  await act(async () => { fireEvent.click(online) })
+  expect(input.placeholder).toBe("搜索本地媒体库")
+  expect(mocks.cancelSourceSearch).toHaveBeenCalledWith("op-test")
+  expect(screen.queryByRole("region", { name: "来源结果" })).toBeNull()
+  fireEvent.click(online)
+  expect(mocks.startSourceSearch).toHaveBeenCalledOnce()
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "搜索" })) })
+  expect(mocks.startSourceSearch).toHaveBeenCalledTimes(2)
+})
+
 it("keeps deep links local until the user explicitly opts in and submits", async () => {
   await renderPage("/search?q=三体", false)
   expect(mocks.searchLocalLibrary).toHaveBeenCalledWith("三体", "all", expect.any(AbortSignal))
@@ -210,8 +240,8 @@ describe("SearchPage result presentation and existing actions", () => {
     mocks.recordSearchHistory.mockRejectedValueOnce(new Error("disk full")).mockResolvedValueOnce(["三体"])
     await renderPage("/search", false)
     await act(async () => {
-      fireEvent.change(screen.getByPlaceholderText("搜索媒体库和已启用的在线来源"), { target: { value: "三体" } })
-      fireEvent.keyDown(screen.getByPlaceholderText("搜索媒体库和已启用的在线来源"), { key: "Enter" })
+      fireEvent.change(screen.getByPlaceholderText("搜索本地媒体库"), { target: { value: "三体" } })
+      fireEvent.keyDown(screen.getByPlaceholderText("搜索本地媒体库"), { key: "Enter" })
     })
     expect(screen.getByRole("alert").textContent).toContain("本地搜索历史未能保存")
     expect(mocks.startSourceSearch).not.toHaveBeenCalled()

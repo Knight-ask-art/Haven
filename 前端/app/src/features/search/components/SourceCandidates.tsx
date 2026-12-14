@@ -103,7 +103,7 @@ export function SourceCandidates({
   const searchEpochRef = useRef(0)
   const statusRef = useRef<SectionStatus>("idle")
   const observedRetryRevisionRef = useRef(retryRevision)
-  const assessments = useSourceAssessments(operationReady ? operationIdRef.current : null, operationReady && status !== "searching", candidates, query)
+  const assessments = useSourceAssessments(enabled && operationReady ? operationIdRef.current : null, enabled && operationReady && status !== "searching", candidates, query)
 
   useEffect(() => {
     statusRef.current = status

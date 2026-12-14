@@ -56,9 +56,10 @@ export function SearchPage() {
   const submittedQuery = queryParam.trim()
   const hasSubmittedQuery = submittedQuery.length > 0
   const [searchValue, setSearchValue] = useState(queryParam)
-  // Online sources are a one submission opt-in. A URL query (including a deep
-  // link or browser history restore) never grants permission to send it.
+  // Only an explicit submission with the box checked authorizes that query. A deep
+  // link or browser history restore never grants permission to send it.
   const [searchOnline, setSearchOnline] = useState(false)
+  const searchScope = searchOnline ? "搜索媒体库和已启用的在线来源" : "搜索本地媒体库"
   const [authorizedOnlineQuery, setAuthorizedOnlineQuery] = useState<string | null>(null)
   const [onlineAuthorizationId, setOnlineAuthorizationId] = useState(0)
   const searchInputTooLong = Array.from(searchValue.trim()).length > 200
@@ -177,7 +178,13 @@ export function SearchPage() {
   // 外部来源查询只由明确提交触发，输入过程只更新草稿与历史联想。
   // 清空输入、按 Escape、按清除按钮必须同一语义：同时移除 URL 的 q，
   // 否则输入框已空但旧提交结果与发现区会同时出现。
+  const revokeOnlineQuery = () => {
+    setAuthorizedOnlineQuery(null)
+    setOnlineAuthorizationId(0)
+  }
+
   const clearSubmittedQuery = () => {
+    revokeOnlineQuery()
     setSearchParams(
       (prev) => {
         if (!prev.has("q")) return prev
@@ -232,11 +239,11 @@ export function SearchPage() {
     // 同词显式重搜也要重新读取本地库。只有已授权的来源搜索才收到重试脉冲；
     // SourceCandidates 会在仍忙碌时消费并忽略它。
     if (trimmed === submittedQuery) {
-      const repeatAuthorizedSearch = searchOnline && authorizedOnlineQuery === trimmed
+      const repeatAuthorizedSearch = allowOnline && searchOnline && authorizedOnlineQuery === trimmed
       if ((repeatAuthorizedSearch || !searchOnline) && (localStatus === "success" || localStatus === "error")) {
         setRetryRevision((current) => current + 1)
       }
-      if (allowOnline && authorizedOnlineQuery === trimmed) setSourceRetryRevision((current) => current + 1)
+      if (repeatAuthorizedSearch) setSourceRetryRevision((current) => current + 1)
     }
   }
 
@@ -260,8 +267,7 @@ export function SearchPage() {
 
   const openBoardItem = (title: string, category: ContentCategory) => {
     const trimmed = title.trim()
-    setAuthorizedOnlineQuery(null)
-    setOnlineAuthorizationId(0)
+    revokeOnlineQuery()
     setSearchValue(trimmed)
     if (historyLoaded && historyEnabled) recordHistory(trimmed)
     setSearchParams((previous) => {
@@ -278,8 +284,7 @@ export function SearchPage() {
   }
 
   const changeFilterType = (next: ResultFilter) => {
-    setAuthorizedOnlineQuery(null)
-    setOnlineAuthorizationId(0)
+    revokeOnlineQuery()
     updateSearchParam(searchParams, setSearchParams, "category", next, "all")
   }
 
@@ -376,10 +381,13 @@ export function SearchPage() {
             setShowSuggest(true)
           }}
           disabled={clientMode === "unavailable"}
-          placeholder={clientMode === "unavailable" ? "搜索服务未启用" : "搜索媒体库和已启用的在线来源"}
+          placeholder={clientMode === "unavailable" ? "搜索服务未启用" : searchScope}
         />
-        {clientMode !== "unavailable" && <label className="mt-2 flex w-fit items-center gap-2 px-6 text-xs text-muted-foreground">
-          <input type="checkbox" checked={searchOnline} onChange={(event) => setSearchOnline(event.target.checked)} />
+        {clientMode !== "unavailable" && <label className="mt-2 flex min-h-9 w-fit cursor-pointer items-center gap-2 px-6 text-sm text-foreground">
+          <input type="checkbox" className="h-4 w-4 accent-primary" checked={searchOnline} onChange={(event) => {
+            setSearchOnline(event.target.checked)
+            if (!event.target.checked) revokeOnlineQuery()
+          }} />
           同时搜索在线来源
         </label>}
         {searchInputTooLong && <p role="alert" className="mt-2 px-6 text-sm text-destructive">搜索词过长，请缩短到 200 个字符以内。</p>}
@@ -450,14 +458,14 @@ export function SearchPage() {
         <button type="button" disabled={historyBusy} onClick={() => void changeHistory(historyActionError.term)} className="font-semibold underline disabled:opacity-40">重试删除</button>
       </p>}
       {clientMode === "tauri" && searchRuntimeState === "ready_empty" && historyLoaded && history.length === 0 && (
-        <LocalSearchEmpty />
+        <LocalSearchEmpty scope={searchScope} online={searchOnline} />
       )}
       {searchValue.trim() === "" && filterType !== "periodical" && (
         <TrendingBoardsFromBackend category={filterType} onOpenItem={openBoardItem} />
       )}
       {searchValue.trim() === "" && filterType === "periodical" && <div className="mx-auto w-full max-w-5xl rounded-[16px] border border-border p-[24px]">
         <p className="font-semibold">搜索{FILTER_OPTIONS.find((option) => option.id === filterType)?.label}</p>
-        <p className="mt-[8px] text-sm text-muted-foreground">输入作品名称，按 Enter 或点击搜索，查询媒体库与已启用来源。</p>
+        <p className="mt-[8px] text-sm text-muted-foreground">输入作品名称，按 Enter 或点击搜索，{searchScope}。</p>
       </div>}
 
       {searchRuntimeState === "ready_query" && (
@@ -592,12 +600,16 @@ function SearchUnavailable({ state }: { state: "unavailable_empty" | "unavailabl
   )
 }
 
-function LocalSearchEmpty() {
+function LocalSearchEmpty({ scope, online }: { scope: string; online: boolean }) {
   return (
     <section className="mx-auto flex min-h-[256px] w-full max-w-[1200px] flex-col items-center justify-center text-center">
       <Search className="h-8 w-8 text-muted-foreground" aria-hidden="true" />
-      <p className="mt-[16px] text-sm font-semibold text-foreground">搜索媒体库和已启用的在线来源</p>
-      <p className="mt-[8px] text-xs text-muted-foreground">搜索仅查询本地媒体库。勾选“同时搜索在线来源”并提交后，搜索词才会发送给已启用的在线来源。</p>
+      <p className="mt-[16px] text-sm font-semibold text-foreground">{scope}</p>
+      <p className="mt-[8px] text-xs text-muted-foreground">
+        {online
+          ? "按 Enter 或点击搜索后，搜索词会发送给已启用的在线来源。"
+          : "搜索词仅在本机使用。勾选“同时搜索在线来源”并提交后，才会发送给已启用的在线来源。"}
+      </p>
     </section>
   )
 }
