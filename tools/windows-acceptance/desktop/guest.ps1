@@ -32,6 +32,46 @@ $PythonFacts = [ordered]@{
   sqliteVersion = 'unknown'
 }
 
+$VisualCpp = [ordered]@{
+  before = @()
+  after = @()
+  provisionedForLegacy = $false
+  sha256 = $null
+  signer = $null
+  installerExit = $null
+}
+
+function Get-VisualCppVersions {
+  foreach ($name in @('vcruntime140.dll','vcruntime140_1.dll')) {
+    $path = Join-Path ([Environment]::SystemDirectory) $name
+    if (Test-Path -LiteralPath $path -PathType Leaf) {
+      $name + '=' + [Diagnostics.FileVersionInfo]::GetVersionInfo($path).FileVersion
+    }
+  }
+}
+
+function Prepare-LegacyRuntime {
+  $script:VisualCpp.before = @(Get-VisualCppVersions)
+  if ($Mode -ne 'upgrade' -or $VisualCpp.before.Count -eq 2) { return }
+  $path = Join-Path $OemRoot 'legacy\VC_redist.x64.exe'
+  $script:VisualCpp.sha256 = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
+  if ($VisualCpp.sha256 -ine 'cc0ff0eb1dc3f5188ae6300faef32bf5beeba4bdd6e8e445a9184072096b713b') {
+    throw 'Visual C++ redistributable SHA-256 mismatch'
+  }
+  $signature = Get-AuthenticodeSignature -FilePath $path
+  if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch '(^|, )CN=Microsoft Corporation(,|$)') {
+    throw "Visual C++ redistributable is not signed by Microsoft or not trusted ($($signature.Status))"
+  }
+  $script:VisualCpp.signer = $signature.SignerCertificate.Subject
+  $runtime = Start-Process -Wait -PassThru -FilePath $path -ArgumentList '/install','/quiet','/norestart'
+  $script:VisualCpp.installerExit = $runtime.ExitCode
+  $script:VisualCpp.after = @(Get-VisualCppVersions)
+  if ($runtime.ExitCode -notin @(0,3010) -or $VisualCpp.after.Count -ne 2) {
+    throw "Legacy VC++ prerequisites were not installed ($($runtime.ExitCode))"
+  }
+  $script:VisualCpp.provisionedForLegacy = $true
+}
+
 function Get-ErrorText([object]$ErrorRecord) {
   $text = [string]$ErrorRecord.Exception.Message
   $text = ($text -replace '[\r\n\t]+', ' ').Trim()
@@ -213,6 +253,7 @@ function Invoke-Lifecycle {
   $processInfo.Arguments = (($arguments | ForEach-Object { Quote-ProcessArgument ([string]$_) }) -join ' ')
   $processInfo.UseShellExecute = $false
   $processInfo.RedirectStandardError = $true
+  $processInfo.StandardErrorEncoding = [Text.Encoding]::UTF8
   $processInfo.CreateNoWindow = $true
   $processInfo.EnvironmentVariables['PYTHONUTF8'] = '1'
   $processInfo.EnvironmentVariables['RUNNER_TEMP'] = $RunTemp
@@ -306,6 +347,7 @@ try {
   Assert-ExpectedWindows
   Expand-GuestInputs
   Assert-Inputs
+  Prepare-LegacyRuntime
   Invoke-Lifecycle
   $WebViewAfter = @(Get-WebView2Versions)
   if ($WebViewAfter.Count -eq 0) { throw '升级完成但未检测到 WebView2 Evergreen runtime。' }
@@ -316,7 +358,9 @@ try {
   $ExitCode = 1
 } finally {
   $WebViewAfter = @(Get-WebView2Versions)
+  $VisualCpp.after = @(Get-VisualCppVersions)
   $status = [ordered]@{
+    visualCpp = $VisualCpp
     schemaVersion = 1
     completed = $true
     result = $(if ($ExitCode -eq 0) { 'pass' } else { 'fail' })

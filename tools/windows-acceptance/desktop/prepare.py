@@ -56,6 +56,10 @@ def stage(root: Path, app: Path, sha: str, desktop: str, mode: str):
     verify(previous, LEGACY_SHA)
     (oem / "legacy").mkdir()
     shutil.copyfile(previous, oem / "legacy" / previous.name)
+    if mode == "upgrade":
+        runtime = root / "legacy/VC_redist.x64.exe"
+        verify(runtime, "cc0ff0eb1dc3f5188ae6300faef32bf5beeba4bdd6e8e445a9184072096b713b")
+        shutil.copyfile(runtime, oem / "legacy" / runtime.name)
     (oem / "expected.txt").write_text(desktop, "ascii")
     (oem / "source.txt").write_text(sha, "ascii")
     (oem / "mode.txt").write_text(mode, "ascii")

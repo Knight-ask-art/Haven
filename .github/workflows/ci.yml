@@ -196,6 +196,15 @@ jobs:
           mkdir -p "$root"/{candidate,legacy} "$RUNNER_TEMP/haven-desktop"
           echo fetching-validated-inputs > "$RUNNER_TEMP/haven-desktop/stage.txt"
           gh release download v0.1.0 -R "$GITHUB_REPOSITORY" -p 'Haven_0.1.0_x64-setup.exe' -D "$root/legacy"
+          if [ "$DESKTOP_MODE" = upgrade ]; then
+            # The official legacy PE imports both VCRUNTIME140 DLLs. Clean
+            # v0.1.1 tests must not inherit the legacy prerequisite.
+            redist_sha=CC0FF0EB1DC3F5188AE6300FAEF32BF5BEEBA4BDD6E8E445A9184072096B713B
+            curl -fsSL --retry 2 --max-time 240 --proto '=https' --proto-redir '=https' \
+              "https://download.visualstudio.microsoft.com/download/pr/3d45ef10-4d79-4d96-ba6f-3b0615ee9602/$redist_sha/VC_redist.x64.exe" \
+              -o "$root/legacy/VC_redist.x64.exe"
+            echo "$redist_sha  $root/legacy/VC_redist.x64.exe" | sha256sum --check -
+          fi
           gh run download "$PACKAGE_RUN" -R "$GITHUB_REPOSITORY" --name "haven-release-candidate-X64-$PACKAGE_RUN" --dir "$root/candidate"
           curl -fsSL --max-time 180 --retry 2 --proto '=https' --proto-redir '=https' \
             https://api.nuget.org/v3-flatcontainer/python/3.12.10/python.3.12.10.nupkg -o "$root/python.nupkg"
