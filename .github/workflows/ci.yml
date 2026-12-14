@@ -28,7 +28,7 @@ on:
       lifecycle_mode:
         description: 'Installer lifecycle on an isolated Windows profile'
         type: choice
-        options: [none, legacy, upgrade, failure, msi, reinstall, crash, soak, soak-active, standard, history-ui, search-ui, pdf-ui, vm-prerequisites, desktop10, desktop11, desktop10-ui, desktop11-ui]
+        options: [none, legacy, upgrade, failure, msi, reinstall, crash, soak, soak-active, standard, history-ui, search-ui, pdf-ui, storage-ui, player-ui, comic-ui, vm-prerequisites, desktop10, desktop11, desktop10-ui, desktop11-ui]
         default: none
       windows_runner:
         description: 'Windows native acceptance OS/architecture'
@@ -265,6 +265,13 @@ jobs:
           if ($env:MODE -in @('soak', 'soak-active')) {
             python -m pip install psutil==7.0.0
             if ($LASTEXITCODE) { throw 'Process metrics dependency failed' }
+          }
+          if ($env:MODE -eq 'player-ui') {
+            python -m pip install --only-binary=:all: imageio-ffmpeg==0.6.0
+            if ($LASTEXITCODE) { throw 'Unable to provide the synthetic video generator' }
+            $ffmpeg = python -c 'from imageio_ffmpeg import get_ffmpeg_exe; print(get_ffmpeg_exe())'
+            if ($LASTEXITCODE -or !(Test-Path -LiteralPath $ffmpeg -PathType Leaf)) { throw 'Missing video generator' }
+            "HAVEN_FFMPEG=$ffmpeg" >> $env:GITHUB_ENV
           }
           python -m pip install pywinauto==0.6.9 reportlab==4.2.5
           if ($LASTEXITCODE) { throw 'Automation dependencies failed' }

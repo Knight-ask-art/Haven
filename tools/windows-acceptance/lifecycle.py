@@ -25,7 +25,7 @@ LEGACY_SHA = "f6e8d2546653188deac1d7ba18ede3a9722a7509"
 LEGACY_INSTALLER = "cd32856d2b0aa4a0d60ce64a5b38ec53dae84524cc6427a64463796a2b6dfbde"
 PROFILE = "com.haven.reader"
 SCENARIOS = ("legacy", "upgrade", "msi", "reinstall", "failure", "crash", "soak", "soak-active",
-             "standard", "native", "history-ui", "search-ui", "pdf-ui")
+             "standard", "native", "history-ui", "search-ui", "pdf-ui", "storage-ui", "player-ui", "comic-ui")
 
 ACTIVE_SOAK_SECONDS = 2 * 60 * 60
 ACTIVE_SOAK_INTERVAL_SECONDS = 30
@@ -312,16 +312,26 @@ class Lifecycle:
     def scan_fixture(self, label):
         from reportlab.pdfgen import canvas
         self.fixture.parent.mkdir(parents=True, exist_ok=False)
-        pdf = canvas.Canvas(str(self.fixture), pagesize=(360, 520), invariant=True)
-        for number in range(1, 4):
-            pdf.drawString(40, 420, f"Haven Upgrade Page {number}")
-            if self.args.mode == "pdf-ui":
-                # Make the same page distinguishable at every scroll position.
-                for row in range(18):
-                    pdf.drawString(40, 395 - row * 21, f"Section {row + 1}   page {number}   Haven viewport")
-                    pdf.line(40, 390 - row * 21, 300 - row * 3, 390 - row * 21)
-            pdf.showPage()
-        pdf.save()
+        title = "Haven Upgrade"
+        if self.args.mode == "player-ui":
+            import player_ui
+            self.fixture = player_ui.create_fixture(self)
+            title = "Haven Player Fixture"
+        elif self.args.mode == "comic-ui":
+            import comic_ui
+            self.fixture = comic_ui.create_fixture(self)
+            title = "Haven Comic UI"
+        else:
+            pdf = canvas.Canvas(str(self.fixture), pagesize=(360, 520), invariant=True)
+            for number in range(1, 4):
+                pdf.drawString(40, 420, f"Haven Upgrade Page {number}")
+                if self.args.mode == "pdf-ui":
+                    # Make the same page distinguishable at every scroll position.
+                    for row in range(18):
+                        pdf.drawString(40, 395 - row * 21, f"Section {row + 1}   page {number}   Haven viewport")
+                        pdf.line(40, 390 - row * 21, 300 - row * 3, 390 - row * 21)
+                pdf.showPage()
+            pdf.save()
         expected_count = 1
         if self.args.mode == "history-ui":
             # 003_fingerprint_and_history_unique requires a separate real
@@ -350,8 +360,8 @@ class Lifecycle:
              f"{label} scan did not import all {expected_count} files", 120 if expected_count > 1 else 45)
         self.screenshot(label + "-scan")
         self.activate("媒体库", "Hyperlink")
-        wait(lambda: any("Haven Upgrade" in e.window_text() for e in self.window.descendants()),
-             f"imported PDF absent from {label} library")
+        wait(lambda: any(title in e.window_text() for e in self.window.descendants()),
+             f"imported {title} absent from {label} library")
         self.screenshot(label + "-library")
         return state(self.db)
 
@@ -770,7 +780,11 @@ class Lifecycle:
         import history_ui
         import pdf_viewport_ui
         import search_ui
-        scenarios = {"history-ui": history_ui.run, "search-ui": search_ui.run, "pdf-ui": pdf_viewport_ui.run}
+        import comic_ui
+        import player_ui
+        import storage_ui
+        scenarios = {"history-ui": history_ui.run, "search-ui": search_ui.run, "pdf-ui": pdf_viewport_ui.run,
+                     "comic-ui": comic_ui.run, "player-ui": player_ui.run, "storage-ui": storage_ui.run}
         self.step("clean-install", lambda: self.install(self.installer, self.args.source))
         self.step("first-start", lambda: self.launch("fresh"))
         self.control("打开第一份内容", "Window")
@@ -835,7 +849,7 @@ class Lifecycle:
             self.step("verify-optimized-packages", self.packages)
             if self.args.mode in ("upgrade", "failure", "crash", "soak", "soak-active"):
                 self.upgrade()
-            elif self.args.mode in ("history-ui", "search-ui", "pdf-ui"):
+            elif self.args.mode in ("history-ui", "search-ui", "pdf-ui", "storage-ui", "player-ui", "comic-ui"):
                 self.feature_ui()
             elif self.args.mode == "native":
                 self.native()
