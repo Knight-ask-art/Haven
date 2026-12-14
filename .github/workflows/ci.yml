@@ -28,7 +28,7 @@ on:
       lifecycle_mode:
         description: 'Installer lifecycle on an isolated Windows profile'
         type: choice
-        options: [none, legacy, upgrade, failure, msi, reinstall, crash, soak, soak-active, standard, vm-prerequisites, desktop10, desktop11, desktop10-ui, desktop11-ui]
+        options: [none, legacy, upgrade, failure, msi, reinstall, crash, soak, soak-active, standard, history-ui, search-ui, pdf-ui, vm-prerequisites, desktop10, desktop11, desktop10-ui, desktop11-ui]
         default: none
       windows_runner:
         description: 'Windows native acceptance OS/architecture'

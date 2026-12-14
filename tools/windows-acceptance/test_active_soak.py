@@ -26,6 +26,20 @@ def stable_samples(memory_growth=0, handle_growth=0, cpu_tail=0.05):
 
 
 class ActiveSoakTrendTests(unittest.TestCase):
+    def test_versioned_progress_is_bound_to_the_resource_and_every_64k_block(self):
+        identity = "0196f0d2-0000-7000-8000-000000000101"
+        original = b"a" * 65536 + b"b"
+        calculate = LIFECYCLE_MODULE.pdf_content_version
+        version = calculate(identity, original)
+        self.assertEqual(version, "pdfv1-dc1581eb65143ad8ec874754aa6c0ebf32ddbf7559e7f3a7fa04bad61d01dde9")
+        self.assertNotEqual(version, calculate(identity, original[:-1] + b"c"))
+        self.assertNotEqual(version, calculate(identity[:-1] + "2", original))
+        legacy = LIFECYCLE_MODULE.active_pdf_locator(1)["data"]
+        self.assertIsNone(legacy["y"])
+        self.assertNotIn("content_version", legacy)
+        current = LIFECYCLE_MODULE.active_pdf_locator(1, version)["data"]
+        self.assertEqual(current, {**legacy, "content_version": version, "x": 0, "y": 0})
+
     def test_active_soak_is_separate_from_original_idle_soak(self):
         self.assertIn("soak", LIFECYCLE_MODULE.SCENARIOS)
         self.assertIn("soak-active", LIFECYCLE_MODULE.SCENARIOS)

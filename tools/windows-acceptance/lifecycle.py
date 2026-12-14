@@ -25,7 +25,7 @@ LEGACY_SHA = "f6e8d2546653188deac1d7ba18ede3a9722a7509"
 LEGACY_INSTALLER = "cd32856d2b0aa4a0d60ce64a5b38ec53dae84524cc6427a64463796a2b6dfbde"
 PROFILE = "com.haven.reader"
 SCENARIOS = ("legacy", "upgrade", "msi", "reinstall", "failure", "crash", "soak", "soak-active",
-             "standard", "native")
+             "standard", "native", "history-ui", "search-ui", "pdf-ui")
 
 ACTIVE_SOAK_SECONDS = 2 * 60 * 60
 ACTIVE_SOAK_INTERVAL_SECONDS = 30
@@ -35,12 +35,26 @@ ACTIVE_SOAK_MEMORY_ABSOLUTE_GROWTH = 128 * 1024 * 1024
 ACTIVE_SOAK_HANDLE_ABSOLUTE_GROWTH = 256
 
 
-def active_pdf_locator(page):
+def pdf_content_version(resource_id, content):
+    # Independent implementation of the v1 identity. Never take the expected
+    # fingerprint from the progress row or from a renderer-provided header.
+    sha = hashlib.sha256(b"haven:pdf-viewport:v1\0")
+    sha.update(resource_id.encode("ascii"))
+    sha.update(len(content).to_bytes(8, "little"))
+    for start in range(0, len(content), 65536):
+        sha.update(hashlib.sha256(content[start:start + 65536]).digest())
+    return "pdfv1-" + sha.hexdigest()
+
+
+def active_pdf_locator(page, content_version=None):
     # The synthetic v0.1.0 row has no text anchor. After a real page turn,
     # PDF.js must read the literal text we printed on that particular page.
-    return {"version": 1, "kind": "pdf", "data": {
+    locator = {"version": 1, "kind": "pdf", "data": {
         "page_index": page - 1, "zoom": 1.0, "x": None, "y": None,
         "text_anchor": {"exact": f"Haven Upgrade Page {page}", "prefix": None, "suffix": None}}}
+    if content_version:
+        locator["data"].update(x=0.0, y=0.0, content_version=content_version)
+    return locator
 
 
 def sample_cpu_rate(current, prior, now, prior_time):
@@ -293,11 +307,19 @@ class Lifecycle:
         self.window = self.process = None
 
     def scan_legacy(self):
+        return self.scan_fixture("legacy")
+
+    def scan_fixture(self, label):
         from reportlab.pdfgen import canvas
         self.fixture.parent.mkdir(parents=True, exist_ok=False)
         pdf = canvas.Canvas(str(self.fixture), pagesize=(360, 520), invariant=True)
         for number in range(1, 4):
             pdf.drawString(40, 420, f"Haven Upgrade Page {number}")
+            if self.args.mode == "pdf-ui":
+                # Make the same page distinguishable at every scroll position.
+                for row in range(18):
+                    pdf.drawString(40, 395 - row * 21, f"Section {row + 1}   page {number}   Haven viewport")
+                    pdf.line(40, 390 - row * 21, 300 - row * 3, 390 - row * 21)
             pdf.showPage()
         pdf.save()
         self.activate("媒体库", "Hyperlink")
@@ -334,15 +356,15 @@ class Lifecycle:
             require(edit.get_value() == str(self.fixture.parent), "folder address rejected the complete path")
             edit.type_keys("{ENTER}", set_foreground=False)
         picker.child_window(auto_id="1", control_type="Button").wait("enabled visible", timeout=15).invoke()
-        wait(lambda: count(self.db, "storage_locations") == 1, "v0.1.0 did not record the location")
+        wait(lambda: count(self.db, "storage_locations") == 1, f"{label} did not record the location")
         if not count(self.db, "resources"):
             self.activate("扫描")
-        wait(lambda: count(self.db, "resources") == 1, "v0.1.0 scan did not import the PDF", 45)
-        self.screenshot("legacy-scan")
+        wait(lambda: count(self.db, "resources") == 1, f"{label} scan did not import the PDF", 45)
+        self.screenshot(label + "-scan")
         self.activate("媒体库", "Hyperlink")
         wait(lambda: any("Haven Upgrade" in e.window_text() for e in self.window.descendants()),
-             "imported PDF absent from v0.1.0 library")
-        self.screenshot("legacy-library")
+             f"imported PDF absent from {label} library")
+        self.screenshot(label + "-library")
         return state(self.db)
 
     def uninstall(self):
@@ -458,7 +480,7 @@ class Lifecycle:
         original = baseline_progress[0]
         row = rows[0]
         require(row[0] == original[0] and row[1] == original[1], "active reader changed progress identity")
-        expected = active_pdf_locator(expected_page)
+        expected = active_pdf_locator(expected_page, self.expected_pdf_version)
         actual = json.loads(row[2])
         require(actual == expected, f"unexpected synthetic PDF progress for page {expected_page}: {actual!r}")
         require(row[3] and row[3] != "upgrade-fixture", "PDF progress revision was not renewed")
@@ -478,6 +500,13 @@ class Lifecycle:
         stable_hashes = {name: value for name, value in identity_parts(self.db).items() if name != "progress"}
         baseline_progress = rowset(self.db, "SELECT id,media_item_id,locator_json,revision FROM progress ORDER BY id")
         require(len(baseline_progress) == 1, "active soak expects one synthetic PDF progress row")
+        self.expected_pdf_version = None
+        source = self.args.checkout / "后端/crates/haven-infrastructure/src/pdf_snapshot.rs"
+        if source.is_file():
+            resources = rowset(self.db, "SELECT id FROM resources WHERE mime_type='application/pdf'")
+            require(len(resources) == 1, "the soak requires exactly one PDF resource")
+            self.expected_pdf_version = pdf_content_version(resources[0][0], self.fixture.read_bytes())
+            self.data["expectedPdfContentVersion"] = self.expected_pdf_version
         root = psutil.Process(self.process.pid)
         started = time.monotonic()
         samples = []
@@ -509,7 +538,7 @@ class Lifecycle:
             def matching_database_page():
                 rows = rowset(self.db, "SELECT locator_json FROM progress")
                 require(len(rows) == 1, "progress vanished while turning a PDF page")
-                return json.loads(rows[0][0])["data"]["page_index"] == page - 1
+                return json.loads(rows[0][0]) == active_pdf_locator(page, self.expected_pdf_version)
 
             wait(matching_database_page, "SQLite progress did not converge to the rendered page", 20)
             database = self.active_soak_database(stable_hashes, baseline_progress, page)
@@ -749,6 +778,27 @@ class Lifecycle:
         require(identity(self.db) == expected and digest(self.fixture) == source_hash,
                 "Uninstall changed the library or imported file")
 
+    def feature_ui(self):
+        import history_ui
+        import pdf_viewport_ui
+        import search_ui
+        scenarios = {"history-ui": history_ui.run, "search-ui": search_ui.run, "pdf-ui": pdf_viewport_ui.run}
+        self.step("clean-install", lambda: self.install(self.installer, self.args.source))
+        self.step("first-start", lambda: self.launch("fresh"))
+        self.control("打开第一份内容", "Window")
+        self.activate("稍后再说")
+        wait(lambda: not any(e.window_text() == "打开第一份内容" for e in
+                             self.window.descendants(control_type="Window")), "first-run dialog remained open")
+        self.step("native-folder-import", lambda: self.scan_fixture("candidate"))
+        source_hash = digest(self.fixture)
+        self.step(self.args.mode, lambda: scenarios[self.args.mode](self))
+        self.step("clean-close", self.close)
+        self.step("validate-schema-history", lambda: self.assert_candidate_schema(self.db))
+        expected = identity(self.db)
+        self.step("uninstall", self.uninstall)
+        require(identity(self.db) == expected and digest(self.fixture) == source_hash,
+                "feature test or uninstall changed the library or source file")
+
     def reinstall(self):
         is_msi = self.args.mode == "msi"
         install = self.msi_install if is_msi else lambda: self.install(self.installer, self.args.source)
@@ -797,6 +847,8 @@ class Lifecycle:
             self.step("verify-optimized-packages", self.packages)
             if self.args.mode in ("upgrade", "failure", "crash", "soak", "soak-active"):
                 self.upgrade()
+            elif self.args.mode in ("history-ui", "search-ui", "pdf-ui"):
+                self.feature_ui()
             elif self.args.mode == "native":
                 self.native()
             elif self.args.mode in ("msi", "reinstall", "standard"):
