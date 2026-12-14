@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import ctypes
+import os
+from pathlib import Path
 import time
 
 if hasattr(ctypes, "windll"):
@@ -111,3 +113,89 @@ def poll_ui_condition(condition):
                 return None
             tb = tb.tb_next
         raise
+
+
+def activate_window(native, report):
+    """Acquire the verified application title bar before keyboard or pixel assertions."""
+    from pywinauto import Desktop
+    from ctypes import wintypes
+    user32=ctypes.windll.user32
+    user32.GetForegroundWindow.restype=ctypes.c_void_p
+    user32.SetForegroundWindow.argtypes=[ctypes.c_void_p]
+    try:
+        Desktop(backend='win32').window(handle=native.handle).set_focus()
+    except Exception as exc:
+        report['foregroundActivationError']=str(exc)[:1000]
+    if user32.GetForegroundWindow()!=native.handle:
+        # Standard desktop activation fallback: Alt releases the foreground lock.
+        user32.keybd_event(0x12,0,0,0)
+        user32.keybd_event(0x12,0,2,0)
+        user32.SetForegroundWindow(native.handle)
+    current=user32.GetForegroundWindow()
+    if current!=native.handle and current:
+        # Join input queues only for this same-session test desktop, and always detach.
+        from ctypes import wintypes
+        message=wintypes.MSG()
+        user32.PeekMessageW(ctypes.byref(message),None,0,0,0)
+        thread=ctypes.windll.kernel32.GetCurrentThreadId()
+        user32.GetWindowThreadProcessId.argtypes=[ctypes.c_void_p,ctypes.POINTER(ctypes.c_uint)]
+        user32.SetFocus.argtypes=[ctypes.c_void_p]
+        user32.BringWindowToTop.argtypes=[ctypes.c_void_p]
+        attached=[]
+        try:
+            for handle in (current,native.handle):
+                process=ctypes.c_uint()
+                other=user32.GetWindowThreadProcessId(handle,ctypes.byref(process))
+                if other and other!=thread and other not in attached and user32.AttachThreadInput(thread,other,True):
+                    attached.append(other)
+            user32.BringWindowToTop(native.handle)
+            user32.SetForegroundWindow(native.handle)
+            user32.SetFocus(native.handle)
+        finally:
+            for other in reversed(attached):
+                user32.AttachThreadInput(thread,other,False)
+        current=user32.GetForegroundWindow()
+    # Click an unobstructed title bar, as a user would. Never send a
+    # click to the underlying application, the desktop or a shell modal.
+    user32.WindowFromPoint.argtypes = [wintypes.POINT]
+    user32.WindowFromPoint.restype = wintypes.HWND
+    user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user32.SendMessageW.restype = wintypes.LPARAM
+    def window_class(hwnd):
+        name = ctypes.create_unicode_buffer(128)
+        if hwnd:
+            user32.GetClassNameW(hwnd, name, len(name))
+        return name.value
+    bounds = native.rectangle()
+    x, y = bounds.left + bounds.width() // 2, bounds.top + 14
+    point = wintypes.POINT(x, y)
+    owner = user32.WindowFromPoint(point)
+    if current != native.handle and owner == native.handle:
+        hit = user32.SendMessageW(native.handle, 0x0084, 0, (y & 65535) << 16 | (x & 65535))
+        if hit == 2 and user32.WindowFromPoint(point) == native.handle:  # HTCAPTION
+            from pywinauto import mouse
+            mouse.click(coords=(x, y))
+            time.sleep(.2)
+            current = user32.GetForegroundWindow()
+    foreground_pid = ctypes.c_uint()
+    if current:
+        user32.GetWindowThreadProcessId(current, ctypes.byref(foreground_pid))
+    process_name = None
+    if current:
+        try:
+            import win32process, win32api
+            process = win32api.OpenProcess(0x1000, False, foreground_pid.value)
+            try:
+                process_name = Path(win32process.QueryFullProcessImageName(process, 0)).name
+            finally:
+                process.Close()
+        except Exception:
+            process_name = None
+    session=ctypes.c_uint()
+    ctypes.windll.kernel32.ProcessIdToSessionId(os.getpid(),ctypes.byref(session))
+    report['nativeForeground']={'applicationHandle':native.handle,'foregroundHandle':current,
+        'foregroundClass':window_class(current),'foregroundProcess':process_name,
+        'titleOwnerClass':window_class(owner),'titleBarVisible':owner == native.handle,
+        'processSession':session.value,'activeConsoleSession':ctypes.windll.kernel32.WTSGetActiveConsoleSessionId()}
+    return current == native.handle

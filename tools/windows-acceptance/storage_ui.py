@@ -33,6 +33,22 @@ def run(session):
     def has(text):
         return any(text in e.window_text() for e in session.window.descendants())
 
+    def removal_warning():
+        option = next((x for x in controls("Button") if x.window_text() == "选择目录并核对后移除"), None)
+        if not option or not any(x.window_text() == f"确认移除本地目录 {code}" for x in controls("Group")):
+            return False
+        # WebView2 can expose static text inside a table via TextPattern or
+        # the confirmation button's accessible description, not as Text nodes.
+        evidence = [option.element_info.element.CurrentHelpText or ""]
+        from pywinauto.uia_defines import NoPatternInterfaceError
+        try:
+            evidence.append(session.control("app", "Document").iface_text.DocumentRange.GetText(-1))
+        except NoPatternInterfaceError:
+            pass
+        evidence.extend(e.window_text() for e in session.window.descendants())
+        return any("在线移除会打开系统目录选择器" in text for text in evidence) and any(
+            "收藏、书签、进度及历史" in text for text in evidence)
+
     def bindings():
         return rowset(session.db, "SELECT id, display_name, status, root_ref FROM storage_locations ORDER BY id")
 
@@ -81,11 +97,11 @@ def run(session):
     code = location_id.replace("-", "").upper()[-8:]
     menu(code)
     session.activate("移除绑定")
-    wait(lambda: has("在线移除会打开系统目录选择器") and has("收藏、书签、进度及历史"),
+    wait(removal_warning,
          "same-name removal omitted identity or data loss warning")
     session.screenshot("B15-cancel-removal")
     session.activate("取消")
-    wait(lambda: not has("在线移除会打开系统目录选择器"), "confirmation remained open")
+    wait(lambda: not has("确认移除本地目录") and not has("选择目录并核对后移除"), "confirmation remained open")
     require(len(bindings()) == 2 and resources() == imported and digest(session.fixture) == sha,
             "cancel changed a binding or source")
     if not any(b.window_text() == "核对目录" and b.is_visible() for b in controls("Button")):

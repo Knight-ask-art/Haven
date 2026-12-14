@@ -106,7 +106,9 @@ def digest(file):
 
 # The standard-user runner executes Python with -I. Load this one trusted
 # sibling explicitly without adding any search path to the isolated process.
-poll_ui_condition = runpy.run_path(str(Path(__file__).with_name("native_picker.py")))["poll_ui_condition"]
+_picker = runpy.run_path(str(Path(__file__).with_name("native_picker.py")))
+poll_ui_condition = _picker["poll_ui_condition"]
+activate_window = _picker["activate_window"]
 
 
 def wait(get, reason, timeout=25):
@@ -273,17 +275,30 @@ class Lifecycle:
         def raster():
             element = next((item for item in self.window.descendants()
                             if item.window_text() == f"PDF 第 {page} 页" and item.is_visible()), None)
-            if not element or ctypes.windll.user32.GetForegroundWindow() != self.window.handle:
+            counter = self.data.setdefault("pdfObservation", {})
+            counter.update(page=page, element=bool(element))
+            if not element:
+                return None
+            if ctypes.windll.user32.GetForegroundWindow() != self.window.handle:
+                if not activate_window(self.window, self.data):
+                    counter["foreground"] = False
+                    return None
+                time.sleep(.3)
+            counter["foreground"] = ctypes.windll.user32.GetForegroundWindow() == self.window.handle
+            if not counter["foreground"]:
                 return None
             bounds = element.rectangle()
             document = self.control("app", "Document").rectangle()
             box = (max(0, bounds.left, document.left), max(0, bounds.top, document.top),
                    min(bounds.right, document.right, ctypes.windll.user32.GetSystemMetrics(0)),
                    min(bounds.bottom, document.bottom, ctypes.windll.user32.GetSystemMetrics(1)))
+            counter["bounds"] = box
             if box[2] - box[0] < 20 or box[3] - box[1] < 20:
                 return None
             image = ImageGrab.grab(bbox=box).convert("RGB")
-            return image if max(ImageStat.Stat(image).stddev) > 2 else None
+            deviation = max(ImageStat.Stat(image).stddev)
+            counter["maxStdDev"] = round(deviation, 3)
+            return image if deviation > 2 else None
 
         return wait(raster, f"PDF 第 {page} 页未以非空像素渲染", timeout)
 
@@ -463,13 +478,11 @@ class Lifecycle:
         entry = wait(lambda: next((e for e in self.window.descendants(control_type="Button")
                                    if "Haven Upgrade" in e.window_text()), None),
                      "upgraded library card missing")
-        entry.set_focus()
-        entry.invoke()
+        self.activate_control(entry)
         primary = wait(lambda: next((e for e in self.window.descendants(control_type="Button")
                                      if e.window_text() in ("继续", "开始", "打开") and e.is_enabled()), None),
                        "work detail has no reader action")
-        primary.set_focus()
-        primary.invoke()
+        self.activate_control(primary)
 
         result = self.pdf_page_image(2, 50)
         self.screenshot("upgraded-reader-page2")
