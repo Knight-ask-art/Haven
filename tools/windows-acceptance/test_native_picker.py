@@ -42,3 +42,22 @@ class PickerSelectionTests(unittest.TestCase):
         with self.assertRaises(KeyError):
             poll_ui_condition(types.FunctionType(normal.__code__, fields))
         self.assertEqual(poll_ui_condition(lambda: 42), 42)
+
+    def test_requeries_only_the_element_not_available_hresult(self):
+        import native_picker
+        from unittest.mock import patch
+
+        class TestError(Exception):
+            def __init__(self, hresult):
+                self.hresult = hresult
+
+        def missing():
+            raise TestError(-2147220991)
+
+        def denied():
+            raise TestError(-2147024891)
+
+        with patch.object(native_picker, "_COMError", TestError):
+            self.assertIsNone(poll_ui_condition(missing))
+            with self.assertRaises(TestError):
+                poll_ui_condition(denied)

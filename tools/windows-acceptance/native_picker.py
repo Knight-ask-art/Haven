@@ -4,6 +4,12 @@ from __future__ import annotations
 import ctypes
 import time
 
+if hasattr(ctypes, "windll"):
+    from _ctypes import COMError as _COMError
+else:
+    class _COMError(Exception):
+        """The non-Windows harness tests do not have a COM runtime."""
+
 
 def _foreground(native, user32, desktop, timeout=40):
     deadline = time.monotonic() + timeout
@@ -85,6 +91,13 @@ def poll_ui_condition(condition):
     """Retry only a detached UIA node observed while WebView2 replaces a page."""
     try:
         return condition()
+    except _COMError as exc:
+        # UIA_E_ELEMENTNOTAVAILABLE: WebView2 replaced an accessible node
+        # between enumeration and reading its properties. Only a bounded
+        # read-side poll may re-query the tree, never replay user input.
+        if exc.hresult & 0xffffffff == 0x80040201:
+            return None
+        raise
     except KeyError as exc:
         # pywinauto 0.6.9 reads control_type twice in find_wrapper(). A
         # detached provider can turn the second read into a lookup of None.

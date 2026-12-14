@@ -43,12 +43,10 @@ def run(session):
         session.activate("媒体库", "Hyperlink")
         card = wait(lambda: next((e for e in buttons() if "Haven Player Fixture" in e.window_text()), None),
                     "video card absent from library")
-        card.set_focus()
-        card.invoke()
+        session.activate_control(card)
         primary = wait(lambda: next((e for e in buttons() if e.window_text() in ("播放", "开始", "打开", "继续")),
                                     None), "video has no primary action")
-        primary.set_focus()
-        primary.invoke()
+        session.activate_control(primary)
         pointer()
         session.control("播放进度", "Slider")
         # Do not toggle playback during the startup transition from metadata

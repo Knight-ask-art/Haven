@@ -48,8 +48,7 @@ def run(session):
         option = wait(lambda: next((e for e in controls("Button")
                                      if name in e.window_text() and e.window_text().endswith("的更多操作")
                                      and e.is_visible()), None), "no storage actions for synthetic binding")
-        option.set_focus()
-        option.invoke()
+        session.activate_control(option)
         session.control("移除绑定", "Button")
 
     original = bindings()

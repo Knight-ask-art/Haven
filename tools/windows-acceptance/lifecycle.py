@@ -295,8 +295,10 @@ class Lifecycle:
         return wait(match, f"Missing {kind} {name}")
 
     def activate(self, name, kind="Button", prefix=False):
+        self.activate_control(self.control(name, kind, prefix), kind)
+
+    def activate_control(self, target, kind="Button"):
         from pywinauto.uia_defines import NoPatternInterfaceError
-        target = self.control(name, kind, prefix)
         target.set_focus()
         try:
             target.invoke()
