@@ -48,6 +48,12 @@ pub async fn run_source_add(
                 )
                 .await
         }
+        SourceAddKindDto::Zlibrary => {
+            state
+                .source_registry
+                .add_zlibrary_gateway(&request.display_name, &request.endpoint)
+                .await
+        }
         SourceAddKindDto::Opds => {
             state
                 .source_registry
@@ -268,6 +274,28 @@ mod tests {
             !feed.notes.contains("feeds.example.invalid"),
             "来源说明不得回显端点"
         );
+    }
+
+    #[tokio::test]
+    async fn zlibrary_wire_registers_a_disabled_opds_gateway() {
+        let state = app_state();
+        let request = serde_json::from_value(serde_json::json!({
+            "kind": "zlibrary",
+            "displayName": "Z-Library",
+            "endpoint": "https://books.example.invalid/opds/"
+        }))
+        .unwrap();
+        let added = run_source_add(&state, request).await.unwrap();
+        assert!(added.source_id.starts_with("custom_zlibrary_"));
+        let registry = state.source_registry.list().await.unwrap();
+        let source = registry
+            .sources
+            .iter()
+            .find(|source| source.source_id == added.source_id)
+            .unwrap();
+        assert!(!source.enabled && source.endpoint_configured);
+        assert_eq!(source.configuration.as_ref().unwrap().protocol, "opds");
+        assert!(!source.notes.contains("books.example.invalid"));
     }
 
     #[tokio::test]

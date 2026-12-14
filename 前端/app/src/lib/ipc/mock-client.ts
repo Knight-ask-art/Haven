@@ -2562,7 +2562,7 @@ export class MockHavenClient implements HavenClient {
     if (!name || name.length > 100) {
       throw new HavenError({ code: "INVALID_ARGUMENT", userMessage: "显示名非法", retryable: false });
     }
-    if (kind === "feed" || kind === "komga" || kind === "kavita") {
+    if (kind === "zlibrary" || kind === "feed" || kind === "komga" || kind === "kavita") {
       // 订阅源与自托管漫画库共用同一条地址策略：HTTPS、无 userinfo/fragment、
       // 无查询串（API key 只走请求头，不需要写进地址）。
       this.validateFeedEndpoint(endpoint);
@@ -2582,14 +2582,14 @@ export class MockHavenClient implements HavenClient {
     }
     const suffix = `${Date.now().toString(16)}${this.customSources.size}`;
     const sourceId =
-      kind === "cms10" || kind === "m3u" ? `custom-${kind}-${suffix}` : kind === "feed"
+      kind === "cms10" || kind === "m3u" || kind === "zlibrary" ? `custom-${kind}-${suffix}` : kind === "feed"
         ? `custom-feed-${suffix}`
         : kind === "komga"
           ? `custom-komga-${suffix}`
           : kind === "kavita"
             ? `custom-kavita-${suffix}`
             : `custom-${suffix}`;
-    this.customSources.set(sourceId, { displayName: name, endpoint, kind });
+    this.customSources.set(sourceId, { displayName: name, endpoint, kind: kind === "zlibrary" ? "opds" : kind });
     this.customSourceEnabled.set(sourceId, false);
     return { schemaVersion: 1, sourceId };
   }
@@ -2630,7 +2630,7 @@ export class MockHavenClient implements HavenClient {
     }
     if (request.endpoint !== null) {
       const nextEndpoint = request.endpoint.trim();
-      if (record.kind === "feed" || record.kind === "komga" || record.kind === "kavita") {
+      if (request.sourceId.startsWith("custom-zlibrary-") || record.kind === "feed" || record.kind === "komga" || record.kind === "kavita") {
         this.validateFeedEndpoint(nextEndpoint);
       } else if (!nextEndpoint.startsWith("http://") && !nextEndpoint.startsWith("https://")) {
         throw new HavenError({

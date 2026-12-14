@@ -774,3 +774,40 @@ describe.each(["CMS10 影视采集 更多操作", "添加来源"])("D09：%s 的
     expect(document.activeElement).toBe(filter)
   })
 })
+
+describe("Z-Library 授权 OPDS 网关", () => {
+  it("拒绝非 HTTPS、参数和片段；保存后须显式启用，凭据可跳过", async () => {
+    const client = getHavenClient()
+    const add = vi.spyOn(client, "sourceAdd")
+    const enable = vi.spyOn(client, "sourceRegistrySet")
+    const name = "Z-Library（授权 OPDS 网关）"
+    renderSourcesSettings(true)
+    fireEvent.click(await screen.findByRole("button", { name: "添加来源" }))
+    fireEvent.click(screen.getByRole("menuitem", { name: /Z-Library/ }))
+    const field = await screen.findByLabelText(/授权 OPDS 网关地址/)
+    const next = screen.getByRole("button", { name: "继续" })
+    for (const value of ["http://catalog.example.invalid/", "https://catalog.example.invalid/?a=1", "https://catalog.example.invalid/#x"]) {
+      fireEvent.change(field, { target: { value } })
+      fireEvent.click(next)
+      expect(await screen.findByText(/请输入 HTTPS 网关地址/)).toBeTruthy()
+      expect(add).not.toHaveBeenCalled()
+    }
+    const endpoint = "https://catalog.example.invalid/opds"
+    fireEvent.change(field, { target: { value: endpoint } })
+    fireEvent.click(next)
+    await screen.findByText(/仅可填写该网关专用/)
+    expect(add).toHaveBeenCalledWith({ kind: "zlibrary", displayName: name, endpoint })
+    const saved = (await client.sourceRegistryList()).sources.find(item => item.displayName === name)!
+    additionFixtureIds.add(saved.sourceId)
+    expect(saved.enabled).toBe(false)
+    expect(saved.categories).toContain("book")
+    fireEvent.click(screen.getByRole("button", { name: "稍后配置" }))
+    expect(enable).not.toHaveBeenCalled()
+    const button = await screen.findByRole("button", { name: "启用并用于搜索" })
+    await waitFor(() => expect((button as HTMLButtonElement).disabled).toBe(false))
+    fireEvent.click(button)
+    await waitFor(() => expect(enable).toHaveBeenCalledWith({ sourceId: saved.sourceId, enabled: true }))
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull())
+    expect(await screen.findByText(/^Z-Library · 授权 OPDS · /)).toBeTruthy()
+  })
+})

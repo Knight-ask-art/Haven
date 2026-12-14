@@ -14,6 +14,17 @@ import { RuleSourceManager } from "./RuleSourceManager"
 import { SourceValidationDialog } from "./SourceValidationDialog"
 import "./sources-settings.css"
 
+const ZLIBRARY_NAME = "Z-Library（授权 OPDS 网关）"
+
+function validGateway(address: string): boolean {
+  try {
+    const url = new URL(address)
+    return /^https:\/\//i.test(address.trim()) && !url.username && !url.password && !/[?#]/.test(address)
+  } catch {
+    return false
+  }
+}
+
 type SourceMutation = (action: () => Promise<void>) => Promise<void>
 
 /** CMS10 端点配置：可明确选择后端内置预设，或自行填写接口。 */
@@ -445,6 +456,10 @@ export function SourcesSettings({ showNotice }: { showNotice: (message: string) 
               <div className="my-1 h-px bg-[var(--haven-settings-control)]" />
               <button type="button" role="menuitem" onClick={() => beginAdding("ruleBook")} className="flex min-h-[40px] w-full items-center rounded-[10px] px-[12px] py-[10px] text-left text-xs text-[var(--haven-settings-foreground)] hover:bg-[var(--haven-settings-card-hover)]">图书规则 JSON</button>
               <button type="button" role="menuitem" onClick={() => beginAdding("ruleComic")} className="flex min-h-[40px] w-full items-center rounded-[10px] px-[12px] py-[10px] text-left text-xs text-[var(--haven-settings-foreground)] hover:bg-[var(--haven-settings-card-hover)]">漫画规则 JSON</button>
+              <button type="button" role="menuitem" onClick={() => beginAdding("zlibrary")} className="flex w-full flex-col rounded-[10px] px-3 py-2.5 text-left hover:bg-[var(--haven-settings-card-hover)]">
+                <span className="text-[12px] font-semibold">{ZLIBRARY_NAME}</span>
+                <span className="text-[11px] text-[var(--haven-settings-muted)]">连接你有权访问的 HTTPS 目录，不直连 EAPI</span>
+              </button>
               <button type="button" role="menuitem" onClick={() => beginAdding("opds")} className="flex w-full flex-col rounded-[10px] px-3 py-2.5 text-left hover:bg-[var(--haven-settings-card-hover)]">
                 <span className="text-[12px] font-semibold text-[var(--haven-settings-foreground)]">OPDS 书库</span>
                 <span className="mt-0.5 text-[10px] text-[var(--haven-settings-muted)]">同源 EPUB 导入、阅读与下载；暂不支持 PDF</span>
@@ -891,7 +906,7 @@ function CustomSourceManager({
     if (requestedAddKind === null) return
     setAddKind(requestedAddKind)
     setAddStep("details")
-    setDisplayName("")
+    setDisplayName(requestedAddKind === "zlibrary" ? ZLIBRARY_NAME : "")
     setEndpoint("")
     setAddError(null)
     setCreatedSourceId(null)
@@ -920,14 +935,15 @@ function CustomSourceManager({
   /** 自托管漫画库：端点必须 HTTPS 且不带查询串，凭据是 API key。 */
   const comicLibraryKind = addKind === "komga" || addKind === "kavita"
   const comicLibraryLabel = addKind === "kavita" ? "Kavita" : "Komga"
-  const nameHint = addKind === "feed"
+  const gateway = addKind === "zlibrary"
+  const nameHint = gateway ? "可改为方便识别的网关名称。" : addKind === "feed"
     ? "给自己看的名字，例如“科技新闻订阅”。"
     : comicLibraryKind
       ? `给自己看的名字，例如“家里的 ${comicLibraryLabel}”。`
       : "给自己看的名字，例如“我的 Calibre 书库”。"
-  const namePlaceholder = addKind === "feed" ? "科技新闻订阅" : comicLibraryKind ? `我的 ${comicLibraryLabel}` : "我的 Calibre 书库"
-  const endpointLabel = addKind === "feed" ? "订阅源地址" : comicLibraryKind ? `${comicLibraryLabel} 地址` : "OPDS 目录地址"
-  const endpointHint = addKind === "feed"
+  const namePlaceholder = gateway ? ZLIBRARY_NAME : addKind === "feed" ? "科技新闻订阅" : comicLibraryKind ? `我的 ${comicLibraryLabel}` : "我的 Calibre 书库"
+  const endpointLabel = gateway ? "授权 OPDS 网关地址" : addKind === "feed" ? "订阅源地址" : comicLibraryKind ? `${comicLibraryLabel} 地址` : "OPDS 目录地址"
+  const endpointHint = gateway ? "请提供已获授权的 HTTPS OPDS 目录，不是网站首页或 EAPI 地址。地址中不能包含账号、密码、参数或片段。此来源不会同步云端账号。" : addKind === "feed"
     ? "这是订阅源自身的 RSS/Atom 地址，不是文章页面；必须是 https:// 开头，且不能带 ?查询串（带访问令牌的地址当前不受支持）。"
     : comicLibraryKind
       ? `这是 ${comicLibraryLabel} 的访问地址（例如 https://comics.example.org），不是浏览器里某一本书的页面；必须使用 https://，且不能带 ?查询串。API key 会通过请求头发送，不需要写进地址。`
@@ -952,6 +968,10 @@ function CustomSourceManager({
     if (submitting) return
     setSubmitting(true)
     try {
+      if (gateway && !validGateway(endpoint)) {
+        setAddError("请输入 HTTPS 网关地址，移除账号、密码、查询参数和片段。")
+        return
+      }
       const result = await addSource({ displayName, endpoint, kind: addKind })
       setCreatedSourceId(result.sourceId)
       setAddError(null)
@@ -978,6 +998,10 @@ function CustomSourceManager({
     if (submitting) return
     setSubmitting(true)
     try {
+      if ((sourceId.startsWith("custom_zlibrary_") || sourceId.startsWith("custom-zlibrary-")) && editEndpoint && !validGateway(editEndpoint)) {
+        showNotice("请输入不含登录信息、参数和片段的 HTTPS 网关地址")
+        return
+      }
       await updateSource({ sourceId, displayName: editName || null, endpoint: editEndpoint || null })
       showNotice("来源已更新")
       setEditingId(null)
@@ -1065,6 +1089,7 @@ function CustomSourceManager({
               <span className="text-xs font-semibold">来源种类</span>
               <div role="group" aria-label="来源种类" className="grid grid-cols-1 gap-[8px] sm:grid-cols-2">
                 {([
+                  { kind: "zlibrary" as const, label: ZLIBRARY_NAME, hint: "仅接入获授权的 OPDS 书库，不直连 EAPI" },
                   { kind: "opds" as const, label: "OPDS 书库", hint: "同源 EPUB 导入、阅读与下载；暂不支持 PDF" },
                   { kind: "feed" as const, label: "RSS/Atom 订阅源", hint: "订阅文章，只读取订阅源自身内容" },
                   { kind: "komga" as const, label: "Komga 漫画库", hint: "自托管漫画库，用 API key 访问" },
@@ -1075,7 +1100,14 @@ function CustomSourceManager({
                     type="button"
                     disabled={submitting}
                     aria-pressed={addKind === option.kind}
-                    onClick={() => { setAddKind(option.kind); setAddError(null) }}
+                    onClick={() => {
+                      if (gateway !== (option.kind === "zlibrary")) {
+                        setDisplayName(option.kind === "zlibrary" ? ZLIBRARY_NAME : "")
+                        setEndpoint("")
+                      }
+                      setAddKind(option.kind)
+                      setAddError(null)
+                    }}
                     className={cn(
                       "flex-1 rounded-2xl border px-[16px] py-2.5 text-left text-xs",
                       addKind === option.kind
@@ -1114,7 +1146,7 @@ function CustomSourceManager({
               <p className="mt-1 text-xs leading-5 text-[var(--haven-settings-muted-strong)]">
                 {comicLibraryKind
                   ? `如果 ${comicLibraryLabel} 打开了认证，可以现在填写 API key；它只保存到系统凭据管理器，并作为请求头发送，不会出现在地址、来源列表或日志中。`
-                  : "填写书库的真实用户名与密码。两者只保存到系统凭据管理器；以前只配置密码的书库需要补充用户名。"}
+                  : gateway ? "仅可填写该网关专用的 OPDS 凭据，请勿提供 Z-Library 账号、密码或 Cookie。无需认证可选择稍后配置。" : "填写书库的真实用户名与密码。两者只保存到系统凭据管理器；以前只配置密码的书库需要补充用户名。"}
               </p>
             </div>
             {!comicLibraryKind && <label className="flex flex-col gap-1.5">
@@ -1138,7 +1170,7 @@ function CustomSourceManager({
               <p className="text-sm font-semibold text-[var(--haven-settings-primary)]">来源已保存，尚未启用</p>
               <p className="mt-1 text-xs leading-5 text-[var(--haven-settings-primary)]">{displayName} · 单一来源 · {addKind === "feed" ? "RSS/Atom 订阅源（不使用访问凭据）" : comicLibraryKind ? `${comicLibraryLabel} 漫画库${credentialConfigured ? " · API key 已配置" : " · API key 稍后配置"}` : `OPDS 目录${credentialConfigured ? " · 凭据已配置" : " · 凭据稍后配置"}`}</p>
             </div>
-            <p className="text-xs leading-5 text-[var(--haven-settings-muted)]">地址和配置已保存，连接尚未验证。启用后会参与下一次来源搜索。{addKind === "opds" ? "支持同源 EPUB 导入、在线阅读与下载，暂不支持 PDF。" : ""}</p>
+            <p className="text-xs leading-5 text-[var(--haven-settings-muted)]">地址和配置已保存，连接尚未验证。启用后会参与下一次来源搜索。{gateway && "启用后，网关会收到搜索词。"}{addKind === "opds" || gateway ? "支持同源 EPUB 导入、在线阅读与下载，暂不支持 PDF。" : ""}</p>
             {enableError && <p role="alert" className="text-xs text-[var(--haven-settings-danger)]">{enableError}</p>}
             <div className="flex flex-wrap justify-end gap-[8px]">
               <button type="button" disabled={submitting} onClick={resetAddForm} className="rounded-full border border-[var(--haven-settings-border-subtle)] px-[16px] py-[8px] text-xs font-semibold">返回来源列表</button>
@@ -1168,7 +1200,8 @@ function CustomSourceManager({
         const feed = isFeedSourceId(source.sourceId)
         const comic = isComicLibrarySourceId(source.sourceId)
         const comicLabel = isKavitaSourceId(source.sourceId) ? "Kavita" : "Komga"
-        const origin = feed ? "自定义 · RSS / Atom" : comic ? `自定义 · ${comicLabel}` : "自定义 · OPDS"
+        const zlibrary = source.sourceId.startsWith("custom_zlibrary_") || source.sourceId.startsWith("custom-zlibrary-")
+        const origin = zlibrary ? "Z-Library · 授权 OPDS" : feed ? "自定义 · RSS / Atom" : comic ? `自定义 · ${comicLabel}` : "自定义 · OPDS"
         const statusHint = source.health === "unknown"
           ? comic
             ? `API key ${source.credentialConfigured ? "已配置" : "未配置"}`
@@ -1232,8 +1265,8 @@ function CustomSourceManager({
                       value={editEndpoint}
                       onChange={(e) => { setEditEndpoint(e.target.value) }}
                       maxLength={500}
-                      placeholder={feed ? "留空表示地址不变；填入新的 HTTPS 地址覆盖（不能带查询串）" : comic ? "留空表示地址不变；填入新的 HTTPS 地址覆盖（不能带查询串）" : "留空表示端点不变；填入新地址覆盖"}
-                      aria-label={feed ? "订阅源地址" : comic ? `${comicLabel} 地址` : "OPDS 端点地址"}
+                      placeholder={feed || zlibrary ? "留空表示地址不变；填入新的 HTTPS 地址覆盖（不能带查询串）" : comic ? "留空表示地址不变；填入新的 HTTPS 地址覆盖（不能带查询串）" : "留空表示端点不变；填入新地址覆盖"}
+                      aria-label={zlibrary ? "授权 OPDS 网关地址" : feed ? "订阅源地址" : comic ? `${comicLabel} 地址` : "OPDS 端点地址"}
                       className="rounded-2xl border border-[var(--haven-settings-border-subtle)] bg-[var(--haven-settings-card)] px-[16px] py-[8px] text-sm text-[var(--haven-settings-foreground)] outline-none focus:border-[var(--haven-settings-primary)]"
                     />
                     <div className="flex justify-end gap-[8px] text-xs font-semibold">
@@ -1254,7 +1287,7 @@ function CustomSourceManager({
                     {!comic && <label className="flex flex-col gap-1">
                       <span className="text-xs text-[var(--haven-settings-muted)]">OPDS 用户名</span>
                       <input aria-label="OPDS 用户名" value={credentialUsername} onChange={(event) => { setCredentialUsername(event.target.value); setCredentialError(null) }} disabled={submitting} maxLength={128} autoComplete="off" className="rounded-2xl border border-[var(--haven-settings-border-subtle)] bg-[var(--haven-settings-card)] px-[16px] py-[8px] text-sm text-[var(--haven-settings-foreground)] outline-none focus:border-[var(--haven-settings-primary)]" />
-                      <span className="text-[11px] text-[var(--haven-settings-muted)]">填写书库账户名；以前只配置密码的书库需要补充用户名。</span>
+                      <span className="text-[11px] text-[var(--haven-settings-muted)]">{zlibrary ? "仅填写网关专用凭据，不要提供 Z-Library 账号或密码。" : "填写书库账户名；以前只配置密码的书库需要补充用户名。"}</span>
                     </label>}
                     <label className="flex flex-col gap-1">
                       <span className="text-xs text-[var(--haven-settings-muted)]">

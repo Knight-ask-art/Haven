@@ -60,6 +60,13 @@ impl Session {
                 Ok(StageEvidence::skipped(Reason::UnsupportedStage))
             }
             ValidationKind::Opds => {
+                // Generic OPDS diagnostics can follow a sample/buy link. For the
+                // authorized gateway validate the catalog only; bytes require
+                // an explicit selection through the strict acquisition path.
+                if self.snapshot.source_id().starts_with("custom_zlibrary_") {
+                    self.sample = Sample::None;
+                    return Ok(StageEvidence::unsupported());
+                }
                 let mut entry = if let Some(candidate) = &self.candidate {
                     let external = candidate.external_id().to_owned();
                     if let Some((feed, atom_id)) =
