@@ -216,40 +216,10 @@ def main():
                 break
             time.sleep(0.5)
         assert_true(native is not None, "Real Windows folder dialog did not open")
-        import ctypes
-        user32=ctypes.windll.user32
-        user32.GetForegroundWindow.restype=ctypes.c_void_p
-        user32.SetForegroundWindow.argtypes=[ctypes.c_void_p]
+        from native_picker import drive_folder
         try:
-            Desktop(backend='win32').window(handle=native.handle).set_focus()
-        except Exception:
-            pass
-        if user32.GetForegroundWindow()!=native.handle:
-            user32.keybd_event(0x12,0,0,0)
-            user32.keybd_event(0x12,0,2,0)
-            user32.SetForegroundWindow(native.handle)
-        if user32.GetForegroundWindow()!=native.handle:
-            raise NativeDesktopUnavailable('Real Windows folder dialog cannot acquire foreground input')
-        if cancel:
-            import ctypes
-            handle=native.handle
-            native.type_keys("{ESC}",set_foreground=False)
-            wait(lambda:not ctypes.windll.user32.IsWindow(handle),10)
-            return
-        try:
-            picker=Desktop(backend='uia').window(handle=native.handle)
-            field=picker.child_window(auto_id='1148',control_type='Edit')
-            if field.exists(timeout=2) and field.is_visible() and field.is_enabled():
-                field.set_edit_text(str(fixture.parent))
-                wait(lambda:field.get_value()==str(fixture.parent),10)
-            else:
-                native.type_keys('%d',set_foreground=False)
-                edit=wait(lambda:next((e for e in native.descendants(control_type='Edit')
-                                      if e.has_keyboard_focus()),None),10)
-                edit.set_edit_text(str(fixture.parent))
-                edit.type_keys('{ENTER}',set_foreground=False)
-            picker.child_window(auto_id='1',control_type='Button').wait('enabled visible',timeout=15).invoke()
-            wait(lambda:not user32.IsWindowVisible(native.handle),10)
+            method = drive_folder(native, application_process.pid, fixture.parent, cancel=cancel)
+            report.setdefault('nativeFolderMethods', []).append(method)
         except Exception:
             report['nativeFolderDialogs']=[{'title':w.window_text(),'controls':[
                 {'type':e.element_info.control_type,'name':e.window_text()[:160],

@@ -68,7 +68,7 @@ def stage(root: Path, app: Path, sha: str, desktop: str, mode: str):
         (oem / name).write_bytes(raw.replace(b"\n", b"\r\n"))
     payload = root / "payload"
     (payload / "tools/windows-acceptance").mkdir(parents=True)
-    for script in ("lifecycle.py", "native_smoke.py"):
+    for script in ("lifecycle.py", "native_smoke.py", "native_picker.py"):
         shutil.copyfile(HERE.parent / script, payload / "tools/windows-acceptance" / script)
     paths = [Path("tools/haven.py"), Path("后端/crates/haven-infrastructure/src/db/migrations.rs")]
     paths.extend(x.relative_to(app) for x in (app / "后端/migrations").glob("*.sql"))
