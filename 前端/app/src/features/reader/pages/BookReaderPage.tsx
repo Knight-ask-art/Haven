@@ -860,7 +860,7 @@ function BookReaderExperience({ clientMode }: { clientMode: ActiveBookReaderMode
     pdfProgressControllerRef.current = null
     if (!tauriRuntime || sessionView.status !== "ready" || state.status !== "ready" || !contentMatchesSession) return
     const controller = contentState.status === "pdf_ready"
-      ? createPdfProgressController({ session: state.session, retry, contentVersion: contentState.source.contentVersion })
+      ? createPdfProgressController({ session: state.session, retry, contentVersion: pdfSource?.contentVersion })
       : contentState.status === "ready"
         ? createBookProgressController({ session: state.session, retry })
         : null
@@ -1363,7 +1363,7 @@ function BookReaderExperience({ clientMode }: { clientMode: ActiveBookReaderMode
           <button type="button" onClick={() => backFromContent()} aria-label="返回" className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full transition-colors hover:bg-black/[0.06] dark:hover:bg-white/[0.08]"><ArrowLeft className="h-[16px] w-[16px]" /></button>
           <div className="min-w-0">
             <p className="truncate text-sm font-semibold">{bookTitle}</p>
-            <p className="truncate text-[11px] opacity-55" aria-live="polite">{headerContext} · {mediaItemId || "d3"}{isTextPagination && ` · 第 ${paginationPageIndex + 1}/${paginationPageCount} 页`}</p>
+            <p className="truncate text-[11px] opacity-55" aria-live="polite">{headerContext}{contentReady && !isTextPagination && ` · 已读 ${readingProgress}%`}{isTextPagination && ` · 第 ${paginationPageIndex + 1}/${paginationPageCount} 页`}</p>
           </div>
         </div>
         <div className="flex items-center gap-1">

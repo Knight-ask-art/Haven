@@ -2,7 +2,8 @@ import { resolveRestorePosition, type InitialPosition } from "@/features/progres
 import type { PdfLocatorDto, ProgressSaveRequest, ProgressSaveResult, SessionOpenResultDto, TextAnchorDto } from "@/lib/ipc/generated/wire"
 import { HavenError } from "@/lib/ipc/errors"
 import { saveProgress } from "@/features/progress/ipc/progress-gateway"
-import { clampPdfZoom, isTrustedPdfContentVersion } from "./pdf-reader-state"
+import { isNormalizedPdfOffset, isTrustedPdfContentVersion } from "@/lib/ipc/pdf-locator-wire"
+import { clampPdfZoom } from "./pdf-reader-state"
 
 export interface PdfProgressLocator {
   /** Zero-based PDF page index. */
@@ -128,8 +129,8 @@ export function createPdfProgressController(options: PdfProgressControllerOption
         latest = undefined
         const { locator } = entry
         const hasViewport = contentVersion !== undefined
-          && isNormalizedRatio(locator.x)
-          && isNormalizedRatio(locator.y)
+          && isNormalizedPdfOffset(locator.x)
+          && isNormalizedPdfOffset(locator.y)
         const pdfData: PdfLocatorDto = {
           pageIndex: locator.pageIndex,
           x: hasViewport ? locator.x! : null,
@@ -253,13 +254,9 @@ export function restorePdfProgress(
   if (isTrustedPdfContentVersion(contentVersion)
     && data.pageIndex < pageCount
     && data.contentVersion === contentVersion
-    && isNormalizedRatio(data.x)
-    && isNormalizedRatio(data.y)) {
+    && isNormalizedPdfOffset(data.x)
+    && isNormalizedPdfOffset(data.y)) {
     return { ...result, x: data.x, y: data.y }
   }
   return result
-}
-
-function isNormalizedRatio(value: unknown): value is number {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1
 }

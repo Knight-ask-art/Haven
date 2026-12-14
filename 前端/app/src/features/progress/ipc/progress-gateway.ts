@@ -1,3 +1,4 @@
+import { isPdfLocatorData } from "@/lib/ipc/pdf-locator-wire.js"
 import { getHavenClient } from "@/lib/ipc/runtime.js"
 import { HavenError, toHavenError } from "@/lib/ipc/errors.js"
 import type { HavenClient } from "@/lib/ipc/client"
@@ -57,7 +58,6 @@ const LOCATOR_ENVELOPE_KEYS: readonly string[] = ["version", "kind", "data"]
 const TEXT_ANCHOR_KEYS: readonly string[] = ["exact", "prefix", "suffix"]
 const VIDEO_LOCATOR_KEYS: readonly string[] = ["positionMs"]
 const BOOK_LOCATOR_KEYS: readonly string[] = ["publicationResource", "progression", "textAnchor", "formatLocator"]
-const PDF_LOCATOR_KEYS: readonly string[] = ["pageIndex", "x", "y", "zoom", "textAnchor"]
 const COMIC_LOCATOR_KEYS: readonly string[] = ["chapterItemId", "pageIndex", "pageProgression"]
 const ARTICLE_LOCATOR_KEYS: readonly string[] = ["blockId", "progression", "textAnchor"]
 
@@ -75,9 +75,7 @@ function isNullableTextAnchor(value: unknown): boolean {
 /**
  * Locator 守卫：外层信封与内容体都闭合。
  *
- * Rust 侧这些结构体都没有 `serde(default)` 或 `skip_serializing_if`，Option 字段
- * 一律显式序列化成 null，所以五种 data 形状的字段集合既不允许多余字段，也不允许
- * 省略字段；判定边界仍与旧守卫逐字一致，只补键集合闭合。
+ * 仅 PDF 的 contentVersion 允许省略。其他 Option 字段缺值时需显式传 null。
  */
 function isLocator(value: unknown): value is LocatorDto {
   if (typeof value !== "object" || value === null) return false
@@ -96,10 +94,7 @@ function isLocator(value: unknown): value is LocatorDto {
         && typeof data.publicationResource === "string" && isNullableString(data.formatLocator)
         && (data.progression === null || isFiniteNumber(data.progression)) && isNullableTextAnchor(data.textAnchor)
     case "pdf":
-      return hasExactOwnKeys(data, PDF_LOCATOR_KEYS)
-        && isFiniteNumber(data.pageIndex) && Number.isInteger(data.pageIndex) && data.pageIndex >= 0
-        && [data.x, data.y, data.zoom].every((v) => v === null || isFiniteNumber(v))
-        && isNullableTextAnchor(data.textAnchor)
+      return isPdfLocatorData(data, isNullableTextAnchor)
     case "comic":
       return hasExactOwnKeys(data, COMIC_LOCATOR_KEYS)
         && isCanonicalUuid(data.chapterItemId)

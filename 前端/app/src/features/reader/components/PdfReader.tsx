@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { ChevronLeft, ChevronRight, Minus, Plus, Search, X } from "lucide-react"
+import { isTrustedPdfContentVersion } from "@/lib/ipc/pdf-locator-wire"
 import { cn } from "@/lib/utils"
 import { PdfNavigation } from "./PdfNavigation"
 import type { TextAnchorDto } from "@/lib/ipc/generated/wire"
@@ -18,7 +19,6 @@ type TextContent = Awaited<ReturnType<PDFPageProxy["getTextContent"]>>
 import { destroyPdfDocument, loadPdfDocument, PdfReaderError, type PdfDocumentSource } from "../lib/pdf-document"
 import {
   clampPdfPage,
-  isTrustedPdfContentVersion,
   clampPdfZoom,
   pdfPageProgressPercent,
   MAX_PDF_ZOOM,

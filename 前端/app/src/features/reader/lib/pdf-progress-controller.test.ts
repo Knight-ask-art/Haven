@@ -6,6 +6,8 @@ import type {
   ProgressSaveResult,
   SessionOpenResultDto,
 } from "@/lib/ipc/generated/wire"
+import { saveProgress } from "@/features/progress/ipc/progress-gateway"
+import type { HavenClient } from "@/lib/ipc/client"
 import { HavenError } from "@/lib/ipc/errors"
 import { MAX_PDF_ZOOM, MIN_PDF_ZOOM } from "./pdf-reader-state"
 import { createPdfProgressController, restorePdfProgress } from "./pdf-progress-controller"
@@ -60,6 +62,28 @@ function pdfLocatorWithViewport(pageIndex: number, zoom: number, x: number | nul
 }
 
 describe("pdf-progress-controller", () => {
+  it("writes a versioned page through the actual IPC guard and resumes after reopening", async () => {
+    const progressSave = vi.fn<HavenClient["progressSave"]>().mockResolvedValueOnce({ revision: "r1" })
+      .mockResolvedValueOnce({ revision: "r2" })
+    const client = { progressSave } as unknown as HavenClient
+    const controller = createPdfProgressController({
+      session: fakeSession(), contentVersion: PDF_CONTENT_VERSION, save: (request) => saveProgress(request, client),
+    })
+    controller.locatorChange({ pageIndex: 0, pageCount: 3, zoom: 1, x: 0, y: 0 })
+    await controller.flushStrict()
+    controller.locatorChange({ pageIndex: 1, pageCount: 3, zoom: 2.5, x: 1, y: 0.25 })
+    await controller.cleanup()
+    expect(progressSave).toHaveBeenCalledTimes(2)
+    const last = progressSave.mock.calls[1][0]
+    expect(last.expectedRevision).toBe("r1")
+    expect(last.locator).toEqual(pdfLocatorWithViewport(1, 2.5, 1, 0.25, PDF_CONTENT_VERSION))
+    const reopened = withProgress(last.locator)
+    expect(restorePdfProgress(3, reopened, undefined, undefined, PDF_CONTENT_VERSION))
+      .toEqual({ pageIndex: 1, zoom: 2.5, x: 1, y: 0.25 })
+    expect(restorePdfProgress(3, reopened, undefined, undefined, `pdfv1-${"b".repeat(64)}`))
+      .toEqual({ pageIndex: 1, zoom: 2.5 })
+  })
+
   it("saves normalized viewport coordinates only as an all-or-none content-version tuple", async () => {
     const save = vi.fn(async (_request: ProgressSaveRequest): Promise<ProgressSaveResult> => ({ revision: "rev-1" }))
     const trusted = createPdfProgressController({ session: fakeSession(), contentVersion: PDF_CONTENT_VERSION, save })

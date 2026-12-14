@@ -221,6 +221,18 @@ describe("isComicWorkChapterCatalogDto", () => {
     }
   })
 
+  it("accepts versioned PDF locators without admitting partial viewport data", () => {
+    const catalog = normal()
+    const data = { ...VALID_LOCATORS.pdf.data as Record<string, unknown>, x: 0.3, y: 1, contentVersion: `pdfv1-${"f".repeat(64)}` }
+    const accepts = (value: unknown) => isComicWorkChapterCatalogDto(
+      withFirstChapterLocator(catalog, { ...VALID_LOCATORS.pdf, data: value }),
+    )
+    expect(accepts(data)).toBe(true)
+    expect(accepts({ ...data, y: null })).toBe(false)
+    expect(accepts({ ...data, contentVersion: "invalid" })).toBe(false)
+    expect(accepts({ ...data, unexpected: true })).toBe(false)
+  })
+
   it("rejects an unknown field inside any locator data shape", () => {
     const catalog = normal()
     const accepts = (locator: unknown) => isComicWorkChapterCatalogDto(

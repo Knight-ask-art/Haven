@@ -1,3 +1,4 @@
+import { isTrustedPdfContentVersion } from "@/lib/ipc/pdf-locator-wire"
 import { HavenError } from "@/lib/ipc/errors"
 import { isTauriRuntime } from "@/lib/ipc/runtime.js"
 import { SESSION_URI_PATTERN, SUBTITLE_URI_PATTERN } from "./session-gateway"
@@ -139,25 +140,18 @@ export async function fetchSessionResource(
 
   const rawContentRange = response.headers.get("Content-Range")
   const contentRange = parseContentRange(rawContentRange)
+  const contentVersion = response.headers.get("X-Haven-Content-Version")
   const payload: SessionResourcePayload = {
     bytes,
     contentType,
     partial: response.status === 206,
     totalBytes: contentRange?.total ?? parseContentLength(response.headers.get("Content-Length")),
     contentRange,
-    ...(readPdfContentVersion(response.headers.get("X-Haven-Content-Version"))
-      ? { contentVersion: readPdfContentVersion(response.headers.get("X-Haven-Content-Version"))! }
-      : {}),
+    ...(isTrustedPdfContentVersion(contentVersion) ? { contentVersion } : {}),
   }
   return bytes.byteLength === 0
     ? { kind: "empty", ...payload }
     : { kind: "data", ...payload }
-}
-
-const PDF_CONTENT_VERSION_PATTERN = /^pdfv1-[0-9a-f]{64}$/
-
-function readPdfContentVersion(value: string | null): string | undefined {
-  return value && PDF_CONTENT_VERSION_PATTERN.test(value) ? value : undefined
 }
 
 function parseContentLength(value: string | null): number | null {

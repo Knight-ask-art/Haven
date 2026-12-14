@@ -809,7 +809,7 @@ function ArticleReaderExperience({ clientMode }: { clientMode: ActiveArticleRead
     pdfProgressControllerRef.current = null
     if (!tauriRuntime || sessionView.status !== "ready" || state.status !== "ready" || !contentMatchesSession) return
     const controller = contentState.status === "pdf_ready"
-      ? createPdfProgressController({ session: state.session, retry, contentVersion: contentState.source.contentVersion })
+      ? createPdfProgressController({ session: state.session, retry, contentVersion: pdfSource?.contentVersion })
       : contentState.status === "ready"
         ? createArticleProgressController({ session: state.session, retry })
         : null
